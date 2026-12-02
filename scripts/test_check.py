@@ -47,6 +47,9 @@ class Codeowners(unittest.TestCase):
     def test_the_team_rule_passes(self):
         self.assertEqual(check.codeowners_failures("* @we-the-rebel-alliance/rebels\n"), [])
 
+    def test_the_temporary_owner_passes(self):
+        self.assertEqual(check.codeowners_failures("* @joe-broadhead\n"), [])
+
     def test_a_person_fails(self):
         problems = check.codeowners_failures("* @someone\n")
         self.assertTrue(any("organisation's teams" in problem for problem in problems))

@@ -15,7 +15,7 @@ and where this file is silent, [principles](https://github.com/we-the-rebel-alli
 | `.github/workflows/docs.yml` | The Pages build and deploy, held to a push to `master` |
 | `.github/workflows/reusable-*.yml` | The six reusable `workflow_call` workflows other repositories call |
 | `.github/actionlint.yaml` | The four runner labels actionlint knows: `boxd`, `boxd-public`, `boxd-windows` and `boxd-deploy` |
-| `.github/CODEOWNERS` | The team that owns every file: `@we-the-rebel-alliance/rebels` |
+| `.github/CODEOWNERS` | The reviewer of every file: the owner until the `rebels` team exists |
 | `profile/README.md` | The organisation's profile page |
 | `scripts/check.py` | The check CI runs: the forms, the templates, the policy, the workflows and the profile |
 | `scripts/test_check.py` | The check's own tests |

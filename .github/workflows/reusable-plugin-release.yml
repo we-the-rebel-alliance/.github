@@ -67,7 +67,7 @@ jobs:
             exit 1
           fi
       - name: Fetch the contract over HTTPS
-        run: git config --global url."https://github.com/".insteadOf "ssh://git@github.com/"
+        run: git config --local url."https://github.com/".insteadOf "ssh://git@github.com/"
       - run: npm ci --ignore-scripts
       - name: The conformance report, from the committed dist/
         run: |

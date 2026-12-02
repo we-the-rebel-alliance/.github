@@ -112,7 +112,7 @@ jobs:
           fi
           echo "VERSION=$version" >> "$GITHUB_ENV"
       - name: Fetch the contract over HTTPS
-        run: git config --global url."https://github.com/".insteadOf "ssh://git@github.com/"
+        run: git config --local url."https://github.com/".insteadOf "ssh://git@github.com/"
       - name: Build the artefacts
         if: ${{ inputs.build != '' }}
         env:

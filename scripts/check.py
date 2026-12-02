@@ -28,12 +28,16 @@ REUSABLE_WORKFLOWS = [
     "reusable-service-release.yml",
 ]
 
-# The teams of the organisation. A CODEOWNERS rule names one of these, never a person's login.
+# The teams of the organisation. A CODEOWNERS rule names one of these, never a person's login. Until
+# the master creates @we-the-rebel-alliance/rebels with write access here, this repository names the
+# owner, who resolves, so `codeowners/errors` stays empty (the W0-B review); the comment in
+# .github/CODEOWNERS names the team to restore.
 TEAMS = {
     "@we-the-rebel-alliance/rebels",
     "@we-the-rebel-alliance/plugin-maintainers",
     "@we-the-rebel-alliance/contract-maintainers",
 }
+TEMPORARY_OWNERS = {"@joe-broadhead"}
 
 # The four runner labels our scale sets carry. actionlint refuses a label it does not know.
 RUNNER_LABELS = {"boxd", "boxd-public", "boxd-windows", "boxd-deploy"}
@@ -149,13 +153,13 @@ def codeowners_failures(text: str) -> list[str]:
         if not owners:
             found.append(f"CODEOWNERS rule {pattern!r} names no owner")
         for owner in owners:
-            if owner not in TEAMS:
+            if owner not in TEAMS and owner not in TEMPORARY_OWNERS:
                 found.append(f"CODEOWNERS owner {owner!r} is not one of the organisation's teams")
         rules.append((pattern, owners))
     if not rules:
         found.append("CODEOWNERS has no rule")
-    elif rules[0] != ("*", ["@we-the-rebel-alliance/rebels"]):
-        found.append("CODEOWNERS does not start with `* @we-the-rebel-alliance/rebels`")
+    elif rules[0] not in (("*", ["@we-the-rebel-alliance/rebels"]), ("*", ["@joe-broadhead"])):
+        found.append("CODEOWNERS does not start with the rebels team or the owner who reviews until it exists")
     return found
 
 
