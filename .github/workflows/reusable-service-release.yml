@@ -1,0 +1,283 @@
+name: reusable service release
+
+# The release helper for a service, a platform or an app: a `v*` tag on a commit of the default branch makes a non-draft
+# GitHub Release from a directory of files the caller builds, with a CycloneDX bill of materials, a `release.json` that
+# names every file's digest and every image digest, bare-filename SHA256SUMS, an optional minisign signature, and never
+# `--clobber`.
+#
+# Another repository calls it from its release workflow, pinning the commit it reviewed:
+#
+#   name: release
+#   on:
+#     push:
+#       tags: ["v*"]
+#   jobs:
+#     release:
+#       permissions:
+#         contents: write
+#       uses: we-the-rebel-alliance/.github/.github/workflows/reusable-service-release.yml@<40-character commit sha>
+#       with:
+#         runner: boxd
+#         artifacts: |
+#           dist/*.tgz
+#           dist/*.json
+#         build: npm ci --ignore-scripts && npm run build
+#         image-digests: |
+#           ghcr.io/we-the-rebel-alliance/messaging@sha256:...
+#       secrets: inherit
+#
+# The caller must grant `contents: write`, or the called job's token cannot create the Release.
+#
+# Signing follows decision 0034: with RELEASE_MINISIGN_KEY in the caller's secrets and RELEASE_MINISIGN_PUBLIC_KEY in its
+# variables, SHA256SUMS is signed and checked, and release.json says `"signature": "minisign"`; with neither, the release
+# is published unsigned and release.json says `"signature": "none"`. With only one of the two set, the run fails before
+# anything is published, so a half-made key never yields a release whose signature nobody can check. The build job runs
+# repository code and holds no write token; the publish job runs no repository code and creates the Release.
+
+on:
+  workflow_call:
+    inputs:
+      runner:
+        description: Our runner, `boxd` in a private repository or `boxd-public` in a public one.
+        required: true
+        type: string
+      artifacts:
+        description: The files to publish, one shell glob per line, relative to the repository root; each becomes a Release asset by its bare name.
+        required: true
+        type: string
+      build:
+        description: A shell command that makes the artefacts before they are staged, such as `npm ci --ignore-scripts && npm run build`. Empty when they are already in the repository.
+        required: false
+        type: string
+        default: ""
+      version:
+        description: The version the tag names, without the leading v. Empty reads package.json's version, then the tag.
+        required: false
+        type: string
+        default: ""
+      sbom-command:
+        description: A shell command that writes a CycloneDX JSON bill of materials to stdout.
+        required: false
+        type: string
+        default: npm sbom --sbom-format cyclonedx
+      image-digests:
+        description: Container images to record in release.json, one `ghcr.io/owner/image@sha256:...` per line.
+        required: false
+        type: string
+        default: ""
+    secrets:
+      RELEASE_MINISIGN_KEY:
+        description: The minisign private key, with RELEASE_MINISIGN_PUBLIC_KEY in the caller's variables; with neither, the release is unsigned.
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: build the release files
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - name: The tag is on the default branch, and names the version
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" "origin/$DEFAULT_BRANCH"; then
+            echo "::error::$GITHUB_REF_NAME is not on $DEFAULT_BRANCH, so nothing was released."
+            exit 1
+          fi
+          version="$INPUT_VERSION"
+          if [ -z "$version" ] && [ -f package.json ]; then
+            version="$(node -p "require('./package.json').version")"
+          fi
+          if [ -z "$version" ]; then
+            version="${GITHUB_REF_NAME#v}"
+          fi
+          if [ "v${version}" != "$GITHUB_REF_NAME" ]; then
+            echo "::error::The tag is $GITHUB_REF_NAME and the version is $version: tag v${version}."
+            exit 1
+          fi
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+      - name: Fetch the contract over HTTPS
+        run: git config --local url."https://github.com/".insteadOf "ssh://git@github.com/"
+      - name: Build the artefacts
+        if: ${{ inputs.build != '' }}
+        env:
+          BUILD: ${{ inputs.build }}
+        run: bash -euo pipefail -c "$BUILD"
+      - name: Stage the artefacts by bare name
+        env:
+          ARTIFACTS: ${{ inputs.artifacts }}
+        run: |
+          set -euo pipefail
+          mkdir -p release
+          while IFS= read -r pattern; do
+            [ -z "$pattern" ] && continue
+            mapfile -t matches < <(compgen -G "$pattern" || true)
+            if [ "${#matches[@]}" -eq 0 ]; then
+              echo "::error::No file matches the artefacts pattern: $pattern"
+              exit 1
+            fi
+            for file in "${matches[@]}"; do
+              [ -f "$file" ] || { echo "::error::$file is not a file."; exit 1; }
+              name="$(basename "$file")"
+              case "$name" in
+                release.json|SHA256SUMS|SHA256SUMS.minisig)
+                  echo "::error::$name is written by this workflow, not staged from the repository."
+                  exit 1
+                  ;;
+              esac
+              if [ -e "release/$name" ]; then
+                echo "::error::Two artefacts are named $name; the Release keeps bare filenames, so each name is used once."
+                exit 1
+              fi
+              cp -- "$file" "release/$name"
+            done
+          done <<< "$ARTIFACTS"
+          if [ -z "$(find release -maxdepth 1 -type f -print -quit)" ]; then
+            echo "::error::The artifacts input names no file."
+            exit 1
+          fi
+      - name: Write the CycloneDX bill of materials
+        env:
+          SBOM_COMMAND: ${{ inputs.sbom-command }}
+        run: |
+          set -euo pipefail
+          repo="${GITHUB_REPOSITORY#*/}"
+          sbom="release/${repo}-${GITHUB_REF_NAME}.sbom.cdx.json"
+          bash -euo pipefail -c "$SBOM_COMMAND" > "$sbom"
+          test -s "$sbom"
+          node -e '
+            const { readFileSync } = require("node:fs")
+            const bom = JSON.parse(readFileSync(process.argv[1], "utf8"))
+            if (bom.bomFormat !== "CycloneDX") {
+              console.error(process.argv[1] + " is not a CycloneDX bill of materials")
+              process.exit(1)
+            }
+          ' "$sbom"
+      - name: Whether this release is signed
+        id: signature
+        env:
+          RELEASE_MINISIGN_KEY: ${{ secrets.RELEASE_MINISIGN_KEY }}
+          RELEASE_MINISIGN_PUBLIC_KEY: ${{ vars.RELEASE_MINISIGN_PUBLIC_KEY }}
+        run: |
+          set -euo pipefail
+          if [ -n "${RELEASE_MINISIGN_KEY:-}" ] && [ -n "${RELEASE_MINISIGN_PUBLIC_KEY:-}" ]; then
+            echo "signature=minisign" >> "$GITHUB_OUTPUT"
+          elif [ -z "${RELEASE_MINISIGN_KEY:-}" ] && [ -z "${RELEASE_MINISIGN_PUBLIC_KEY:-}" ]; then
+            echo "signature=none" >> "$GITHUB_OUTPUT"
+            echo "This release is unsigned: no RELEASE_MINISIGN_KEY secret and no RELEASE_MINISIGN_PUBLIC_KEY variable are set (decision 0034)." >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "::error::RELEASE_MINISIGN_KEY and RELEASE_MINISIGN_PUBLIC_KEY go together: set both, or neither for an unsigned release."
+            exit 1
+          fi
+      - name: Write release.json
+        env:
+          SIGNATURE: ${{ steps.signature.outputs.signature }}
+          IMAGES: ${{ inputs.image-digests }}
+        run: |
+          set -euo pipefail
+          while IFS= read -r image; do
+            [ -z "$image" ] && continue
+            if ! [[ "$image" =~ ^ghcr\.io/[a-z0-9._/-]+@sha256:[0-9a-f]{64}$ ]]; then
+              echo "::error::$image is not a GHCR image pinned by digest: ghcr.io/owner/image@sha256:<64 hex>."
+              exit 1
+            fi
+          done <<< "${IMAGES:-}"
+          cat > "$RUNNER_TEMP/release-json.cjs" <<'JS'
+          const { createHash } = require("node:crypto")
+          const { readFileSync, readdirSync, writeFileSync } = require("node:fs")
+          const { join } = require("node:path")
+
+          const directory = "release"
+          const files = readdirSync(directory)
+            .filter((name) => name !== "release.json")
+            .sort()
+            .map((name) => ({
+              name,
+              sha256: createHash("sha256").update(readFileSync(join(directory, name))).digest("hex"),
+            }))
+          const images = (process.env.IMAGES || "")
+            .split("\n")
+            .map((line) => line.trim())
+            .filter(Boolean)
+          const manifest = {
+            repository: process.env.GITHUB_REPOSITORY,
+            version: process.env.VERSION,
+            tag: process.env.TAG,
+            commit: process.env.COMMIT,
+            signature: process.env.SIGNATURE,
+            files,
+            images,
+          }
+          writeFileSync(join(directory, "release.json"), `${JSON.stringify(manifest, null, 2)}\n`)
+          JS
+          TAG="$GITHUB_REF_NAME" COMMIT="$GITHUB_SHA" node "$RUNNER_TEMP/release-json.cjs"
+      - name: The sums, by bare filename, and the signature
+        env:
+          RELEASE_MINISIGN_KEY: ${{ secrets.RELEASE_MINISIGN_KEY }}
+          RELEASE_MINISIGN_PUBLIC_KEY: ${{ vars.RELEASE_MINISIGN_PUBLIC_KEY }}
+          SIGNATURE: ${{ steps.signature.outputs.signature }}
+        run: |
+          set -euo pipefail
+          (cd release && sha256sum -- * > SHA256SUMS)
+          (cd release && sha256sum --check --quiet SHA256SUMS)
+          if [ "$SIGNATURE" = "minisign" ]; then
+            command -v minisign > /dev/null || { echo "::error::minisign is missing on this runner and the release is signed."; exit 1; }
+            printf '%s\n' "$RELEASE_MINISIGN_KEY" > "$RUNNER_TEMP/release.key"
+            trap 'rm -f "$RUNNER_TEMP/release.key"' EXIT
+            minisign -S -s "$RUNNER_TEMP/release.key" -m release/SHA256SUMS -t "${GITHUB_REPOSITORY} ${GITHUB_REF_NAME}"
+            minisign -V -P "$RELEASE_MINISIGN_PUBLIC_KEY" -m release/SHA256SUMS
+            (cd release && sha256sum --check --quiet SHA256SUMS)
+          fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release
+          path: release/
+          if-no-files-found: error
+
+  publish:
+    name: publish the GitHub Release
+    needs: build
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release
+          path: release
+      - name: Check the files, and the signature when there is one
+        env:
+          RELEASE_MINISIGN_PUBLIC_KEY: ${{ vars.RELEASE_MINISIGN_PUBLIC_KEY }}
+        run: |
+          set -euo pipefail
+          (cd release && sha256sum --check --quiet SHA256SUMS)
+          if [ -f release/SHA256SUMS.minisig ]; then
+            command -v minisign > /dev/null || { echo "::error::minisign is missing on this runner and SHA256SUMS is signed."; exit 1; }
+            minisign -V -P "$RELEASE_MINISIGN_PUBLIC_KEY" -m release/SHA256SUMS
+          fi
+      - name: Create the Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          prerelease=""
+          case "$TAG" in *-*) prerelease="--prerelease" ;; esac
+          gh release create "$TAG" release/* --repo "$REPO" --verify-tag --title "$TAG" --generate-notes $prerelease

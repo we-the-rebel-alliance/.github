@@ -1,0 +1,171 @@
+# The reusable workflows
+
+Six `workflow_call` workflows in `.github/workflows/`. A repository calls one from its own workflow, names its runner,
+and pins the commit of this repository that it reviewed. Each workflow pins every action by commit, so a caller inherits
+one reviewed set of actions rather than its own copy.
+
+## How to call one
+
+- **Pin the commit, not a branch.** `uses:` names the full 40-character commit SHA of `.github` that you read. This
+  repository cuts no release, so there is no tag to pin. The examples below show `<40-character commit sha>` where the
+  SHA goes.
+- **Name the runner.** Every workflow takes `runner`, which is `boxd` in a private repository and `boxd-public` in a
+  public one. It has no default, so the caller states which one it is.
+- **Grant what the job needs.** A called workflow cannot hold more permission than its caller grants. The docs and CI
+  workflows need `contents: read`; the Pages deploy needs `pages: write` and `id-token: write`; a release needs
+  `contents: write`.
+- **Let `ci` need every job.** The repository's one required check is `ci`, and it needs each job above it, so a failed
+  or skipped job fails the check.
+
+## `reusable-docs.yml`
+
+Builds the MkDocs site with the repository's pinned `docs/requirements.txt` and `mkdocs build --strict`.
+
+```yaml
+jobs:
+  docs:
+    uses: we-the-rebel-alliance/.github/.github/workflows/reusable-docs.yml@<40-character commit sha>
+    with:
+      runner: boxd-public
+```
+
+The caller's `ci` job adds `docs` to its `needs`.
+
+## `reusable-docs-publish.yml`
+
+Builds the site and publishes it to GitHub Pages. The deploy job runs only on a push to `master`, so a manual run from
+another branch builds and stops. Turning Pages on is a repository setting, so the master does it.
+
+```yaml
+name: docs
+on:
+  push:
+    branches: [master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  pages:
+    permissions:
+      pages: write
+      id-token: write
+    uses: we-the-rebel-alliance/.github/.github/workflows/reusable-docs-publish.yml@<40-character commit sha>
+    with:
+      runner: boxd-public
+```
+
+A private repository publishes nothing: it calls `reusable-docs.yml` in its `ci.yml` and never this workflow.
+
+## `reusable-actionlint.yml`
+
+Runs actionlint 1.7.12, pinned by version and by the SHA-256 of its tarball, over every workflow. It writes the four
+organisation runner labels, `boxd`, `boxd-public`, `boxd-windows` and `boxd-deploy`, to a configuration file, so a
+caller needs no copy of the list.
+
+```yaml
+jobs:
+  actionlint:
+    uses: we-the-rebel-alliance/.github/.github/workflows/reusable-actionlint.yml@<40-character commit sha>
+    with:
+      runner: boxd-public
+```
+
+The caller's `ci` job adds `actionlint` to its `needs`.
+
+## `reusable-plugin-ci.yml`
+
+The canonical CI of an OpenCode plugin on plugin-contract. `check` runs lint, typecheck, the committed `dist/` that the
+sources produce, the tests, `plugin-kit check` and the generated docs check. `docs` builds the site, `actionlint` lints
+the workflows, `install` is an optional OpenCode smoke test, and `ci` is the aggregate.
+
+```yaml
+jobs:
+  ci:
+    uses: we-the-rebel-alliance/.github/.github/workflows/reusable-plugin-ci.yml@<40-character commit sha>
+    with:
+      runner: boxd-public
+      install: true
+```
+
+`install` is off unless the caller turns it on, because it downloads OpenCode. When it is on, `opencode-version`
+defaults to `2.4.1`. Name the calling job `ci`, so the required check is that job.
+
+## `reusable-plugin-release.yml`
+
+A `v*` tag on a commit of the default branch makes a non-draft GitHub Release from the committed `dist/`: the packed
+package, `conformance.json` from `plugin-kit check --json`, and bare-filename `SHA256SUMS`. It never publishes to npm
+and never uses `--clobber`.
+
+```yaml
+name: release
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  release:
+    permissions:
+      contents: write
+    uses: we-the-rebel-alliance/.github/.github/workflows/reusable-plugin-release.yml@<40-character commit sha>
+    with:
+      runner: boxd-public
+```
+
+The tag must be `v` followed by the version in `package.json`. Only the owner decides a release; an agent never pushes
+a tag on its own.
+
+## `reusable-service-release.yml`
+
+The release helper for a service, a platform or an app. It stages the files the caller names, writes a CycloneDX bill of
+materials and a `release.json` with every file's digest and every GHCR image digest, writes bare-filename
+`SHA256SUMS`, signs it when the minisign key and public key are set (decision 0034), and publishes a non-draft Release.
+
+```yaml
+name: release
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  release:
+    permissions:
+      contents: write
+    uses: we-the-rebel-alliance/.github/.github/workflows/reusable-service-release.yml@<40-character commit sha>
+    with:
+      runner: boxd
+      build: npm ci --ignore-scripts && npm run build
+      artifacts: |
+        dist/*.tgz
+        dist/*.json
+      image-digests: |
+        ghcr.io/we-the-rebel-alliance/messaging@sha256:0000000000000000000000000000000000000000000000000000000000000000
+    secrets: inherit
+```
+
+`secrets: inherit` passes `RELEASE_MINISIGN_KEY` when the repository has it. `RELEASE_MINISIGN_PUBLIC_KEY` is read from
+the caller's repository variables. With both set the release is signed and the signature is checked; with neither it is
+unsigned and `release.json` says so; with only one the run stops before it publishes anything.
+
+`artifacts` is one shell glob per line, relative to the repository root, and each file becomes a Release asset by its
+bare name. `build` is optional: leave it empty when the files are already in the repository. `sbom-command` defaults to
+`npm sbom --sbom-format cyclonedx`; another toolchain overrides it. `version` is optional: it defaults to
+`package.json`'s version, then to the tag without its leading `v`.
+
+## What a caller inherits
+
+| Workflow | Runner input | Write permission | Secrets |
+|---|---|---|---|
+| `reusable-docs.yml` | `boxd` or `boxd-public` | none | none |
+| `reusable-docs-publish.yml` | `boxd-public` | `pages: write`, `id-token: write` | none |
+| `reusable-actionlint.yml` | `boxd` or `boxd-public` | none | none |
+| `reusable-plugin-ci.yml` | `boxd` or `boxd-public` | none | none |
+| `reusable-plugin-release.yml` | `boxd` or `boxd-public` | `contents: write` | none |
+| `reusable-service-release.yml` | `boxd` or `boxd-public` | `contents: write` | `RELEASE_MINISIGN_KEY`, optional |

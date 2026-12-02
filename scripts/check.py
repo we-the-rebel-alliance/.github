@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
 """Check the organisation's defaults.
 
-The issue forms, the pull request template, the security policy and the profile that every
-repository of the organisation uses when it has none of its own. Run: python3 scripts/check.py
+The issue forms, the pull request template, the security policy, the profile, the documentation site and the six
+reusable workflows that every repository of the organisation uses when it has none of its own.
+Run: python3 scripts/check.py
 """
 
 from __future__ import annotations
 
+import re
 import sys
 from pathlib import Path
 
@@ -14,6 +16,39 @@ import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
 TEMPLATES = ROOT / ".github" / "ISSUE_TEMPLATE"
+WORKFLOWS = ROOT / ".github" / "workflows"
+
+# The six reusable workflows, by file name. Each takes the caller's runner and pins every action by commit.
+REUSABLE_WORKFLOWS = [
+    "reusable-actionlint.yml",
+    "reusable-docs-publish.yml",
+    "reusable-docs.yml",
+    "reusable-plugin-ci.yml",
+    "reusable-plugin-release.yml",
+    "reusable-service-release.yml",
+]
+
+# The teams of the organisation. A CODEOWNERS rule names one of these, never a person's login. Until
+# the master creates @we-the-rebel-alliance/rebels with write access here, this repository names the
+# owner, who resolves, so `codeowners/errors` stays empty (the W0-B review); the comment in
+# .github/CODEOWNERS names the team to restore.
+TEAMS = {
+    "@we-the-rebel-alliance/rebels",
+    "@we-the-rebel-alliance/plugin-maintainers",
+    "@we-the-rebel-alliance/contract-maintainers",
+}
+TEMPORARY_OWNERS = {"@joe-broadhead"}
+
+# The four runner labels our scale sets carry. actionlint refuses a label it does not know.
+RUNNER_LABELS = {"boxd", "boxd-public", "boxd-windows", "boxd-deploy"}
+
+# The exact docs pins of the repository style.
+DOCS_PINS = {
+    "mkdocs==1.6.1",
+    "mkdocs-material==9.7.7",
+    "mkdocs-minify-plugin==0.8.0",
+    "pymdown-extensions==11.0",
+}
 
 # The standard labels, from how-we-work/repository-style.md. A form may set only these, or an
 # `area:` or `ci:` label, and it normally sets none: the type is the form's `type`, not a label.
@@ -52,6 +87,9 @@ FORMS = {
 
 failures: list[str] = []
 
+# A `uses:` that names an action or a workflow, with its trailing version comment if it has one.
+USES = re.compile(r"^\s*(?:-\s*)?uses:\s*(\S+)(?:\s+#\s*(.*?))?\s*$", re.M)
+
 
 def fail(message: str) -> None:
     failures.append(message)
@@ -76,8 +114,53 @@ def load_yaml(path: Path):
         return None
 
 
+def trigger(workflow: dict, name: str):
+    """A workflow's trigger by name. PyYAML reads the bare `on:` key as the boolean True."""
+    on = workflow.get("on", workflow.get(True))
+    if not isinstance(on, dict):
+        return None
+    return on.get(name)
+
+
 def is_standard(label: str) -> bool:
     return label in STANDARD_LABELS or label.startswith("area:") or label.startswith("ci:")
+
+
+def action_pin_failures(text: str) -> list[str]:
+    """Every `uses:` names a 40-character commit SHA and a version comment; a local path is the exception."""
+    found: list[str] = []
+    for match in USES.finditer(text):
+        target, comment = match.group(1).strip("'\""), (match.group(2) or "").strip()
+        if target.startswith("./"):
+            continue
+        if not re.search(r"@[0-9a-f]{40}$", target):
+            found.append(f"{target} is not pinned to a 40-character commit SHA")
+        elif not comment.startswith("v"):
+            found.append(f"{target} has no version comment")
+    return found
+
+
+def codeowners_failures(text: str) -> list[str]:
+    """A CODEOWNERS file names teams only, and starts with the organisation's team for every file."""
+    found: list[str] = []
+    rules: list[tuple[str, list[str]]] = []
+    for line in text.splitlines():
+        line = line.split("#", 1)[0].strip()
+        if not line:
+            continue
+        parts = line.split()
+        pattern, owners = parts[0], parts[1:]
+        if not owners:
+            found.append(f"CODEOWNERS rule {pattern!r} names no owner")
+        for owner in owners:
+            if owner not in TEAMS and owner not in TEMPORARY_OWNERS:
+                found.append(f"CODEOWNERS owner {owner!r} is not one of the organisation's teams")
+        rules.append((pattern, owners))
+    if not rules:
+        found.append("CODEOWNERS has no rule")
+    elif rules[0] not in (("*", ["@we-the-rebel-alliance/rebels"]), ("*", ["@joe-broadhead"])):
+        found.append("CODEOWNERS does not start with the rebels team or the owner who reviews until it exists")
+    return found
 
 
 def check_form(filename: str, issue_type: str, fields: list[str]) -> None:
@@ -156,38 +239,254 @@ def check_config() -> None:
 
 
 def check_workflow() -> None:
-    path = ROOT / ".github" / "workflows" / "ci.yml"
+    """ci.yml: the triggers, the one aggregate, the docs job, actionlint and the action pins."""
+    path = WORKFLOWS / "ci.yml"
+    text = read(path)
     workflow = load_yaml(path)
     if not isinstance(workflow, dict):
         fail(f"{path.relative_to(ROOT)} is not a mapping")
         return
+    where = path.relative_to(ROOT)
+
+    if not re.search(r"^\s+merge_group:\s*$", text, flags=re.M):
+        fail(f"{where}: no merge_group trigger")
+    concurrency = workflow.get("concurrency")
+    if not isinstance(concurrency, dict):
+        fail(f"{where}: no concurrency")
+    else:
+        if concurrency.get("group") != "ci-${{ github.workflow }}-${{ github.ref }}":
+            fail(f"{where}: the concurrency group is {concurrency.get('group')!r}")
+        if concurrency.get("cancel-in-progress") != "${{ github.ref != 'refs/heads/master' }}":
+            fail(f"{where}: cancel-in-progress is {concurrency.get('cancel-in-progress')!r}")
+
     jobs = workflow.get("jobs")
     if not isinstance(jobs, dict) or not jobs:
-        fail(f"{path.relative_to(ROOT)}: no jobs")
+        fail(f"{where}: no jobs")
         return
     if "ci" not in jobs:
-        fail(f"{path.relative_to(ROOT)}: no ci job")
+        fail(f"{where}: no ci job")
         return
     ci = jobs["ci"]
     if ci.get("name") != "ci":
-        fail(f"{path.relative_to(ROOT)}: the ci job's name is {ci.get('name')!r}")
+        fail(f"{where}: the ci job's name is {ci.get('name')!r}")
+    if ci.get("if") != "always()":
+        fail(f"{where}: the ci job does not run with if: always()")
     needs = ci.get("needs") or []
     if isinstance(needs, str):
         needs = [needs]
     if set(needs) != set(jobs) - {"ci"}:
-        fail(f"{path.relative_to(ROOT)}: ci must need every other job")
+        fail(f"{where}: ci must need every other job")
     for job_id, job in jobs.items():
+        if not isinstance(job, dict):
+            fail(f"{where}: job {job_id} is not a mapping")
+            continue
+        if "uses" in job:
+            continue
         runner = job.get("runs-on")
         if not isinstance(runner, str) or not runner.startswith("boxd"):
-            fail(f"{path.relative_to(ROOT)}: job {job_id} runs on {runner!r}, not on our runners")
+            fail(f"{where}: job {job_id} runs on {runner!r}, not on our runners")
+
+    docs = jobs.get("docs")
+    if not isinstance(docs, dict):
+        fail(f"{where}: no docs job")
+    else:
+        if docs.get("runs-on") != "boxd-public":
+            fail(f"{where}: docs runs on {docs.get('runs-on')!r}, not on boxd-public")
+        runs = [str(step.get("run") or "") for step in docs.get("steps") or [] if isinstance(step, dict)]
+        if not any("mkdocs build --strict" in run for run in runs):
+            fail(f"{where}: the docs job does not run mkdocs build --strict")
+
+    actionlint = jobs.get("actionlint")
+    if not isinstance(actionlint, dict):
+        fail(f"{where}: no actionlint job")
+    elif not str(actionlint.get("uses", "")).endswith("reusable-actionlint.yml"):
+        fail(f"{where}: the actionlint job does not call reusable-actionlint.yml")
+
+    for workflow_path in sorted(WORKFLOWS.glob("*.yml")):
+        workflow_text = read(workflow_path)
+        for problem in action_pin_failures(workflow_text):
+            fail(f"{workflow_path.relative_to(ROOT)}: {problem}")
+        for match in re.finditer(r"^\s*runs-on:\s*(.+)$", workflow_text, flags=re.M):
+            runner = match.group(1).strip()
+            for word in ("ubuntu-", "windows-latest", "self-hosted", "macos-"):
+                if word in runner:
+                    fail(f"{workflow_path.relative_to(ROOT)}: runs on {runner!r}, which is not one of our runners")
+
+
+def check_docs_publish() -> None:
+    """docs.yml: a build and a Pages deploy, held to a push to master."""
+    path = WORKFLOWS / "docs.yml"
+    text = read(path)
+    workflow = load_yaml(path)
+    if not isinstance(workflow, dict):
+        fail(f"{path.relative_to(ROOT)} is not a mapping")
+        return
+    where = path.relative_to(ROOT)
+    jobs = workflow.get("jobs")
+    if not isinstance(jobs, dict):
+        fail(f"{where}: no jobs")
+        return
+    for job_id in ("build", "deploy"):
+        job = jobs.get(job_id)
+        if not isinstance(job, dict):
+            fail(f"{where}: no {job_id} job")
+        elif job.get("runs-on") != "boxd-public":
+            fail(f"{where}: {job_id} runs on {job.get('runs-on')!r}, not on boxd-public")
+    deploy = jobs.get("deploy")
+    if isinstance(deploy, dict):
+        condition = str(deploy.get("if") or "")
+        for part in ("github.event_name == 'push'", "github.ref == 'refs/heads/master'"):
+            if part not in condition:
+                fail(f"{where}: the deploy is not held to a push to master ({part!r})")
+    if "actions/deploy-pages@" not in text:
+        fail(f"{where}: no actions/deploy-pages step")
+    for permission in ("pages: write", "id-token: write"):
+        if permission not in text:
+            fail(f"{where}: no {permission!r} permission")
+
+
+def check_reusable(filename: str) -> None:
+    """A reusable workflow takes the caller's runner, and every one of its jobs runs there."""
+    path = WORKFLOWS / filename
+    workflow = load_yaml(path)
+    if not isinstance(workflow, dict):
+        fail(f"{path.relative_to(ROOT)} is not a mapping")
+        return
+    where = path.relative_to(ROOT)
+    call = trigger(workflow, "workflow_call")
+    if not isinstance(call, dict):
+        fail(f"{where}: no workflow_call trigger")
+        return
+    inputs = call.get("inputs")
+    runner = inputs.get("runner") if isinstance(inputs, dict) else None
+    if not isinstance(runner, dict):
+        fail(f"{where}: no runner input")
+    else:
+        if runner.get("required") is not True:
+            fail(f"{where}: the runner input is not required")
+        if runner.get("type") != "string":
+            fail(f"{where}: the runner input is not a string")
+        if not str(runner.get("description") or "").strip():
+            fail(f"{where}: the runner input has no description")
+    jobs = workflow.get("jobs")
+    if not isinstance(jobs, dict) or not jobs:
+        fail(f"{where}: no jobs")
+        return
+    for job_id, job in jobs.items():
+        if not isinstance(job, dict):
+            fail(f"{where}: job {job_id} is not a mapping")
+            continue
+        if job.get("runs-on") != "${{ inputs.runner }}":
+            fail(f"{where}: job {job_id} runs on {job.get('runs-on')!r}, not on the caller's runner")
+
+
+def check_actionlint_config() -> None:
+    path = ROOT / ".github" / "actionlint.yaml"
+    config = load_yaml(path)
+    if not isinstance(config, dict):
+        fail(f"{path.relative_to(ROOT)} is not a mapping")
+        return
+    labels = (config.get("self-hosted-runner") or {}).get("labels") or []
+    missing = RUNNER_LABELS - set(labels)
+    if missing:
+        fail(f"{path.relative_to(ROOT)}: no {', '.join(sorted(missing))} label")
+
+
+def check_docs() -> None:
+    """The MkDocs site the repository style asks for, with the contract page and a caller example for each workflow."""
+    for relative in (
+        "mkdocs.yml",
+        "docs/index.md",
+        "docs/requirements.txt",
+        "docs/reference/contract.md",
+        "docs/stylesheets/extra.css",
+        "docs/javascripts/mermaid-init.js",
+    ):
+        read(ROOT / relative)
+
+    requirements = read(ROOT / "docs" / "requirements.txt")
+    pins = {line.strip() for line in requirements.splitlines() if line.strip() and not line.startswith("#")}
+    if pins != DOCS_PINS:
+        fail(f"docs/requirements.txt: pins {sorted(pins)}, expected the four standard pins")
+
+    config = read(ROOT / "mkdocs.yml")
+    for needle, message in (
+        ("site_name: .github", "mkdocs.yml does not name the site"),
+        ("site_url: https://we-the-rebel-alliance.github.io/.github/", "mkdocs.yml has no public site_url"),
+        ("repo_url: https://github.com/we-the-rebel-alliance/.github", "mkdocs.yml has no repo_url"),
+        ("repo_name: .github", "mkdocs.yml does not name the repository"),
+        ("edit_uri: edit/master/docs/", "mkdocs.yml does not edit docs/ on master"),
+        ("strict: true", "mkdocs.yml does not set strict: true"),
+        ("name: material", "mkdocs.yml is not the Material theme"),
+        ("  - tables", "mkdocs.yml has no tables extension"),
+        ("name: mermaid", "mkdocs.yml has no mermaid fence"),
+        ("https://unpkg.com/mermaid@", "mkdocs.yml does not pin mermaid"),
+    ):
+        if needle not in config:
+            fail(f"mkdocs.yml: {message}")
+
+    nav = config.split("nav:", 1)[1] if "nav:" in config else ""
+    names = re.findall(r"^\s{2}-\s+([A-Za-z][A-Za-z ]*):", nav, flags=re.M)
+    if names[:1] != ["Home"]:
+        fail("mkdocs.yml: the nav does not start with Home")
+    if names != ["Home", "Reference", "Development"]:
+        fail(f"mkdocs.yml: the nav is {names}, not Home, Reference and Development in that order")
+
+    page = read(ROOT / "docs" / "reference" / "reusable-workflows.md")
+    for filename in REUSABLE_WORKFLOWS:
+        if f"{filename}@" not in page:
+            fail(f"docs/reference/reusable-workflows.md: no caller example for {filename}")
+
+
+def check_repository_files() -> None:
+    """The public repository's own files, and the licence the README links."""
+    readme = read(ROOT / "README.md")
+    for heading in (
+        "## What it does",
+        "## Contract",
+        "## Highlights",
+        "## 30-second start",
+        "## Documentation",
+        "## Development",
+        "## Release",
+        "## Licence",
+    ):
+        if heading not in readme:
+            fail(f"README.md has no {heading!r}")
+    for line in ("**For:**", "**Not for:**", "**Publishes:**", "**Consumes:**", "**Run by:**"):
+        if line not in readme:
+            fail(f"README.md's contract has no {line!r}")
+    if "](LICENSE)" not in readme:
+        fail("README.md does not link LICENSE")
+
+    licence = read(ROOT / "LICENSE")
+    if not licence.startswith("MIT License"):
+        fail("LICENSE is not the MIT licence")
+
+    agents = read(ROOT / "AGENTS.md")
+    if "docs/reference/" not in agents:
+        fail("AGENTS.md does not point at docs/reference/")
+    read(ROOT / "CONTRIBUTING.md")
+    changelog = read(ROOT / "CHANGELOG.md")
+    if "## " not in changelog:
+        fail("CHANGELOG.md has no entry")
+
+    codeowners = read(ROOT / ".github" / "CODEOWNERS")
+    for problem in codeowners_failures(codeowners):
+        fail(f".github/CODEOWNERS: {problem}")
 
 
 def main() -> int:
     for relative in (
         "README.md",
+        "AGENTS.md",
+        "CONTRIBUTING.md",
+        "CHANGELOG.md",
+        "LICENSE",
         "pull_request_template.md",
         "SECURITY.md",
         "requirements.txt",
+        ".github/CODEOWNERS",
         "profile/README.md",
     ):
         read(ROOT / relative)
@@ -201,6 +500,12 @@ def main() -> int:
         check_form(filename, issue_type, fields)
     check_config()
     check_workflow()
+    check_docs_publish()
+    for filename in REUSABLE_WORKFLOWS:
+        check_reusable(filename)
+    check_actionlint_config()
+    check_docs()
+    check_repository_files()
 
     security = read(ROOT / "SECURITY.md")
     for phrase in ("private vulnerability reporting", "do not open a public issue"):
@@ -214,24 +519,21 @@ def main() -> int:
 
     profile = read(ROOT / "profile" / "README.md")
     for url in (
-        "https://we-the-rebel-alliance.github.io/principles/",
-        "https://we-the-rebel-alliance.github.io/principles/how-we-work/repositories/",
+        "https://github.com/we-the-rebel-alliance/principles",
+        "https://github.com/we-the-rebel-alliance/principles/blob/master/how-we-work/repositories.md",
     ):
         if url not in profile:
             fail(f"profile/README.md does not link {url}")
 
-    readme = read(ROOT / "README.md")
-    for heading in ("## What it does", "## Contract", "## Highlights", "## Documentation", "## Development", "## Release"):
-        if heading not in readme:
-            fail(f"README.md has no {heading!r}")
-    for line in ("**For:**", "**Not for:**", "**Publishes:**", "**Consumes:**", "**Run by:**"):
-        if line not in readme:
-            fail(f"README.md's contract has no {line!r}")
+    # principles is private, so its Pages site does not resolve for a reader here. Link the repository instead.
+    for relative in ("README.md", "profile/README.md", "docs/index.md", "docs/reference/contract.md"):
+        if "we-the-rebel-alliance.github.io/principles" in read(ROOT / relative):
+            fail(f"{relative}: links the private principles site; link the repository instead")
 
     for path in ROOT.rglob("*"):
         if (
             path.is_file()
-            and not {".git", ".venv", "__pycache__"}.intersection(path.parts)
+            and not {".git", ".venv", "__pycache__", "site"}.intersection(path.parts)
             and path.suffix in {".md", ".yml", ".py", ".txt"}
             and "\u2014" in path.read_text(encoding="utf-8")
         ):
@@ -239,10 +541,10 @@ def main() -> int:
 
     if failures:
         print("The organisation's defaults are not valid:")
-        for failure in failures:
+        for failure in dict.fromkeys(failures):
             print(f"  - {failure}")
         return 1
-    print("The three forms, the templates, the policy and the profile are valid.")
+    print("The forms, the workflows, the site, the repository files and the profile are valid.")
     return 0
 
 
