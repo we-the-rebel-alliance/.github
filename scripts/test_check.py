@@ -44,19 +44,21 @@ class ActionPins(unittest.TestCase):
 
 
 class Codeowners(unittest.TestCase):
-    def test_the_team_rule_passes(self):
-        self.assertEqual(check.codeowners_failures("* @we-the-rebel-alliance/rebels\n"), [])
+    def test_the_maintainers_rule_passes(self):
+        self.assertEqual(check.codeowners_failures("* @we-the-rebel-alliance/maintainers\n"), [])
 
-    def test_the_temporary_owner_passes(self):
-        self.assertEqual(check.codeowners_failures("* @joe-broadhead\n"), [])
+    def test_the_old_rebels_team_fails(self):
+        self.assertTrue(check.codeowners_failures("* @we-the-rebel-alliance/rebels\n"))
 
-    def test_a_person_fails(self):
-        problems = check.codeowners_failures("* @someone\n")
-        self.assertTrue(any("organisation's teams" in problem for problem in problems))
+    def test_the_old_temporary_owner_fails(self):
+        self.assertTrue(check.codeowners_failures("* @joe-broadhead\n"))
 
-    def test_another_first_rule_fails(self):
-        problems = check.codeowners_failures("docs/ @we-the-rebel-alliance/rebels\n* @we-the-rebel-alliance/rebels\n")
-        self.assertTrue(any("does not start with" in problem for problem in problems))
+    def test_a_comment_fails(self):
+        text = "# The maintainers review every file.\n* @we-the-rebel-alliance/maintainers\n"
+        self.assertTrue(check.codeowners_failures(text))
+
+    def test_a_missing_newline_fails(self):
+        self.assertTrue(check.codeowners_failures("* @we-the-rebel-alliance/maintainers"))
 
 
 class Triggers(unittest.TestCase):

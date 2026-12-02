@@ -4,6 +4,8 @@ Every change to the organisation's defaults, newest first.
 
 ## 2026-12-02
 
+- Sets `.github/CODEOWNERS` to `* @we-the-rebel-alliance/maintainers`, the team that reviews every file in this
+  repository, and makes the check require exactly that line.
 - Adds six reusable `workflow_call` workflows: docs, docs publish, actionlint, plugin CI, plugin release and service
   release. Each takes `boxd` or `boxd-public` as its runner, pins every action by commit, and has a caller example in
   [docs/reference/reusable-workflows.md](docs/reference/reusable-workflows.md).

@@ -28,17 +28,6 @@ REUSABLE_WORKFLOWS = [
     "reusable-service-release.yml",
 ]
 
-# The teams of the organisation. A CODEOWNERS rule names one of these, never a person's login. Until
-# the master creates @we-the-rebel-alliance/rebels with write access here, this repository names the
-# owner, who resolves, so `codeowners/errors` stays empty (the W0-B review); the comment in
-# .github/CODEOWNERS names the team to restore.
-TEAMS = {
-    "@we-the-rebel-alliance/rebels",
-    "@we-the-rebel-alliance/plugin-maintainers",
-    "@we-the-rebel-alliance/contract-maintainers",
-}
-TEMPORARY_OWNERS = {"@joe-broadhead"}
-
 # The four runner labels our scale sets carry. actionlint refuses a label it does not know.
 RUNNER_LABELS = {"boxd", "boxd-public", "boxd-windows", "boxd-deploy"}
 
@@ -141,26 +130,11 @@ def action_pin_failures(text: str) -> list[str]:
 
 
 def codeowners_failures(text: str) -> list[str]:
-    """A CODEOWNERS file names teams only, and starts with the organisation's team for every file."""
-    found: list[str] = []
-    rules: list[tuple[str, list[str]]] = []
-    for line in text.splitlines():
-        line = line.split("#", 1)[0].strip()
-        if not line:
-            continue
-        parts = line.split()
-        pattern, owners = parts[0], parts[1:]
-        if not owners:
-            found.append(f"CODEOWNERS rule {pattern!r} names no owner")
-        for owner in owners:
-            if owner not in TEAMS and owner not in TEMPORARY_OWNERS:
-                found.append(f"CODEOWNERS owner {owner!r} is not one of the organisation's teams")
-        rules.append((pattern, owners))
-    if not rules:
-        found.append("CODEOWNERS has no rule")
-    elif rules[0] not in (("*", ["@we-the-rebel-alliance/rebels"]), ("*", ["@joe-broadhead"])):
-        found.append("CODEOWNERS does not start with the rebels team or the owner who reviews until it exists")
-    return found
+    """This repository's CODEOWNERS is exactly the maintainers team for every file, and nothing else."""
+    expected = "* @we-the-rebel-alliance/maintainers\n"
+    if text != expected:
+        return [f"CODEOWNERS is not exactly {expected!r}"]
+    return []
 
 
 def check_form(filename: str, issue_type: str, fields: list[str]) -> None:
