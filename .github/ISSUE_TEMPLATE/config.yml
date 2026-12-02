@@ -1,0 +1,5 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Report a vulnerability privately
+    url: https://github.com/we-the-rebel-alliance/.github/blob/master/SECURITY.md
+    about: Do not report a vulnerability in a public issue. The security policy says how to report it privately.

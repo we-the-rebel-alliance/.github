@@ -1,0 +1,47 @@
+name: ci
+
+# The organisation's defaults are files GitHub reads: the issue forms, the pull request template,
+# the security policy and the profile. The check proves that each is present and valid, that every
+# form asks for the fields the organisation needs, and that the one required check, `ci`, fails
+# when the check fails.
+#
+# Public repository: every job asks for the organisation's public runner, `boxd-public`, by name.
+
+on:
+  pull_request:
+  push:
+    branches: [master]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    name: check
+    runs-on: boxd-public
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the check's one package
+        run: |
+          python3 -m venv .venv
+          .venv/bin/pip install --disable-pip-version-check -r requirements.txt
+      - name: The forms, the templates, the policy and the profile
+        run: .venv/bin/python scripts/check.py
+
+  ci:
+    name: ci
+    if: always()
+    runs-on: boxd-public
+    timeout-minutes: 5
+    needs: [check]
+    steps:
+      - name: The check passed
+        run: |
+          test "${{ needs.check.result }}" = "success"

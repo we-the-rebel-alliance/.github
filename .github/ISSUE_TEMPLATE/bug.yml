@@ -1,0 +1,52 @@
+name: Bug
+description: Something that does not work as it should.
+type: Bug
+body:
+  - type: markdown
+    attributes:
+      value: |
+        A bug is something that does not work as it should. Keep secrets, tokens and other people's
+        data out of this issue, and report a vulnerability through SECURITY.md.
+  - type: textarea
+    id: happened
+    attributes:
+      label: What happened
+      description: What you did, and what happened instead.
+      placeholder: I chose a folder, and the page stayed on the old one.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What should have happened
+      description: What you expected, and why.
+      placeholder: The page shows the folder I chose, and its files load.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: How to repeat it
+      description: The steps, in order, from a fresh start where you can.
+      placeholder: |
+        1. Open a workspace
+        2. Choose a folder
+        3. Watch the page
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: The version
+      description: The release tag, or the commit, and the app or host you ran it in.
+      placeholder: v0.0.0, on the desktop app for macOS
+    validations:
+      required: true
+  - type: textarea
+    id: affected
+    attributes:
+      label: Who is affected
+      description: The people, teams or deployments that meet it, and how widely.
+      placeholder: Everyone who opens a workspace on a second monitor; one person saw it on Linux.
+    validations:
+      required: true

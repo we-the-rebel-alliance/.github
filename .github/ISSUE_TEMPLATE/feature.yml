@@ -1,0 +1,66 @@
+name: Feature
+description: Something a person can do that they could not do before.
+type: Feature
+body:
+  - type: markdown
+    attributes:
+      value: |
+        A feature is something a person can do that they could not do before. Say what they can do,
+        not which files move. Keep secrets, tokens and other people's data out of this issue, and
+        report a vulnerability through SECURITY.md.
+  - type: textarea
+    id: serves
+    attributes:
+      label: Who it serves
+      description: The person, team, builder or operator, and what they need it for.
+      placeholder: A person who pairs a phone with their host.
+    validations:
+      required: true
+  - type: textarea
+    id: problem
+    attributes:
+      label: The problem
+      description: What they cannot do today, and why that matters.
+      placeholder: Pairing needs a cable, so a phone cannot join a host on another desk.
+    validations:
+      required: true
+  - type: textarea
+    id: outcome
+    attributes:
+      label: The outcome
+      description: What they can do when it is done, in one or two sentences.
+      placeholder: A person pairs a phone by scanning a code on the host.
+    validations:
+      required: true
+  - type: textarea
+    id: proof
+    attributes:
+      label: How we will know it works
+      description: The test, measure or observation that proves it. Name a test where one can hold it.
+      placeholder: A test signs in from a phone without a cable, at 1440 and at 390.
+    validations:
+      required: true
+  - type: textarea
+    id: source
+    attributes:
+      label: Who asked for it, and the evidence
+      description: The person and the date, and where it is written, such as a decision, a comment or a feedback channel.
+      placeholder: The owner, 24 November 2026, in the roadmap review.
+    validations:
+      required: true
+  - type: textarea
+    id: opencode
+    attributes:
+      label: What OpenCode already offers
+      description: The OpenCode release and the part that nearly does this, and why we build rather than use it. Decision 0006 makes this a gate before validation.
+      placeholder: OpenCode 2.4.1 has no pairing route, and its public API has no extension point for one.
+    validations:
+      required: true
+  - type: textarea
+    id: controls
+    attributes:
+      label: The controls it touches
+      description: The access, data or change controls it touches, and the evidence each produces, or "none". The compliance page names them.
+      placeholder: A pairing grant, recorded in the audit log, with a test that refuses a wrong code.
+    validations:
+      required: true
