@@ -1,23 +1,26 @@
 name: ci
 
-# The organisation's defaults are files GitHub reads: the issue forms, the pull request template,
-# the security policy and the profile. The check proves that each is present and valid, that every
-# form asks for the fields the organisation needs, and that the one required check, `ci`, fails
-# when the check fails.
+# The organisation's defaults are files GitHub reads, and the six reusable workflows every repository calls. The check
+# proves that each default is present and valid, that every form asks for the fields the organisation needs, and that
+# the reusable workflows take their runner as an input and pin every action by commit. `docs` builds this repository's
+# own site with `mkdocs build --strict`, `actionlint` lints every workflow through the reusable workflow, and `ci` is
+# the one required check: it runs even when a job it needs failed, and fails unless every one of them succeeded.
 #
-# Public repository: every job asks for the organisation's public runner, `boxd-public`, by name.
+# Public repository: every job asks for the organisation's public runner, `boxd-public`, by name. A pull request from a
+# fork waits for approval before it runs there, so it never reaches the runner unreviewed.
 
 on:
   pull_request:
   push:
     branches: [master]
+  merge_group:
 
 permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/master' }}
 
 jobs:
   check:
@@ -32,16 +35,49 @@ jobs:
         run: |
           python3 -m venv .venv
           .venv/bin/pip install --disable-pip-version-check -r requirements.txt
-      - name: The forms, the templates, the policy and the profile
+      - name: The checks' own tests
+        run: .venv/bin/python -m unittest discover -s scripts -p 'test_*.py'
+      - name: The forms, the templates, the policy, the workflows and the profile
         run: .venv/bin/python scripts/check.py
+
+  docs:
+    name: docs
+    runs-on: boxd-public
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the pinned docs tools
+        run: |
+          set -euo pipefail
+          python3 -m venv "$RUNNER_TEMP/docs"
+          "$RUNNER_TEMP/docs/bin/pip" install --disable-pip-version-check -r docs/requirements.txt
+          echo "$RUNNER_TEMP/docs/bin" >> "$GITHUB_PATH"
+      - name: Build the site
+        run: mkdocs build --strict --site-dir "$RUNNER_TEMP/site"
+
+  actionlint:
+    name: actionlint
+    uses: ./.github/workflows/reusable-actionlint.yml
+    with:
+      runner: boxd-public
 
   ci:
     name: ci
     if: always()
     runs-on: boxd-public
     timeout-minutes: 5
-    needs: [check]
+    needs: [check, docs, actionlint]
     steps:
-      - name: The check passed
+      - name: Every job passed
+        env:
+          CHECK: ${{ needs.check.result }}
+          DOCS: ${{ needs.docs.result }}
+          ACTIONLINT: ${{ needs.actionlint.result }}
         run: |
-          test "${{ needs.check.result }}" = "success"
+          set -euo pipefail
+          echo "check=$CHECK docs=$DOCS actionlint=$ACTIONLINT"
+          test "$CHECK" = "success"
+          test "$DOCS" = "success"
+          test "$ACTIONLINT" = "success"

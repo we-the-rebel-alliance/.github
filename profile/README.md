@@ -2,9 +2,9 @@
 
 We build toqan jelly, an agent that does the work with you, and the platform, services and plugins behind it.
 
-How and why we build is written once, in [principles](https://github.com/we-the-rebel-alliance/principles): the vision, the seven first principles, each product's vision, the architecture, how we work and the ledger of decisions. Read it at [the principles site](https://we-the-rebel-alliance.github.io/principles/).
+How and why we build is written once, in [principles](https://github.com/we-the-rebel-alliance/principles): the vision, the seven first principles, each product's vision, the architecture, how we work and the ledger of decisions.
 
-Every repository, what it is and which product it belongs to, is on [the map](https://we-the-rebel-alliance.github.io/principles/how-we-work/repositories/).
+Every repository, what it is and which product it belongs to, is on [the map](https://github.com/we-the-rebel-alliance/principles/blob/master/how-we-work/repositories.md).
 
 ## Where to start
 

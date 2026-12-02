@@ -1,0 +1,43 @@
+name: reusable docs
+
+# Builds a repository's MkDocs site from its pinned docs/requirements.txt with `mkdocs build --strict`, so a page the
+# nav does not name or a link that resolves nowhere fails the repository's required check.
+#
+# Another repository calls it from its own ci.yml, pinning the commit it reviewed:
+#
+#   docs:
+#     uses: we-the-rebel-alliance/.github/.github/workflows/reusable-docs.yml@<40-character commit sha>
+#     with:
+#       runner: boxd-public
+#
+# and its `ci` job needs `docs`. The runner is `boxd` in a private repository and `boxd-public` in a public one
+# (decision 0025). A public repository publishes its site with reusable-docs-publish.yml; this workflow only builds.
+
+on:
+  workflow_call:
+    inputs:
+      runner:
+        description: Our runner, `boxd` in a private repository or `boxd-public` in a public one.
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  docs:
+    name: docs
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the pinned docs tools
+        run: |
+          set -euo pipefail
+          python3 -m venv "$RUNNER_TEMP/docs"
+          "$RUNNER_TEMP/docs/bin/pip" install --disable-pip-version-check -r docs/requirements.txt
+          echo "$RUNNER_TEMP/docs/bin" >> "$GITHUB_PATH"
+      - name: Build the site
+        run: mkdocs build --strict --site-dir "$RUNNER_TEMP/site"

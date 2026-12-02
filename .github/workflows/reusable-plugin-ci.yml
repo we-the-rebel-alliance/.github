@@ -1,0 +1,199 @@
+name: reusable plugin ci
+
+# The canonical CI of an OpenCode plugin on plugin-contract: `check` runs the code gate, `docs` builds the MkDocs site,
+# `actionlint` lints the workflows, an optional `install` proves the pushed commit installs in OpenCode, and `ci` is the
+# aggregate that passes only when every job it needs passed.
+#
+# Another repository calls it as its required `ci` job, pinning the commit it reviewed:
+#
+#   jobs:
+#     ci:
+#       uses: we-the-rebel-alliance/.github/.github/workflows/reusable-plugin-ci.yml@<40-character commit sha>
+#       with:
+#         runner: boxd-public
+#         install: true
+#
+# The runner is `boxd` in a private repository and `boxd-public` in a public one (decision 0025). The code gate is one
+# path: lint, typecheck, the committed dist/ that the sources produce, the tests, and plugin-kit's conformance and docs
+# checks. `install` is off unless the caller turns it on, because it downloads OpenCode.
+
+on:
+  workflow_call:
+    inputs:
+      runner:
+        description: Our runner, `boxd` in a private repository or `boxd-public` in a public one.
+        required: true
+        type: string
+      install:
+        description: Install the pushed commit in OpenCode as a smoke test.
+        required: false
+        type: boolean
+        default: false
+      opencode-version:
+        description: The OpenCode release the install smoke test installs.
+        required: false
+        type: string
+        default: "2.4.1"
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: check
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - name: Fetch the contract over HTTPS
+        # The contract is a public repository, and npm records its GitHub dependency over ssh. A runner has no key.
+        run: git config --global url."https://github.com/".insteadOf "ssh://git@github.com/"
+      - run: npm ci --ignore-scripts
+      - run: npm run lint
+      - run: npm run typecheck
+      - name: The committed bundle is the one the sources produce
+        run: npm run bundle && git diff --exit-code dist/
+      - run: npm test
+      - name: The plugin passes the contract
+        run: npx --no-install plugin-kit check
+      - name: The generated docs match the manifest
+        run: npx --no-install plugin-kit docs --check
+
+  docs:
+    name: docs
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the pinned docs tools
+        run: |
+          set -euo pipefail
+          python3 -m venv "$RUNNER_TEMP/docs"
+          "$RUNNER_TEMP/docs/bin/pip" install --disable-pip-version-check -r docs/requirements.txt
+          echo "$RUNNER_TEMP/docs/bin" >> "$GITHUB_PATH"
+      - name: Build the site
+        run: mkdocs build --strict --site-dir "$RUNNER_TEMP/site"
+
+  actionlint:
+    name: actionlint
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install actionlint
+        env:
+          ACTIONLINT_VERSION: 1.7.12
+          ACTIONLINT_SHA256: 8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/actionlint"
+          mkdir -p "$work" "$RUNNER_TEMP/bin"
+          curl -fsSL --retry 5 --retry-delay 5 --retry-all-errors --connect-timeout 20 \
+            -o "$work/actionlint.tar.gz" \
+            "https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}/actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz"
+          echo "${ACTIONLINT_SHA256}  ${work}/actionlint.tar.gz" | sha256sum --check --quiet
+          tar -xzf "$work/actionlint.tar.gz" -C "$work" actionlint
+          install -m 0755 "$work/actionlint" "$RUNNER_TEMP/bin/actionlint"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+      - name: Lint every workflow with the org's runner labels
+        run: |
+          set -euo pipefail
+          cat > "$RUNNER_TEMP/actionlint.yaml" <<'YAML'
+          self-hosted-runner:
+            labels:
+              - boxd
+              - boxd-public
+              - boxd-windows
+              - boxd-deploy
+          YAML
+          actionlint -color -config-file "$RUNNER_TEMP/actionlint.yaml"
+
+  install:
+    name: install
+    if: ${{ inputs.install }}
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - name: Install OpenCode in an isolated HOME
+        env:
+          OPENCODE_VERSION: ${{ inputs.opencode-version }}
+          # Keep OpenCode's binary, config, cache, data and state out of the runner's home.
+          HOME: ${{ runner.temp }}/plugin-home
+          XDG_CONFIG_HOME: ${{ runner.temp }}/plugin-home/.config
+          XDG_CACHE_HOME: ${{ runner.temp }}/plugin-home/.cache
+          XDG_DATA_HOME: ${{ runner.temp }}/plugin-home/.local/share
+          XDG_STATE_HOME: ${{ runner.temp }}/plugin-home/.local/state
+          XDG_RUNTIME_DIR: ${{ runner.temp }}/plugin-home/.run
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME" "$XDG_CONFIG_HOME" "$XDG_CACHE_HOME" "$XDG_DATA_HOME" "$XDG_STATE_HOME" "$XDG_RUNTIME_DIR"
+          chmod 700 "$XDG_RUNTIME_DIR"
+          curl -fsSL https://opencode.ai/v2/install | bash -s -- --version "$OPENCODE_VERSION" --no-modify-path
+          "$HOME/.opencode/bin/opencode" --version
+      - name: Install the pushed commit as an OpenCode plugin
+        env:
+          # The pull request's merge commit is not fetchable from a plain clone; install the pushed head instead. A
+          # fork's head lives in the fork, this repository's head here.
+          REPO: ${{ github.event.pull_request.head.repo.full_name || github.repository }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          HOME: ${{ runner.temp }}/plugin-home
+          XDG_CONFIG_HOME: ${{ runner.temp }}/plugin-home/.config
+          XDG_CACHE_HOME: ${{ runner.temp }}/plugin-home/.cache
+          XDG_DATA_HOME: ${{ runner.temp }}/plugin-home/.local/share
+          XDG_STATE_HOME: ${{ runner.temp }}/plugin-home/.local/state
+          XDG_RUNTIME_DIR: ${{ runner.temp }}/plugin-home/.run
+        run: |
+          set -euo pipefail
+          export PATH="$HOME/.opencode/bin:$PATH"
+          package="$(node -p "require('./package.json').name")"
+          case "$package" in
+            @we-the-rebel-alliance/*) ;;
+            *) echo "package.json names $package, not a package on the @we-the-rebel-alliance scope" >&2; exit 1 ;;
+          esac
+          opencode plugin add "github:${REPO}#${HEAD_SHA}"
+          entry="$(find "$HOME/.cache/opencode/npm" -path "*/node_modules/$package/dist/index.js" -print -quit)"
+          test -n "$entry" || { echo "the installed package $package carries no dist/index.js" >&2; exit 1; }
+          echo "the installed package $package carries $entry"
+
+  ci:
+    name: ci
+    # Fail closed: a skipped job is not a pass for a required check, so the aggregate always runs and compares every
+    # result. `install` may be skipped, and only when the caller left it off.
+    if: always()
+    needs: [check, docs, actionlint, install]
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 5
+    steps:
+      - name: Every job passed
+        env:
+          CHECK: ${{ needs.check.result }}
+          DOCS: ${{ needs.docs.result }}
+          ACTIONLINT: ${{ needs.actionlint.result }}
+          INSTALL: ${{ needs.install.result }}
+        run: |
+          set -euo pipefail
+          echo "check=$CHECK docs=$DOCS actionlint=$ACTIONLINT install=$INSTALL"
+          test "$CHECK" = "success"
+          test "$DOCS" = "success"
+          test "$ACTIONLINT" = "success"
+          case "$INSTALL" in
+            success|skipped) ;;
+            *) echo "install is $INSTALL; it must succeed or be skipped" >&2; exit 1 ;;
+          esac

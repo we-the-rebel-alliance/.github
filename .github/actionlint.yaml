@@ -1,0 +1,9 @@
+# The runner labels our scale sets carry, so actionlint knows a label that GitHub does not host
+# (decisions 0011 and 0025). A repository that runs actionlint locally keeps this list; the
+# reusable-actionlint.yml workflow writes the same list for the repositories that call it.
+self-hosted-runner:
+  labels:
+    - boxd
+    - boxd-public
+    - boxd-windows
+    - boxd-deploy
