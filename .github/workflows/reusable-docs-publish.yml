@@ -47,6 +47,11 @@ jobs:
     runs-on: ${{ inputs.runner }}
     timeout-minutes: 15
     steps:
+      - name: A public repository only
+        if: github.event.repository.private
+        run: |
+          echo "::error::A private repository publishes no docs site; it builds with reusable-docs.yml in its ci.yml."
+          exit 1
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
