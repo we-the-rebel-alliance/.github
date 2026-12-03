@@ -61,6 +61,38 @@ class Codeowners(unittest.TestCase):
         self.assertTrue(check.codeowners_failures("* @we-the-rebel-alliance/maintainers"))
 
 
+class CallingCi(unittest.TestCase):
+    def test_a_job_named_ci_that_calls_a_reusable_workflow_fails(self):
+        workflow = yaml.safe_load(
+            "jobs:\n"
+            "  ci:\n"
+            "    uses: we-the-rebel-alliance/.github/.github/workflows/reusable-plugin-ci.yml"
+            "@3d3c42e5aac5ba805825da76410c181273ba90b1\n"
+        )
+        problems = check.calling_ci_failures(workflow)
+        self.assertEqual(len(problems), 1)
+        self.assertIn("ci / <job>", problems[0])
+
+    def test_a_plugin_caller_with_a_plain_ci_job_passes(self):
+        workflow = yaml.safe_load(
+            "jobs:\n"
+            "  plugin:\n"
+            "    uses: we-the-rebel-alliance/.github/.github/workflows/reusable-plugin-ci.yml"
+            "@3d3c42e5aac5ba805825da76410c181273ba90b1\n"
+            "  ci:\n"
+            "    if: always()\n"
+            "    needs: [plugin]\n"
+            "    runs-on: boxd-public\n"
+            "    steps:\n"
+            '      - run: test "${{ needs.plugin.result }}" = success\n'
+        )
+        self.assertEqual(check.calling_ci_failures(workflow), [])
+
+    def test_a_ci_job_with_no_uses_passes(self):
+        workflow = yaml.safe_load("jobs:\n  ci:\n    runs-on: boxd-public\n    steps:\n      - run: true\n")
+        self.assertEqual(check.calling_ci_failures(workflow), [])
+
+
 class Triggers(unittest.TestCase):
     def test_workflow_call_is_found_under_the_boolean_on_key(self):
         workflow = yaml.safe_load(

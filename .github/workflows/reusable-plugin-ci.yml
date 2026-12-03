@@ -4,14 +4,18 @@ name: reusable plugin ci
 # `actionlint` lints the workflows, an optional `install` proves the pushed commit installs in OpenCode, and `ci` is the
 # aggregate that passes only when every job it needs passed.
 #
-# Another repository calls it as its required `ci` job, pinning the commit it reviewed:
+# Another repository calls it from its own ci.yml, pinning the commit it reviewed:
 #
 #   jobs:
-#     ci:
+#     plugin:
 #       uses: we-the-rebel-alliance/.github/.github/workflows/reusable-plugin-ci.yml@<40-character commit sha>
 #       with:
 #         runner: boxd-public
 #         install: true
+#
+# and its plain `ci` job needs `plugin`. A job that calls a reusable workflow is never named `ci`: GitHub reports the
+# called workflow's jobs as `plugin / check`, `plugin / docs`, `plugin / actionlint` and `plugin / ci`, so a calling job
+# named `ci` would leave no check named `ci`.
 #
 # The runner is `boxd` in a private repository and `boxd-public` in a public one (decision 0025). The code gate is one
 # path: lint, typecheck, the committed dist/ that the sources produce, the tests, and plugin-kit's conformance and docs

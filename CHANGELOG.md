@@ -2,6 +2,12 @@
 
 Every change to the organisation's defaults, newest first.
 
+## 2026-12-03
+
+- Names the reusable plugin CI caller `plugin` on the reusable-workflows page, keeps the required check exactly `ci`
+  with a plain `ci` job that needs it, and makes `scripts/check.py` fail when a job named `ci` calls a reusable
+  workflow, in this repository and in every YAML example under `docs/reference/`.
+
 ## 2026-12-02
 
 - Sets `.github/CODEOWNERS` to `* @we-the-rebel-alliance/maintainers`, the team that reviews every file in this

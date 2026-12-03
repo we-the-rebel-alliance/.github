@@ -79,6 +79,9 @@ failures: list[str] = []
 # A `uses:` that names an action or a workflow, with its trailing version comment if it has one.
 USES = re.compile(r"^\s*(?:-\s*)?uses:\s*(\S+)(?:\s+#\s*(.*?))?\s*$", re.M)
 
+# A fenced YAML example in a Markdown page.
+YAML_FENCE = re.compile(r"^```yaml\n(.*?)^```", re.M | re.S)
+
 
 def fail(message: str) -> None:
     failures.append(message)
@@ -126,6 +129,22 @@ def action_pin_failures(text: str) -> list[str]:
             found.append(f"{target} is not pinned to a 40-character commit SHA")
         elif not comment.startswith("v"):
             found.append(f"{target} has no version comment")
+    return found
+
+
+def calling_ci_failures(workflow) -> list[str]:
+    """A job named `ci` never calls a reusable workflow: its checks report as `ci / <job>`, not `ci`."""
+    if not isinstance(workflow, dict):
+        return []
+    jobs = workflow.get("jobs")
+    if not isinstance(jobs, dict):
+        return []
+    found: list[str] = []
+    for job_id, job in jobs.items():
+        if job_id == "ci" and isinstance(job, dict) and "uses" in job:
+            found.append(
+                f"job ci calls {job['uses']}; GitHub reports a called workflow as ci / <job>, so no check is named ci"
+            )
     return found
 
 
@@ -354,6 +373,24 @@ def check_reusable(filename: str) -> None:
             fail(f"{where}: job {job_id} runs on {job.get('runs-on')!r}, not on the caller's runner")
 
 
+def check_calling_ci() -> None:
+    """A job named `ci` never calls a reusable workflow, here or in a caller example."""
+    for path in sorted(WORKFLOWS.glob("*.yml")):
+        where = path.relative_to(ROOT)
+        for problem in calling_ci_failures(load_yaml(path)):
+            fail(f"{where}: {problem}")
+    for path in sorted((ROOT / "docs" / "reference").glob("*.md")):
+        where = path.relative_to(ROOT)
+        for number, example in enumerate(YAML_FENCE.findall(read(path)), start=1):
+            try:
+                workflow = yaml.safe_load(example)
+            except yaml.YAMLError as error:
+                fail(f"{where}: YAML example {number} is not valid YAML: {error}")
+                continue
+            for problem in calling_ci_failures(workflow):
+                fail(f"{where}: YAML example {number}: {problem}")
+
+
 def check_actionlint_config() -> None:
     path = ROOT / ".github" / "actionlint.yaml"
     config = load_yaml(path)
@@ -477,6 +514,7 @@ def main() -> int:
     check_docs_publish()
     for filename in REUSABLE_WORKFLOWS:
         check_reusable(filename)
+    check_calling_ci()
     check_actionlint_config()
     check_docs()
     check_repository_files()

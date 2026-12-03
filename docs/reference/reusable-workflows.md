@@ -14,8 +14,12 @@ one reviewed set of actions rather than its own copy.
 - **Grant what the job needs.** A called workflow cannot hold more permission than its caller grants. The docs and CI
   workflows need `contents: read`; the Pages deploy needs `pages: write` and `id-token: write`; a release needs
   `contents: write`.
-- **Let `ci` need every job.** The repository's one required check is `ci`, and it needs each job above it, so a failed
-  or skipped job fails the check.
+- **Never name a calling job `ci`.** GitHub reports each job of a called workflow as `<caller> / <callee>`, so a job
+  named `ci` that calls one reports `ci / check`, `ci / docs` and `ci / ci`, and no check named `ci`: the required
+  check cannot pass. Name the calling job for what it does, as `docs`, `actionlint` and `plugin` do below.
+- **Let a plain `ci` need every job.** The repository's one required check is `ci`, and it is never a job that calls a
+  reusable workflow. It needs every calling job and every job of the repository's own, and fails unless each result is
+  `success`, so a failed or skipped job fails the check.
 
 ## `reusable-docs.yml`
 
@@ -29,7 +33,7 @@ jobs:
       runner: boxd-public
 ```
 
-The caller's `ci` job adds `docs` to its `needs`.
+The calling job is `docs`; the caller's plain `ci` job adds it to its `needs`.
 
 ## `reusable-docs-publish.yml`
 
@@ -72,7 +76,7 @@ jobs:
       runner: boxd-public
 ```
 
-The caller's `ci` job adds `actionlint` to its `needs`.
+The calling job is `actionlint`; the caller's plain `ci` job adds it to its `needs`.
 
 ## `reusable-plugin-ci.yml`
 
@@ -82,15 +86,31 @@ the workflows, `install` is an optional OpenCode smoke test, and `ci` is the agg
 
 ```yaml
 jobs:
-  ci:
+  plugin:
     uses: we-the-rebel-alliance/.github/.github/workflows/reusable-plugin-ci.yml@<40-character commit sha>
     with:
       runner: boxd-public
       install: true
+
+  ci:
+    name: ci
+    if: always()
+    runs-on: boxd-public
+    needs: [plugin]
+    steps:
+      - name: Every job passed
+        env:
+          PLUGIN: ${{ needs.plugin.result }}
+        run: |
+          set -euo pipefail
+          test "$PLUGIN" = "success"
 ```
 
 `install` is off unless the caller turns it on, because it downloads OpenCode. When it is on, `opencode-version`
-defaults to `2.4.1`. Name the calling job `ci`, so the required check is that job.
+defaults to `2.4.1`. The calling job is `plugin`, not `ci`, because GitHub reports the called workflow's jobs as
+`plugin / check`, `plugin / docs`, `plugin / actionlint` and `plugin / ci`. The required check is the caller's plain
+`ci` job, which needs `plugin` and fails unless it succeeded. Add every job of the caller's own to that `needs` and
+compare its result in the step.
 
 ## `reusable-plugin-release.yml`
 
