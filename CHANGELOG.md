@@ -4,6 +4,10 @@ Every change to the organisation's defaults, newest first.
 
 ## 2026-12-08
 
+- Adds an optional `extra-artifact` input to the reusable plugin release, so a plugin that ships native binaries names
+  the artifact an earlier job of its run uploaded. Its files join the Release by bare name before `SHA256SUMS` is
+  written, so the Release carries one sums over every asset and is created once, without `--clobber`. A file that
+  would take a name the release already has stops the run. A caller that omits the input releases exactly as before.
 - Moves the plugin CI install smoke test to OpenCode `2.4.5`, the release the plugin contract now targets.
 - Sets `NODE_EXTRA_CA_CERTS=/etc/ssl/certs/ca-certificates.crt` on the plugin CI, plugin release, service release and
   docs publish workflows. The `boxd` and `boxd-public` runners intercept TLS, so Node actions failed with
