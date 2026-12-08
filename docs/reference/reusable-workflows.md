@@ -107,10 +107,16 @@ jobs:
 ```
 
 `install` is off unless the caller turns it on, because it downloads OpenCode. When it is on, `opencode-version`
-defaults to `2.4.1`. The calling job is `plugin`, not `ci`, because GitHub reports the called workflow's jobs as
+defaults to `2.4.5`. The calling job is `plugin`, not `ci`, because GitHub reports the called workflow's jobs as
 `plugin / check`, `plugin / docs`, `plugin / actionlint` and `plugin / ci`. The required check is the caller's plain
 `ci` job, which needs `plugin` and fails unless it succeeded. Add every job of the caller's own to that `needs` and
 compare its result in the step.
+
+The plugin CI, plugin release, service release and docs publish workflows set `NODE_EXTRA_CA_CERTS` to
+`/etc/ssl/certs/ca-certificates.crt`. The `boxd` and `boxd-public` runners intercept TLS, and Node trusts only its
+bundled roots, so setup-node, `fetch`, plugin-kit and the Pages actions fail with `SELF_SIGNED_CERT_IN_CHAIN`. Ubuntu's
+CA bundle carries the intercepting CA; a runner that lacks the file ignores the variable, so the setting is safe to
+inherit everywhere.
 
 ## `reusable-plugin-release.yml`
 

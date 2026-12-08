@@ -2,6 +2,13 @@
 
 Every change to the organisation's defaults, newest first.
 
+## 2026-12-08
+
+- Moves the plugin CI install smoke test to OpenCode `2.4.5`, the release the plugin contract now targets.
+- Sets `NODE_EXTRA_CA_CERTS=/etc/ssl/certs/ca-certificates.crt` on the plugin CI, plugin release, service release and
+  docs publish workflows. The `boxd` and `boxd-public` runners intercept TLS, so Node actions failed with
+  `SELF_SIGNED_CERT_IN_CHAIN`; Ubuntu's CA bundle carries the intercepting CA.
+
 ## 2026-12-03
 
 - Names the reusable plugin CI caller `plugin` on the reusable-workflows page, keeps the required check exactly `ci`

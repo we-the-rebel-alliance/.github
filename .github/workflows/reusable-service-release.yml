@@ -70,6 +70,12 @@ on:
         description: The minisign private key, with RELEASE_MINISIGN_PUBLIC_KEY in the caller's variables; with neither, the release is unsigned.
         required: false
 
+# The `boxd` and `boxd-public` runners intercept TLS, and Node trusts only its bundled roots, so setup-node and every
+# Node action fail with SELF_SIGNED_CERT_IN_CHAIN. Ubuntu's CA bundle carries the intercepting CA. Only an Ubuntu runner
+# has that file; elsewhere Node ignores a path it cannot read.
+env:
+  NODE_EXTRA_CA_CERTS: /etc/ssl/certs/ca-certificates.crt
+
 permissions:
   contents: read
 
