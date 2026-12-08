@@ -373,6 +373,132 @@ def check_reusable(filename: str) -> None:
             fail(f"{where}: job {job_id} runs on {job.get('runs-on')!r}, not on the caller's runner")
 
 
+def workflow_call_inputs(workflow) -> dict:
+    call = trigger(workflow, "workflow_call")
+    inputs = call.get("inputs") if isinstance(call, dict) else None
+    return inputs if isinstance(inputs, dict) else {}
+
+
+def without_comments(text: str) -> str:
+    """The script's lines that run, without a whole-line comment: prose never runs."""
+    return "\n".join(line for line in text.splitlines() if not line.lstrip().startswith("#"))
+
+
+def steps(workflow) -> list[dict]:
+    """Every step of every job, in order."""
+    jobs = workflow.get("jobs") if isinstance(workflow, dict) else None
+    if not isinstance(jobs, dict):
+        return []
+    found: list[dict] = []
+    for job in jobs.values():
+        if not isinstance(job, dict):
+            continue
+        for step in job.get("steps") or []:
+            if isinstance(step, dict):
+                found.append(step)
+    return found
+
+
+def run_blocks(workflow) -> list[str]:
+    """Every step's script, in order, with its whole-line comments dropped: only these lines execute."""
+    return [without_comments(step["run"]) for step in steps(workflow) if isinstance(step.get("run"), str)]
+
+
+def collision_step(workflow) -> str:
+    """The script that refuses a file taking a name the release already has, or an empty string.
+
+    It is the one step that guards an existing file with `release/$name`, so its own runnable lines are what the
+    collision names are read from, never the workflow's prose or a step that runs for another reason.
+    """
+    for script in run_blocks(workflow):
+        if re.search(r'-e\s+"release/\$name"', script):
+            return script
+    return ""
+
+
+def collision_names(script: str) -> set[str]:
+    """The exact names a collision step's `case` arm refuses, one per alternative.
+
+    A substring search would let `SHA256SUMS.minisig` stand in for `SHA256SUMS`, so each arm is split on `|` and its
+    closing `)` and the names are compared whole. Only the arms inside a `case ... in ... esac` are read, so another
+    line that happens to end in `)` is no name.
+    """
+    names: set[str] = set()
+    for block in re.findall(r"^\s*case\s+.*?\besac$", script, flags=re.M | re.S):
+        for arm in re.findall(r"^\s*([^\s)#|][^)\n]*)\)\s*$", block, flags=re.M):
+            for alternative in arm.split("|"):
+                name = alternative.strip()
+                if name:
+                    names.add(name)
+    return names
+
+
+def plugin_release_failures(workflow) -> list[str]:
+    """The plugin release accepts an optional `extra-artifact`, and its sums are never written twice.
+
+    A plugin with native assets names the artifact an earlier job of the caller's run uploaded, and its files join
+    `release/` before the sums are computed, so the Release carries one bare-filename SHA256SUMS over every asset. A
+    `--clobber` would rewrite a published Release, which no release may do.
+
+    Every check reads a step's runnable lines rather than the file's text, so a comment, a description or another
+    step never satisfies one.
+    """
+    found: list[str] = []
+    extra = workflow_call_inputs(workflow).get("extra-artifact")
+    if not isinstance(extra, dict):
+        found.append("no extra-artifact input")
+    else:
+        if extra.get("required") is not False:
+            found.append("the extra-artifact input is not optional")
+        if extra.get("type") != "string":
+            found.append("the extra-artifact input is not a string")
+        if extra.get("default") != "":
+            found.append("the extra-artifact input does not default to empty")
+        if not str(extra.get("description") or "").strip():
+            found.append("the extra-artifact input has no description")
+
+    # The artifact is downloaded from this run by the name the caller gave.
+    downloads = [
+        step
+        for step in steps(workflow)
+        if str(step.get("uses", "")).startswith("actions/download-artifact")
+        and "inputs.extra-artifact" in str((step.get("with") or {}).get("name") or "")
+    ]
+    if not downloads:
+        found.append("no step downloads inputs.extra-artifact")
+    elif not str((downloads[0].get("with") or {}).get("path") or "").strip():
+        found.append("the download of inputs.extra-artifact names no path")
+
+    # The collision step guards an existing file under release/, so the packed .tgz cannot be replaced, and its case arm
+    # names every name the release writes itself.
+    collisions = collision_step(workflow)
+    if not collisions:
+        found.append("no collision step guards an existing file with release/$name")
+    else:
+        guarded = collision_names(collisions)
+        for name in ("conformance.json", "SHA256SUMS", "SHA256SUMS.minisig", "release.json"):
+            if name not in guarded:
+                found.append(f"the collision step does not name {name}")
+
+    scripts = "\n".join(run_blocks(workflow))
+    if re.search(r"--clobber\b", scripts):
+        found.append("a release is rewritten with --clobber")
+    # The sums is written once, in the build job, before the Release is created.
+    written = scripts.count("> SHA256SUMS")
+    if written != 1:
+        found.append(f"SHA256SUMS is written {written} times, not once")
+    return found
+
+
+def check_plugin_release() -> None:
+    where = (WORKFLOWS / "reusable-plugin-release.yml").relative_to(ROOT)
+    workflow = load_yaml(WORKFLOWS / "reusable-plugin-release.yml")
+    if not isinstance(workflow, dict):
+        return
+    for problem in plugin_release_failures(workflow):
+        fail(f"{where}: {problem}")
+
+
 def check_calling_ci() -> None:
     """A job named `ci` never calls a reusable workflow, here or in a caller example."""
     for path in sorted(WORKFLOWS.glob("*.yml")):
@@ -514,6 +640,7 @@ def main() -> int:
     check_docs_publish()
     for filename in REUSABLE_WORKFLOWS:
         check_reusable(filename)
+    check_plugin_release()
     check_calling_ci()
     check_actionlint_config()
     check_docs()

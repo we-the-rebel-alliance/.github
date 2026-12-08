@@ -145,6 +145,51 @@ jobs:
 The tag must be `v` followed by the version in `package.json`. Only the owner decides a release; an agent never pushes
 a tag on its own.
 
+### A plugin with native assets
+
+A plugin that ships native binaries builds them in an earlier job of the same run, uploads them as a workflow artifact,
+and names that artifact as `extra-artifact`. Its files join `release/` before `SHA256SUMS` is written, so the Release
+carries one sums over every asset and is created once, without `--clobber`.
+
+```yaml
+name: release
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  native:
+    runs-on: boxd-public
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@<40-character commit sha> # v7.0.1
+        with:
+          persist-credentials: false
+      - run: node scripts/build-native.mjs --release "$RUNNER_TEMP/native"
+      - uses: actions/upload-artifact@<40-character commit sha> # v7.0.2
+        with:
+          name: native-files
+          path: ${{ runner.temp }}/native
+          if-no-files-found: error
+
+  release:
+    needs: native
+    permissions:
+      contents: write
+    uses: we-the-rebel-alliance/.github/.github/workflows/reusable-plugin-release.yml@<40-character commit sha>
+    with:
+      runner: boxd-public
+      extra-artifact: native-files
+```
+
+Every file the artifact holds joins the Release by its bare name, and the job fails when one of them would take a name
+the release already has: the packed `.tgz`, `conformance.json`, `SHA256SUMS`, `SHA256SUMS.minisig` or `release.json`.
+A caller that omits `extra-artifact` releases the tarball, `conformance.json` and `SHA256SUMS` exactly as before.
+
 ## `reusable-service-release.yml`
 
 The release helper for a service, a platform or an app. It stages the files the caller names, writes a CycloneDX bill of
