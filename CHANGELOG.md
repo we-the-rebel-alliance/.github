@@ -4,6 +4,11 @@ Every change to the organisation's defaults, newest first.
 
 ## 2026-12-08
 
+- Sets `NODE_EXTRA_CA_CERTS=/etc/ssl/certs/ca-certificates.crt` on `.github/workflows/docs.yml`, so this repository's
+  Pages build reaches `actions/configure-pages`, `upload-pages-artifact` and `deploy-pages` on `boxd-public` instead of
+  failing with `HttpError: self-signed certificate in certificate chain`. `ci.yml`, `reusable-actionlint.yml` and
+  `reusable-docs.yml` carry the same setting, and `scripts/check.py` fails a workflow that runs a JavaScript action on
+  our runners without it.
 - Adds an optional `extra-artifact` input to the reusable plugin release, so a plugin that ships native binaries names
   the artifact an earlier job of its run uploaded. Its files join the Release by bare name before `SHA256SUMS` is
   written, so the Release carries one sums over every asset and is created once, without `--clobber`. A file that

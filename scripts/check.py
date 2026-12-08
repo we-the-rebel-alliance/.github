@@ -31,6 +31,10 @@ REUSABLE_WORKFLOWS = [
 # The four runner labels our scale sets carry. actionlint refuses a label it does not know.
 RUNNER_LABELS = {"boxd", "boxd-public", "boxd-windows", "boxd-deploy"}
 
+# The CA bundle Ubuntu carries, which holds the CA the `boxd` runners intercept TLS with. A workflow that runs a
+# JavaScript action on one of our runners sets NODE_EXTRA_CA_CERTS to it, or Node fails with a chain error.
+CA_BUNDLE = "/etc/ssl/certs/ca-certificates.crt"
+
 # The exact docs pins of the repository style.
 DOCS_PINS = {
     "mkdocs==1.6.1",
@@ -129,6 +133,45 @@ def action_pin_failures(text: str) -> list[str]:
             found.append(f"{target} is not pinned to a 40-character commit SHA")
         elif not comment.startswith("v"):
             found.append(f"{target} has no version comment")
+    return found
+
+
+def is_action(target: str) -> bool:
+    """A `uses:` that names a JavaScript action: not a local path, and not a called workflow's `.yml`."""
+    return bool(target) and not target.startswith("./") and not target.endswith((".yml", ".yaml"))
+
+
+def ca_certificate_failures(workflow) -> list[str]:
+    """A workflow that runs a JavaScript action on our runners carries the CA bundle, or Node fails a chain error.
+
+    Node trusts only its bundled roots, and the `boxd` and `boxd-public` runners intercept TLS, so checkout,
+    setup-node and every Pages action fail with `SELF_SIGNED_CERT_IN_CHAIN` unless `NODE_EXTRA_CA_CERTS` names the
+    Ubuntu bundle. A caller's `env` never reaches a called workflow, so each workflow states it for itself, at
+    workflow level or on every job that runs an action. A workflow that runs no action at all, such as one that only
+    calls another workflow, needs nothing.
+    """
+    found: list[str] = []
+    jobs = workflow.get("jobs") if isinstance(workflow, dict) else None
+    if not isinstance(jobs, dict):
+        return found
+
+    workflow_env = workflow.get("env") if isinstance(workflow.get("env"), dict) else {}
+    if workflow_env.get("NODE_EXTRA_CA_CERTS") == CA_BUNDLE:
+        return found
+
+    for job_id, job in jobs.items():
+        if not isinstance(job, dict):
+            continue
+        actions = [
+            str(step.get("uses")).strip()
+            for step in job.get("steps") or []
+            if isinstance(step, dict) and is_action(str(step.get("uses") or ""))
+        ]
+        if not actions:
+            continue
+        job_env = job.get("env") if isinstance(job.get("env"), dict) else {}
+        if job_env.get("NODE_EXTRA_CA_CERTS") != CA_BUNDLE:
+            found.append(f"job {job_id} runs {actions[0]} on our runners without env NODE_EXTRA_CA_CERTS: {CA_BUNDLE}")
     return found
 
 
@@ -499,6 +542,14 @@ def check_plugin_release() -> None:
         fail(f"{where}: {problem}")
 
 
+def check_ca_certificate() -> None:
+    """Every workflow that runs a JavaScript action on our runners carries the CA bundle, this repository's included."""
+    for path in sorted(WORKFLOWS.glob("*.yml")):
+        where = path.relative_to(ROOT)
+        for problem in ca_certificate_failures(load_yaml(path)):
+            fail(f"{where}: {problem}")
+
+
 def check_calling_ci() -> None:
     """A job named `ci` never calls a reusable workflow, here or in a caller example."""
     for path in sorted(WORKFLOWS.glob("*.yml")):
@@ -641,6 +692,7 @@ def main() -> int:
     for filename in REUSABLE_WORKFLOWS:
         check_reusable(filename)
     check_plugin_release()
+    check_ca_certificate()
     check_calling_ci()
     check_actionlint_config()
     check_docs()

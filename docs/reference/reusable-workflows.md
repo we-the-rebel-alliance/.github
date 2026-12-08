@@ -118,6 +118,11 @@ bundled roots, so setup-node, `fetch`, plugin-kit and the Pages actions fail wit
 CA bundle carries the intercepting CA; a runner that lacks the file ignores the variable, so the setting is safe to
 inherit everywhere.
 
+Every workflow that runs a JavaScript action on our runners carries it, this repository's own `ci.yml` and `docs.yml`
+included, and `scripts/check.py` fails one that does not. A caller's `env` never reaches a called workflow, so a
+workflow that calls one of these needs the setting for the actions of its own jobs, and none for the call itself.
+`reusable-actionlint.yml` and `reusable-docs.yml` carry it too, so a caller inherits it with the job.
+
 ## `reusable-plugin-release.yml`
 
 A `v*` tag on a commit of the default branch makes a non-draft GitHub Release from the committed `dist/`: the packed

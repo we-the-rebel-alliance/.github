@@ -93,6 +93,88 @@ class CallingCi(unittest.TestCase):
         self.assertEqual(check.calling_ci_failures(workflow), [])
 
 
+class CaCertificate(unittest.TestCase):
+    """A workflow that runs a JavaScript action on our runners carries the CA bundle, because they intercept TLS.
+
+    The failure it prevents is in the run, not in the file: `actions/configure-pages` fails with
+    `SELF_SIGNED_CERT_IN_CHAIN` on a runner whose Node trusts only its bundled roots.
+    """
+
+    ENV = "env:\n  NODE_EXTRA_CA_CERTS: /etc/ssl/certs/ca-certificates.crt\n"
+
+    def workflow(self, env: str = "", action: str = "actions/configure-pages@45bfe0192ca1faeb007ade9deae92b16b8254a0d"):
+        return yaml.safe_load(
+            f"{env}jobs:\n  build:\n    runs-on: boxd-public\n    steps:\n      - uses: {action} # v6.0.0\n"
+        )
+
+    def test_the_ca_bundle_passes(self):
+        self.assertEqual(check.ca_certificate_failures(self.workflow(self.ENV)), [])
+
+    def test_no_ca_bundle_fails(self):
+        problems = check.ca_certificate_failures(self.workflow())
+        self.assertEqual(len(problems), 1)
+        self.assertIn("NODE_EXTRA_CA_CERTS", problems[0])
+        self.assertIn("/etc/ssl/certs/ca-certificates.crt", problems[0])
+        self.assertIn("job build", problems[0])
+
+    def test_a_job_level_ca_bundle_passes(self):
+        workflow = yaml.safe_load(
+            "jobs:\n"
+            "  build:\n"
+            "    runs-on: boxd-public\n"
+            "    env:\n"
+            "      NODE_EXTRA_CA_CERTS: /etc/ssl/certs/ca-certificates.crt\n"
+            "    steps:\n"
+            "      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1\n"
+        )
+        self.assertEqual(check.ca_certificate_failures(workflow), [])
+
+    def test_one_job_without_the_ca_bundle_fails(self):
+        """A workflow with no top-level env needs it on every job that runs an action, not just the first."""
+        workflow = yaml.safe_load(
+            "jobs:\n"
+            "  build:\n"
+            "    runs-on: boxd-public\n"
+            "    env:\n"
+            "      NODE_EXTRA_CA_CERTS: /etc/ssl/certs/ca-certificates.crt\n"
+            "    steps:\n"
+            "      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1\n"
+            "  deploy:\n"
+            "    runs-on: boxd-public\n"
+            "    steps:\n"
+            "      - uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1\n"
+        )
+        problems = check.ca_certificate_failures(workflow)
+        self.assertEqual(len(problems), 1)
+        self.assertIn("job deploy", problems[0])
+
+    def test_another_path_fails(self):
+        env = "env:\n  NODE_EXTRA_CA_CERTS: /tmp/extra.pem\n"
+        self.assertTrue(check.ca_certificate_failures(self.workflow(env)))
+
+    def test_a_workflow_that_calls_another_workflow_needs_no_ca_bundle(self):
+        workflow = yaml.safe_load(
+            "jobs:\n  actionlint:\n    uses: ./.github/workflows/reusable-actionlint.yml\n"
+            "    with:\n      runner: boxd-public\n"
+        )
+        self.assertEqual(check.ca_certificate_failures(workflow), [])
+
+    def test_a_workflow_with_only_run_steps_needs_no_ca_bundle(self):
+        workflow = yaml.safe_load("jobs:\n  total:\n    runs-on: boxd-public\n    steps:\n      - run: true\n")
+        self.assertEqual(check.ca_certificate_failures(workflow), [])
+
+    def test_every_real_workflow_that_runs_an_action_passes(self):
+        for path in sorted(check.WORKFLOWS.glob("*.yml")):
+            with self.subTest(workflow=path.name):
+                self.assertEqual(check.ca_certificate_failures(check.load_yaml(path)), [])
+
+    def test_the_real_docs_workflow_carries_the_ca_bundle(self):
+        """The task's own failure: this repository's Pages build runs configure-pages on boxd-public."""
+        workflow = check.load_yaml(check.WORKFLOWS / "docs.yml")
+        self.assertEqual(workflow["env"]["NODE_EXTRA_CA_CERTS"], check.CA_BUNDLE)
+        self.assertEqual(check.ca_certificate_failures(workflow), [])
+
+
 class Triggers(unittest.TestCase):
     def test_workflow_call_is_found_under_the_boolean_on_key(self):
         workflow = yaml.safe_load(
