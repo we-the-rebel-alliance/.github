@@ -129,9 +129,51 @@ class LocalCheckAndFixTests(unittest.TestCase):
         self.assertTrue(rc.is_allowed_runner("macos-26"))
         self.assertTrue(rc.is_allowed_runner("macos-15-intel"))
         self.assertTrue(rc.is_allowed_runner("ubuntu-24.04-arm"))
-        self.assertTrue(rc.is_allowed_runner("${{ inputs.runner }}"))
-        self.assertTrue(rc.is_allowed_runner("${{ matrix.runner }}"))
         self.assertFalse(rc.is_allowed_runner("ubuntu-latest"))
+        self.assertFalse(rc.is_allowed_runner("${{ matrix.os }}"))
+        self.assertFalse(rc.is_allowed_runner("${{ inputs.runner }}"))
+
+    def test_unconstrained_matrix_and_non_reusable_input_runners_fail(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            self._make_clean_repo(root, public=False, kind="service")
+            rc.apply_fixes(
+                root, repo="demo", kind="service", public=False,
+                title="Demo", tagline_1="One.", tagline_2="Two.",
+                strip="A · B", licence="MIT", lang="Rust", has_release=True,
+            )
+            # 1) Step `with: os: boxd` outside `matrix:` must NOT satisfy `runs-on: ${{ matrix.os }}`
+            sneaky = (
+                "name: ci\non: [push]\njobs:\n"
+                "  bad:\n"
+                "    strategy:\n      matrix:\n        node: [24]\n"
+                "    runs-on: ${{ matrix.os }}\n"
+                "    steps:\n      - uses: actions/checkout@" + ("a" * 40) + "\n        with:\n          os: boxd\n"
+                "      - run: mkdocs build --strict\n"
+            )
+            (root / ".github" / "workflows" / "ci.yml").write_text(sneaky, encoding="utf-8")
+            probs = rc.check_local(root, repo="demo", kind="service", public=False, default_branch="master")
+            self.assertTrue(any("disallowed runner" in p and "${{ matrix.os }}" in p for p in probs), probs)
+
+            # 2) `${{ inputs.runner }}` in a non-reusable push workflow must fail
+            non_reusable = (
+                "name: ci\non: [push]\njobs:\n"
+                "  bad:\n    runs-on: ${{ inputs.runner }}\n    steps:\n      - run: mkdocs build --strict\n"
+            )
+            (root / ".github" / "workflows" / "ci.yml").write_text(non_reusable, encoding="utf-8")
+            probs2 = rc.check_local(root, repo="demo", kind="service", public=False, default_branch="master")
+            self.assertTrue(any("disallowed runner" in p and "${{ inputs.runner }}" in p for p in probs2), probs2)
+
+            # 3) Verified matrix inside `matrix:` passes
+            good_matrix = (
+                "name: ci\non: [push]\njobs:\n"
+                "  ok:\n"
+                "    strategy:\n      matrix:\n        runner: [boxd, macos-15]\n"
+                "    runs-on: ${{ matrix.runner }}\n    steps:\n      - run: mkdocs build --strict\n"
+            )
+            (root / ".github" / "workflows" / "ci.yml").write_text(good_matrix, encoding="utf-8")
+            probs3 = rc.check_local(root, repo="demo", kind="service", public=False, default_branch="master")
+            self.assertFalse([p for p in probs3 if "disallowed runner" in p], probs3)
 
     def test_dot_github_self_check_passes(self):
         root = pathlib.Path(__file__).resolve().parents[1]

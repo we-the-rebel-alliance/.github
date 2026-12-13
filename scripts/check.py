@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Check the organisation's defaults.
 
-The issue forms, the pull request template, the security policy, the profile, the documentation site and the six
+The issue forms, the pull request template, the security policy, the profile, the documentation site and the seven
 reusable workflows that every repository of the organisation uses when it has none of its own.
 Run: python3 scripts/check.py
 """
