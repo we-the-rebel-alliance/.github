@@ -18,13 +18,14 @@ ROOT = Path(__file__).resolve().parents[1]
 TEMPLATES = ROOT / ".github" / "ISSUE_TEMPLATE"
 WORKFLOWS = ROOT / ".github" / "workflows"
 
-# The six reusable workflows, by file name. Each takes the caller's runner and pins every action by commit.
+# The seven reusable workflows, by file name. Each takes the caller's runner and pins every action by commit.
 REUSABLE_WORKFLOWS = [
     "reusable-actionlint.yml",
     "reusable-docs-publish.yml",
     "reusable-docs.yml",
     "reusable-plugin-ci.yml",
     "reusable-plugin-release.yml",
+    "reusable-repository-check.yml",
     "reusable-service-release.yml",
 ]
 

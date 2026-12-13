@@ -13,12 +13,14 @@ and where this file is silent, [principles](https://github.com/we-the-rebel-alli
 | `.github/ISSUE_TEMPLATE/` | The three forms, Feature, Bug and Task, and the contact link to the security policy |
 | `.github/workflows/ci.yml` | This repository's own check: the defaults, the docs site, actionlint and the required `ci` aggregate |
 | `.github/workflows/docs.yml` | The Pages build and deploy, held to a push to `master` |
-| `.github/workflows/reusable-*.yml` | The six reusable `workflow_call` workflows other repositories call |
+| `.github/workflows/reusable-*.yml` | The seven reusable `workflow_call` workflows other repositories call |
 | `.github/actionlint.yaml` | The four runner labels actionlint knows: `boxd`, `boxd-public`, `boxd-windows` and `boxd-deploy` |
 | `.github/CODEOWNERS` | The reviewer of every file: the `maintainers` team |
 | `profile/README.md` | The organisation's profile page |
 | `scripts/check.py` | The check CI runs: the forms, the templates, the policy, the workflows and the profile |
-| `scripts/test_check.py` | The check's own tests |
+| `scripts/repo-check` | The organisation repository standards checker, FIGlet `standard` banner renderer and `--fix` tool |
+| `scripts/fonts/standard.flf` | SHA-256-pinned FIGlet `standard` font (BSD 3-Clause) used by `scripts/repo-check` |
+| `scripts/test_*.py` | Unit tests for `check.py` and `repo-check` |
 | `docs/` | This repository's documentation site, built with MkDocs Material |
 | `mkdocs.yml` | The site's name, addresses, nav and strict build |
 
@@ -46,8 +48,7 @@ tarball.
   and a local workflow path is the only exception. `scripts/check.py` fails on anything else.
 - **Runners are ours.** Every job names `boxd`, `boxd-public`, `boxd-windows` or `boxd-deploy`; never `ubuntu-latest`,
   `windows-latest` or `self-hosted`. The reusable workflows take the runner as an input.
-- **No em dash, no contractions, British English.** Lowercase `jelly`, `toqan` and `metal`. The check reads every
-  Markdown, YAML, Python and text file for an em dash.
+- **No em dash, no contractions, British English.** Keep standalone prose brand-neutral (lowercase `metal`). The check reads every Markdown, YAML, Python and text file for an em dash.
 - **A task is one pull request,** and it closes with `Closes #<task>`. A feature closes when its release reaches users,
   so it is named with `Refs`. The pull request template asks for the rest.
 
@@ -56,3 +57,14 @@ tarball.
 Run the commands above. They are what `ci` runs: the `check` job runs the tests and `scripts/check.py`, the `docs` job
 runs `mkdocs build --strict`, and the `actionlint` job lints every workflow. A change under `.github/` also needs the
 master's word, because it reaches every repository of the organisation.
+
+<!-- org-baseline:start -->
+## Organisation baseline
+
+- **House style:** British English, short sentences, zero contractions and zero em or en dashes in prose.
+- **Brand neutrality:** standalone platforms, services, plugins and contracts never name a client brand.
+- **Pull requests:** branch from `master`, keep one concern per pull request and pass `ci` before merge.
+- **No direct pushes or unapproved tags:** never push directly to `master` and never tag a release without approval.
+- **Secrets:** never commit, log or print credentials, tokens or private keys.
+- **Standards:** [repository-style.md](https://github.com/we-the-rebel-alliance/principles/blob/master/how-we-work/repository-style.md).
+<!-- org-baseline:end -->
