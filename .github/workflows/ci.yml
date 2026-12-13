@@ -62,6 +62,18 @@ jobs:
           echo "$RUNNER_TEMP/docs/bin" >> "$GITHUB_PATH"
       - name: Build the site
         run: mkdocs build --strict --site-dir "$RUNNER_TEMP/site"
+      - name: The site carries its faces and asks no font host
+        run: |
+          set -euo pipefail
+          for file in OpenMono-Regular.woff2 OpenMono-Italic.woff2 OpenMono-SemiBold.woff2 OpenMono-Bold.woff2; do
+            test -f "$RUNNER_TEMP/site/fonts/openmono/${file}"
+          done
+          test -f "$RUNNER_TEMP/site/fonts/openmono/OFL.txt"
+          grep -q -- '--md-code-font: "OpenMono"' "$RUNNER_TEMP/site/stylesheets/extra.css"
+          if grep -rIlE 'fonts\.googleapis\.com|fonts\.gstatic\.com|use\.typekit\.net|fonts\.bunny\.net|fontsource' "$RUNNER_TEMP/site"; then
+            echo "the built site asks a font host" >&2
+            exit 1
+          fi
 
   actionlint:
     name: actionlint

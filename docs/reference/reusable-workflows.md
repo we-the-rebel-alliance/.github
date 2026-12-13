@@ -1,14 +1,16 @@
 # The reusable workflows
 
-Six `workflow_call` workflows in `.github/workflows/`. A repository calls one from its own workflow, names its runner,
-and pins the commit of this repository that it reviewed. Each workflow pins every action by commit, so a caller inherits
-one reviewed set of actions rather than its own copy.
+Seven `workflow_call` workflows in `.github/workflows/`. A repository calls one from its own workflow and names its
+runner. Each workflow pins every external action by 40-character commit SHA, so a caller inherits one reviewed set of
+actions rather than keeping its own copy.
 
 ## How to call one
 
-- **Pin the commit, not a branch.** `uses:` names the full 40-character commit SHA of `.github` that you read. This
-  repository cuts no release, so there is no tag to pin. The examples below show `<40-character commit sha>` where the
-  SHA goes.
+- **Pin CI workflows at `@master` and release workflows by 40-character commit SHA.** CI-class workflows
+  (`reusable-docs.yml`, `reusable-docs-publish.yml`, `reusable-actionlint.yml`, `reusable-plugin-ci.yml`,
+  `reusable-repository-check.yml`) may be called at `@master` so standards fixes inherit cleanly (`.github` is gated by
+  its required `ci` check before merge), or pinned by full 40-character commit SHA. Release-class workflows
+  (`reusable-plugin-release.yml`, `reusable-service-release.yml`) always pin a full 40-character commit SHA.
 - **Name the runner.** Every workflow takes `runner`, which is `boxd` in a private repository and `boxd-public` in a
   public one. It has no default, so the caller states which one it is.
 - **Grant what the job needs.** A called workflow cannot hold more permission than its caller grants. The docs and CI
@@ -77,6 +79,23 @@ jobs:
 ```
 
 The calling job is `actionlint`; the caller's plain `ci` job adds it to its `needs`.
+
+## `reusable-repository-check.yml`
+
+Runs `scripts/repo-check --local` against the caller's tree: default branch (`master`), README sections and managed
+FIGlet `standard` header, `AGENTS.md` baseline, `LICENSE`, `.github/CODEOWNERS`, MkDocs OpenMono pins, workflow action
+pins and runner labels, British English house style, brand neutrality and personal-account dependency rules.
+
+```yaml
+jobs:
+  repo-check:
+    uses: we-the-rebel-alliance/.github/.github/workflows/reusable-repository-check.yml@master
+    with:
+      runner: boxd-public
+      kind: service
+```
+
+The calling job is `repo-check`; the caller's plain `ci` job adds it to its `needs`.
 
 ## `reusable-plugin-ci.yml`
 
@@ -242,6 +261,7 @@ bare name. `build` is optional: leave it empty when the files are already in the
 | `reusable-docs.yml` | `boxd` or `boxd-public` | none | none |
 | `reusable-docs-publish.yml` | `boxd-public` | `pages: write`, `id-token: write` | none |
 | `reusable-actionlint.yml` | `boxd` or `boxd-public` | none | none |
+| `reusable-repository-check.yml` | `boxd` or `boxd-public` | none | none |
 | `reusable-plugin-ci.yml` | `boxd` or `boxd-public` | none | none |
 | `reusable-plugin-release.yml` | `boxd` or `boxd-public` | `contents: write` | none |
 | `reusable-service-release.yml` | `boxd` or `boxd-public` | `contents: write` | `RELEASE_MINISIGN_KEY`, optional |

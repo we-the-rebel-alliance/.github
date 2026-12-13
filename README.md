@@ -1,10 +1,41 @@
 # .github
 
+<!-- header:start -->
+<!-- header:meta {"title":"Rebel Alliance","tagline_1":"Organisation defaults, kept once.","tagline_2":"Shared workflows, forms and standards.","strip":"Issue forms \u00b7 reusable workflows \u00b7 repository checker \u00b7 security policy","licence":"MIT","lang":"Python","has_release":false} -->
+
+<div align="center">
+
 [![ci](https://github.com/we-the-rebel-alliance/.github/actions/workflows/ci.yml/badge.svg?branch=master)](https://github.com/we-the-rebel-alliance/.github/actions/workflows/ci.yml)
-[![licence: MIT](https://img.shields.io/badge/licence-MIT-yellow.svg)](LICENSE)
+[![docs](https://img.shields.io/badge/docs-mkdocs%20material-blue.svg)](https://we-the-rebel-alliance.github.io/.github/)
+[![licence](https://img.shields.io/badge/licence-MIT-yellow.svg)](LICENSE)
+[![runtime](https://img.shields.io/badge/runtime-Python-orange.svg)](#development)
+
+</div>
+
+```text
+ ____      _          _      _    _ _ _
+|  _ \ ___| |__   ___| |    / \  | | (_) __ _ _ __   ___ ___
+| |_) / _ \ '_ \ / _ \ |   / _ \ | | | |/ _` | '_ \ / __/ _ \
+|  _ <  __/ |_) |  __/ |  / ___ \| | | | (_| | | | | (_|  __/
+|_| \_\___|_.__/ \___|_| /_/   \_\_|_|_|\__,_|_| |_|\___\___|
+
+   Organisation defaults, kept once.
+   Shared workflows, forms and standards.
+```
+
+<div align="center">
+
+**Organisation defaults, kept once. Shared workflows, forms and standards.**
+Issue forms · reusable workflows · repository checker · security policy
+
+[Docs](https://we-the-rebel-alliance.github.io/.github/) · [Quickstart](#30-second-start) · [Contract](docs/reference/contract.md) · [Development](#development) · [Security](https://github.com/we-the-rebel-alliance/.github/security/policy)
+
+</div>
+
+<!-- header:end -->
 
 The organisation's defaults, kept once: the issue forms, the pull request template, the security policy and the profile
-that every repository of the organisation uses when it has none of its own, and the six reusable workflows that give a
+that every repository of the organisation uses when it has none of its own, and the seven reusable workflows that give a
 repository its checks, its documentation site and its releases. It is for everyone who opens an issue or a pull request
 in one of our repositories, and for the agents that work with them.
 
@@ -14,9 +45,7 @@ in one of our repositories, and for the agents that work with them.
   type already set.
 - **Asks a pull request what it changes, why, what proves it and which task it closes.** So a task closes with its pull
   request, and a feature never does.
-- **Gives a repository its checks and its release.** Six reusable `workflow_call` workflows cover the docs build, the
-  Pages deploy, actionlint, plugin CI, plugin release and service release. Each takes `boxd` or `boxd-public` as its
-  runner, pins every action by commit, and leaves the repository's own CI a few lines.
+- **Gives a repository its checks and its release.** Seven reusable `workflow_call` workflows cover the docs build (with OpenMono font proof), the Pages deploy, actionlint, repository standards checking, plugin CI, plugin release and service release. Each takes `boxd` or `boxd-public` as its runner, pins every action by commit, and leaves the repository's own CI a few lines.
 - **Says how to report a vulnerability privately.** [SECURITY.md](SECURITY.md) is the policy for every repository
   without one of its own.
 - **Shows the organisation on GitHub.** [profile/README.md](profile/README.md) points at the principles and the map.
@@ -27,11 +56,12 @@ in one of our repositories, and for the agents that work with them.
   default is written once. It also gives every repository the reusable workflows it calls for its checks, its docs site
   and its releases.
 - **Not for:** product code, releases, deployments or the vision. Each product's repository holds its code and its
-  release, [`deploy`](https://github.com/we-the-rebel-alliance/deploy) holds our deployment, and
+  release, [`normal-deploy`](https://github.com/we-the-rebel-alliance/normal-deploy) holds Normal Cloud, and
   [principles](https://github.com/we-the-rebel-alliance/principles) holds the vision, the principles and the ledger of
   decisions.
 - **Publishes:** no release and no package. GitHub serves these files as the defaults for every repository of the
-  organisation that has none of its own, and the six reusable workflows are called by a repository at a pinned commit.
+  organisation that has none of its own, and the seven reusable workflows and `scripts/repo-check` are called across the
+  organisation.
 - **Consumes:** nothing. Its check reads the files here, with Python and PyYAML, pinned in
   [requirements.txt](requirements.txt). The reusable workflows use the actions they pin by commit and the
   organisation's runners, named by the caller.
@@ -73,7 +103,7 @@ python3 -m venv .venv
 - [The repository style](https://github.com/we-the-rebel-alliance/principles/blob/master/how-we-work/repository-style.md)
   says how a repository reads, and [CI](https://github.com/we-the-rebel-alliance/principles/blob/master/how-we-work/ci.md)
   says where every check runs.
-- [The reusable workflows](docs/reference/reusable-workflows.md) has a caller example for each of the six, and
+- [The reusable workflows](docs/reference/reusable-workflows.md) has a caller example for each of the seven, and
   [the contract](docs/reference/contract.md) says what this repository is for.
 - [The security policy](SECURITY.md) and [the pull request template](pull_request_template.md) live here.
 
@@ -94,8 +124,8 @@ our boxd runners, and every action is pinned by commit. [CONTRIBUTING.md](CONTRI
 ## Release
 
 This repository cuts no releases and publishes no package. The default branch is the published state: a change takes
-effect when its pull request passes `ci` and merges into `master`. The reusable workflows are consumed at the full
-commit SHA a repository reviewed, never at a moving branch.
+effect when its pull request passes `ci` and merges into `master`. CI-class reusable workflows may be called at `@master`
+(or a full commit SHA); release-class reusable workflows always pin a full 40-character commit SHA.
 
 ## Licence
 

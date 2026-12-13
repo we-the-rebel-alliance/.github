@@ -1,0 +1,840 @@
+#!/usr/bin/env python3
+"""Organisation repository checker, deterministic README banner renderer and `--fix` generator.
+
+Zero third-party dependencies (Python 3 standard library only).
+
+Subcommands / modes:
+  repo-check banner "Title"
+      Print the deterministic FIGlet `standard` ASCII banner (<= 76 columns).
+  repo-check --local [--root DIR] [--repo NAME] [--kind KIND] [--public true|false] [--default-branch BRANCH]
+      Run all local repository standard checks against a checkout. Exit 0 if clean, 1 on problems.
+  repo-check --fix [--root DIR] [--repo NAME] [--kind KIND] [--public true|false]
+                   [--title TITLE] [--tagline-1 LINE1] [--tagline-2 LINE2]
+                   [--strip STRIP] [--lang LANG] [--licence LICENCE]
+      Deterministically generate or update managed blocks and boilerplate files:
+      - README.md managed header (`<!-- header:start -->` .. `<!-- header:end -->`)
+      - AGENTS.md `## Organisation baseline` (`<!-- org-baseline:start -->` .. `<!-- org-baseline:end -->`)
+      - .github/CODEOWNERS and .github/actionlint.yaml
+      - docs/fonts/openmono/ (copied from .github when missing)
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import pathlib
+import re
+import shutil
+import subprocess
+import sys
+
+SCRIPT_DIR = pathlib.Path(__file__).resolve().parent
+DOT_GITHUB_ROOT = SCRIPT_DIR.parent
+STANDARD_FLF = SCRIPT_DIR / "fonts" / "standard.flf"
+STANDARD_FLF_SHA256 = "6a4e68c8b0eb839695fa936ce0668616216712b7b540fa0343e6d4783d517386"
+ORG = "we-the-rebel-alliance"
+
+BRANDED = {"jelly", "clients", "website", "deploy", "normal-deploy", "principles"}
+BRAND_KINDS = {"platform", "service", "plugin", "contract"}
+DISTRIBUTABLE_KINDS = {"platform", "app", "service", "plugin", "contract"}
+PERSONAL = "joe-broadhead"
+PERSONAL_ALLOWED = {"aurum", "dbt-nova"}
+
+RUNNER_EXACT = {"boxd", "boxd-public", "boxd-windows", "boxd-deploy", "ubuntu-24.04-arm"}
+MACOS_RUNNER = re.compile(r"^macos-[0-9A-Za-z._-]+$")
+INPUT_RUNNER = re.compile(r"^\$\{\{\s*inputs\.[A-Za-z0-9_.-]+\s*\}\}$")
+MATRIX_RUNNER = re.compile(r"^\$\{\{\s*matrix\.([A-Za-z0-9_-]+)\s*\}\}$")
+
+SECTIONS = [
+    "What it does", "Contract", "Highlights", "30-second start",
+    "Documentation", "Development", "Release", "Licence",
+]
+CONTRACT_KEYS = ["For", "Not for", "Publishes", "Consumes", "Run by"]
+
+BRITISH = [
+    (r"organiz(?:e|es|ed|ing|ation|ations)", "organis..."), (r"behavio(?:r|rs|ral)", "behaviour"),
+    (r"color(?:s|ed|ing)?", "colour"), (r"centers?", "centre"), (r"favor(?:s|ed|ing|ite)?", "favour"),
+    (r"fulfill(?:s|ed|ing|ment)?", "fulfil"), (r"enrollment", "enrolment"),
+    (r"modeling", "modelling"), (r"traveled", "travelled"), (r"canceled", "cancelled"),
+    (r"analy(?:ze|zes|zed|zing)", "analyse"), (r"defense", "defence"), (r"offense", "offence"),
+    (r"gray", "grey"), (r"judgment", "judgement"), (r"catalog(?:s|ed|ing)?", "catalogue"),
+    (r"dialog", "dialogue"),
+    (r"prioritiz(?:e|es|ed|ing|ation)", "prioritis..."), (r"customiz(?:e|es|ed|ing)", "customis..."),
+    (r"recogniz(?:e|es|ed|ing)", "recognis..."), (r"summariz(?:e|es|ed|ing)", "summaris..."),
+    (r"normaliz(?:e|es|ed|ing)", "normalis..."), (r"optimiz(?:e|es|ed|ing)", "optimis..."),
+    (r"serializ(?:e|es|ed|ing)", "serialis..."), (r"authoriz(?:e|es|ed|ing)", "authoris..."),
+    (r"minimiz(?:e|es|ed|ing)", "minimis..."), (r"maximiz(?:e|es|ed|ing)", "maximis..."),
+    (r"utiliz(?:e|es|ed|ing)", "utilis..."), (r"initializ(?:e|es|ed|ing)", "initialis..."),
+    (r"realiz(?:e|es|ed|ing)", "realis..."), (r"licenses?", "licence"),
+]
+BRITISH_SKIP = re.compile(
+    r"`[^`\n]*`|\[[^\]]*\]\([^)]*\)|<!--.*?-->|<[^>]+>|\bSIL Open Font License\b|\bMIT License\b|\bApache License\b"
+    r"|\b[a-z0-9_.-]+/[a-z0-9_./-]+",
+    flags=re.S,
+)
+FONT_HOST = re.compile(r"fonts\.googleapis\.com|fonts\.gstatic\.com|use\.typekit\.net|fonts\.bunny\.net|fontsource")
+OPENMONO_FACES = (
+    "OpenMono-Regular.woff2",
+    "OpenMono-Italic.woff2",
+    "OpenMono-SemiBold.woff2",
+    "OpenMono-Bold.woff2",
+)
+DUPLICATE_DEFAULTS = re.compile(
+    r"^(?:\.github/(?:pull_request_template\.md|SECURITY\.md|ISSUE_TEMPLATE/.*)|SECURITY\.md)$"
+)
+RULESET_SNAPSHOT = re.compile(r"^\.github/(?:rulesets?/|[^/]*ruleset[^/]*\.json$)")
+SKIP_DOCS = re.compile(r"^docs/(?:decisions|adr|adrs)/|(?:^|/)adr-[^/]*\.md$|CHANGELOG")
+BRAND_WORD = re.compile(r"(?i)\b(?:jelly|toqan)\b")
+PERSONAL_REFS = [
+    (re.compile(rf"raw\.githubusercontent\.com/{PERSONAL}/([A-Za-z0-9_.-]+)"), "raw.githubusercontent.com"),
+    (re.compile(rf"github\.com/{PERSONAL}/([A-Za-z0-9_.-]+)"), "github.com"),
+    (re.compile(rf"ghcr\.io/{PERSONAL}/([A-Za-z0-9_.-]+)"), "ghcr.io"),
+]
+STALE_OPENCODE_SEMVER = re.compile(r"\bOpenCode\s+2\.4\.\d+\b")
+
+HEADER_START = "<!-- header:start -->"
+HEADER_END = "<!-- header:end -->"
+BASELINE_START = "<!-- org-baseline:start -->"
+BASELINE_END = "<!-- org-baseline:end -->"
+
+ORG_BASELINE_LINES = [
+    BASELINE_START,
+    "## Organisation baseline",
+    "",
+    "- **House style:** British English, short sentences, zero contractions and zero em or en dashes in prose.",
+    "- **Brand neutrality:** standalone platforms, services, plugins and contracts never name a client brand.",
+    "- **Pull requests:** branch from `master`, keep one concern per pull request and pass `ci` before merge.",
+    "- **No direct pushes or unapproved tags:** never push directly to `master` and never tag a release without approval.",
+    "- **Secrets:** never commit, log or print credentials, tokens or private keys.",
+    "- **Standards:** [repository-style.md](https://github.com/we-the-rebel-alliance/principles/blob/master/how-we-work/repository-style.md).",
+    BASELINE_END,
+]
+ORG_BASELINE_BLOCK = "\n".join(ORG_BASELINE_LINES)
+
+ACTIONLINT_YAML = """self-hosted-runner:
+  labels:
+    - boxd
+    - boxd-public
+    - boxd-windows
+    - boxd-deploy
+"""
+
+HIER = ["|", "/\\", "[]", "{}", "()", "<>"]
+
+
+def load_figlet_font(path: pathlib.Path = STANDARD_FLF):
+    data = path.read_bytes()
+    digest = hashlib.sha256(data).hexdigest()
+    if digest != STANDARD_FLF_SHA256:
+        raise ValueError(f"{path}: SHA-256 mismatch ({digest} != {STANDARD_FLF_SHA256})")
+    lines = data.decode("latin-1").split("\n")
+    head = lines[0].split()
+    hard, height, comments = head[0][5], int(head[1]), int(head[5])
+    body, glyphs = lines[1 + comments:], {}
+    for n, code in enumerate(range(32, 127)):
+        rows = body[n * height:(n + 1) * height]
+        glyphs[chr(code)] = [r.rstrip(r[-1]) if r else r for r in rows]
+    return hard, height, glyphs
+
+
+def _smush(a: str, b: str, hard: str, wa: int, wb: int):
+    if a == " ":
+        return b
+    if b == " ":
+        return a
+    if wa < 2 or wb < 2 or hard in (a, b):
+        return None
+    if a == b:
+        return a
+    if a == "_" and b in "|/\\[]{}()<>":
+        return b
+    if b == "_" and a in "|/\\[]{}()<>":
+        return a
+    ca = next((i for i, c in enumerate(HIER) if a in c), None)
+    cb = next((i for i, c in enumerate(HIER) if b in c), None)
+    if ca is not None and cb is not None and ca != cb:
+        return a if ca > cb else b
+    if a + b in ("[]", "][", "{}", "}{", "()", ")("):
+        return "|"
+    return None
+
+
+def _render_figlet_line(text: str, font) -> list[str]:
+    hard, height, glyphs = font
+    out, prev = [""] * height, 0
+    for ch in text:
+        g = glyphs.get(ch, glyphs["?"])
+        w = len(g[0])
+        amt = w
+        for row in range(height):
+            line, cell = out[row], g[row]
+            lb = len(line.rstrip(" ")) - 1
+            cb = len(cell) - len(cell.lstrip(" "))
+            a = cb + len(line) - 1 - lb
+            if lb >= 0 and cb < len(cell) and _smush(line[lb], cell[cb], hard, prev, w) is not None:
+                a += 1
+            amt = min(amt, a)
+        for row in range(height):
+            line, cell = list(out[row]), g[row]
+            for k in range(amt):
+                col = len(line) - amt + k
+                if col < 0:
+                    continue
+                line[col] = _smush(line[col], cell[k], hard, prev, w) or line[col]
+            out[row] = "".join(line) + cell[amt:]
+        prev = w
+    lines = [r.replace(hard, " ").rstrip() for r in out]
+    while lines and not lines[-1]:
+        lines.pop()
+    return lines
+
+
+def render_banner(title: str, max_cols: int = 76, font=None) -> list[str]:
+    """Render a deterministic FIGlet `standard` banner, wrapping on spaces if wider than `max_cols`."""
+    font = font or load_figlet_font()
+    single = _render_figlet_line(title, font)
+    if max((len(r) for r in single), default=0) <= max_cols or " " not in title:
+        return single
+    words = title.split(" ")
+    chunks, cur = [], words[0]
+    for word in words[1:]:
+        cand = cur + " " + word
+        if max((len(r) for r in _render_figlet_line(cand, font)), default=0) <= max_cols:
+            cur = cand
+        else:
+            chunks.append(cur)
+            cur = word
+    chunks.append(cur)
+    result: list[str] = []
+    for idx, chunk in enumerate(chunks):
+        if idx > 0:
+            result.append("")
+        result.extend(_render_figlet_line(chunk, font))
+    return result
+
+
+def build_header_block(
+    *,
+    repo: str,
+    title: str,
+    tagline_1: str,
+    tagline_2: str,
+    strip: str,
+    public: bool,
+    licence: str,
+    lang: str = "",
+    has_release: bool = True,
+    ci_workflow: str = "ci.yml",
+    docs_url: str | None = None,
+    nav_links: list[tuple[str, str]] | None = None,
+) -> str:
+    """Build the canonical managed README header block (Aurum-inspired, brand-neutral, deterministic)."""
+    badges: list[str] = []
+    badges.append(
+        f"[![ci](https://github.com/{ORG}/{repo}/actions/workflows/{ci_workflow}/badge.svg?branch=master)]"
+        f"(https://github.com/{ORG}/{repo}/actions/workflows/{ci_workflow})"
+    )
+    resolved_docs = docs_url or (f"https://{ORG}.github.io/{repo}/" if public else "docs/index.md")
+    badges.append(f"[![docs](https://img.shields.io/badge/docs-mkdocs%20material-blue.svg)]({resolved_docs})")
+    if has_release:
+        if public:
+            badges.append(
+                f"[![release](https://img.shields.io/github/v/release/{ORG}/{repo}?include_prereleases&label=release&logo=github)]"
+                f"(https://github.com/{ORG}/{repo}/releases)"
+            )
+        else:
+            badges.append(
+                f"[![release](https://img.shields.io/badge/release-GitHub%20Releases-blue.svg?logo=github)]"
+                f"(https://github.com/{ORG}/{repo}/releases)"
+            )
+    lic_encoded = licence.replace("-", "--").replace(" ", "%20")
+    lic_target = "LICENSE" if licence != "Private" else "#licence"
+    lic_colour = "yellow" if licence == "MIT" else ("blue" if licence == "Apache-2.0" else "lightgrey")
+    badges.append(f"[![licence](https://img.shields.io/badge/licence-{lic_encoded}-{lic_colour}.svg)]({lic_target})")
+    if lang:
+        lang_encoded = lang.replace("-", "--").replace(" ", "%20")
+        badges.append(f"[![runtime](https://img.shields.io/badge/runtime-{lang_encoded}-orange.svg)](#development)")
+
+    banner_lines = render_banner(title)
+    fenced = "\n".join(banner_lines)
+    if tagline_1 or tagline_2:
+        fenced += "\n\n"
+        if tagline_1:
+            fenced += f"   {tagline_1}\n"
+        if tagline_2:
+            fenced += f"   {tagline_2}\n"
+        fenced = fenced.rstrip("\n")
+
+    bold_tagline = f"**{tagline_1} {tagline_2}**" if (tagline_1 and tagline_2) else f"**{tagline_1 or tagline_2}**"
+    links = nav_links or [
+        ("Docs", resolved_docs),
+        ("Quickstart", "#30-second-start"),
+        ("Contract", "docs/reference/contract.md"),
+        ("Development", "#development"),
+        ("Security", f"https://github.com/{ORG}/{repo}/security/policy"),
+    ]
+    nav_line = " · ".join(f"[{label}]({href})" for label, href in links)
+    meta_obj = {
+        "title": title,
+        "tagline_1": tagline_1,
+        "tagline_2": tagline_2,
+        "strip": strip,
+        "licence": licence,
+        "lang": lang,
+        "has_release": has_release,
+    }
+    if ci_workflow != "ci.yml":
+        meta_obj["ci_workflow"] = ci_workflow
+    meta = json.dumps(meta_obj, separators=(",", ":"))
+
+    parts = [
+        HEADER_START,
+        f"<!-- header:meta {meta} -->",
+        "",
+        '<div align="center">',
+        "",
+        *badges,
+        "",
+        "</div>",
+        "",
+        "```text",
+        fenced,
+        "```",
+        "",
+        '<div align="center">',
+        "",
+        bold_tagline,
+        strip,
+        "",
+        nav_line,
+        "",
+        "</div>",
+        "",
+        HEADER_END,
+    ]
+    return "\n".join(parts)
+
+
+def prose(text: str) -> str:
+    return re.sub(r"```.*?```", "", text, flags=re.S)
+
+
+def american_spellings(text: str):
+    found = []
+    for pattern, british in BRITISH:
+        for match in re.finditer(rf"\b({pattern})\b", text, flags=re.I):
+            if not match.group(0).isupper():
+                found.append((match.group(0), british, match.start()))
+    return sorted(found, key=lambda e: e[2])
+
+
+def expected_codeowners(repo: str, kind: str) -> str:
+    if repo.endswith("-plugin") or repo in ("plugin-contract", "plugin-template") or kind in ("plugin", "contract"):
+        return (
+            f"* @{ORG}/plugin-maintainers\n"
+            f"/package.json @{ORG}/contract-maintainers\n"
+            f"/AGENTS.md @{ORG}/contract-maintainers\n"
+            f"/docs/ @{ORG}/contract-maintainers\n"
+        )
+    return f"* @{ORG}/maintainers\n"
+
+
+def is_allowed_runner(label: str) -> bool:
+    return label in RUNNER_EXACT or bool(MACOS_RUNNER.match(label))
+
+
+def _workflow_top_block(text: str, key: str) -> str:
+    lines = text.splitlines()
+    for i, line in enumerate(lines):
+        m = re.match(rf"^{re.escape(key)}:\s*(.*?)\s*$", line)
+        if m:
+            body = [m.group(1)]
+            for rest in lines[i + 1:]:
+                if rest.strip() and not rest[0].isspace() and not rest.startswith("#"):
+                    break
+                body.append(rest)
+            return "\n".join(body)
+    return ""
+
+
+def _is_reusable_only(text: str) -> bool:
+    trig = _workflow_top_block(text, "on")
+    return bool(re.search(r"(?:^|\s)workflow_call:", trig, flags=re.M)) and not re.search(
+        r"(?:^|\s)(?:pull_request|push):", trig, flags=re.M
+    )
+
+
+def _workflow_jobs(text: str) -> dict[str, str]:
+    block = _workflow_top_block(text, "jobs")
+    lines = block.splitlines()[1:] if block else []
+    non_empty = [l for l in lines if l.strip() and not l.lstrip().startswith("#")]
+    if not non_empty:
+        return {}
+    depth = min(len(l) - len(l.lstrip()) for l in non_empty)
+    found: dict[str, list[str]] = {}
+    cur = None
+    for line in lines:
+        m = re.match(rf"^\s{{{depth}}}([A-Za-z0-9_-]+):\s*(?:#.*)?$", line)
+        if m:
+            cur = m.group(1)
+            found[cur] = []
+        elif cur is not None:
+            found[cur].append(line)
+    return {k: "\n".join(v) for k, v in found.items()}
+
+
+def _matrix_values(job_body: str, key: str) -> list[str]:
+    """Extract literal values bound to `key:` strictly inside the job's `matrix:` block."""
+    lines = job_body.splitlines()
+    matrix_lines: list[str] = []
+    for i, line in enumerate(lines):
+        m = re.match(r"^(\s*)matrix:\s*(?:#.*)?$", line)
+        if not m:
+            continue
+        indent = len(m.group(1))
+        for rest in lines[i + 1:]:
+            if rest.strip() and not rest.lstrip().startswith("#") and (len(rest) - len(rest.lstrip())) <= indent:
+                break
+            matrix_lines.append(rest)
+        break
+    if not matrix_lines:
+        return []
+    mblock = "\n".join(matrix_lines)
+    found: list[str] = []
+    for m in re.finditer(rf"\b{re.escape(key)}:\s*(\[[^\]]+\]|[^\n#}}]+)", mblock):
+        val = m.group(1).strip()
+        if val.startswith("["):
+            found.extend(p.strip().strip("'\"") for p in val.strip("[]").split(",") if p.strip())
+        elif val:
+            found.append(val.strip().strip("'\","))
+    return found
+
+
+def check_local(
+    root: pathlib.Path,
+    *,
+    repo: str,
+    kind: str,
+    public: bool,
+    default_branch: str = "",
+) -> list[str]:
+    problems: list[str] = []
+
+    if default_branch and default_branch != "master":
+        problems.append(f"default-branch: `{default_branch}`, expected `master`")
+
+    files = set()
+    for p in root.rglob("*"):
+        if not p.is_file():
+            continue
+        rel_parts = p.relative_to(root).parts
+        if any(part in (".git", ".venv", ".org-github", "node_modules", "target", "site", "dist", ".cache") for part in rel_parts):
+            continue
+        files.add("/".join(rel_parts))
+
+    def read_text(rel: str) -> str:
+        return (root / rel).read_text(encoding="utf-8", errors="replace")
+
+    # 1. README.md
+    if "README.md" not in files:
+        problems.append("README.md: missing")
+    else:
+        readme = read_text("README.md")
+        heads = [h.strip().lower() for h in re.findall(r"^##\s+(.+)$", prose(readme), flags=re.M)]
+        if any(h.startswith("license") for h in heads):
+            problems.append("README.md: `## License`; use `## Licence`")
+        found = [(i, s) for h in heads for i, s in enumerate(SECTIONS) if h.startswith(s.lower())]
+        if not found:
+            problems.append("README.md: none of the standard sections found")
+        for (_, before), (i, after) in zip(found, found[1:]):
+            if i <= SECTIONS.index(before):
+                problems.append(f"README.md: `## {after}` appears after `## {before}`, out of order")
+        if "## Contract" not in readme:
+            problems.append("README.md: missing `## Contract`")
+        else:
+            for key in CONTRACT_KEYS:
+                if f"**{key}:**" not in readme:
+                    problems.append(f"README.md: `## Contract` missing `**{key}:**`")
+
+        # Verify managed header byte-for-byte when present
+        if HEADER_START in readme or HEADER_END in readme:
+            m = re.search(rf"{re.escape(HEADER_START)}.*?{re.escape(HEADER_END)}", readme, flags=re.S)
+            mm = re.search(r"<!-- header:meta (\{.*?\}) -->", m.group(0)) if m else None
+            if not m or not mm:
+                problems.append("README.md: malformed managed header markers")
+            else:
+                try:
+                    meta = json.loads(mm.group(1))
+                    expected = build_header_block(
+                        repo=repo,
+                        title=meta["title"],
+                        tagline_1=meta.get("tagline_1", ""),
+                        tagline_2=meta.get("tagline_2", ""),
+                        strip=meta.get("strip", ""),
+                        public=public,
+                        licence=meta.get("licence", "MIT"),
+                        lang=meta.get("lang", ""),
+                        has_release=meta.get("has_release", True),
+                        ci_workflow=meta.get("ci_workflow", "ci.yml"),
+                    )
+                    if m.group(0) != expected:
+                        problems.append("README.md: managed header drifted; run `repo-check --fix`")
+                except Exception as exc:
+                    problems.append(f"README.md: invalid header metadata: {exc}")
+
+    # 2. AGENTS.md
+    if "AGENTS.md" not in files:
+        problems.append("AGENTS.md: missing")
+    else:
+        agents = read_text("AGENTS.md")
+        if STALE_OPENCODE_SEMVER.search(prose(agents)):
+            problems.append("AGENTS.md: stale OpenCode 2.4.x version literal; read version from manifest/contract")
+        if BASELINE_START in agents or BASELINE_END in agents:
+            bm = re.search(rf"{re.escape(BASELINE_START)}.*?{re.escape(BASELINE_END)}", agents, flags=re.S)
+            if not bm or bm.group(0) != ORG_BASELINE_BLOCK:
+                problems.append("AGENTS.md: `## Organisation baseline` drifted; run `repo-check --fix`")
+            if len(agents.splitlines()) > 120:
+                problems.append(f"AGENTS.md: {len(agents.splitlines())} lines exceeds 120-line budget")
+
+    # 3. LICENSE, CONTRIBUTING.md, CODEOWNERS, duplicated defaults
+    if public or kind in DISTRIBUTABLE_KINDS:
+        if "LICENSE" not in files:
+            problems.append("LICENSE: missing in public or distributable repository")
+    if public and "CONTRIBUTING.md" not in files:
+        problems.append("CONTRIBUTING.md: missing in public repository")
+    if ".github/CODEOWNERS" not in files:
+        problems.append(".github/CODEOWNERS: missing")
+    else:
+        actual_co = read_text(".github/CODEOWNERS")
+        if kind:
+            exp_co = expected_codeowners(repo, kind)
+            if actual_co.strip() != exp_co.strip():
+                problems.append(".github/CODEOWNERS: does not match team ownership standard")
+    if repo != ".github":
+        for p in sorted(files):
+            if DUPLICATE_DEFAULTS.match(p):
+                problems.append(f"{p}: duplicates organisation default from `.github`")
+            if RULESET_SNAPSHOT.match(p):
+                problems.append(f"{p}: local ruleset snapshot; rulesets live at organisation level")
+
+    # 4. MkDocs & OpenMono
+    for req in ("mkdocs.yml", "docs/index.md", "docs/requirements.txt", "docs/reference/contract.md"):
+        if req not in files:
+            problems.append(f"{req}: missing")
+    if "mkdocs.yml" in files:
+        mk = read_text("mkdocs.yml")
+        if "name: material" not in mk:
+            problems.append("mkdocs.yml: not Material theme")
+        if "strict: true" not in mk:
+            problems.append("mkdocs.yml: missing `strict: true`")
+        if not re.search(r"^\s{2}font:\s*false\s*$", mk, flags=re.M):
+            problems.append("mkdocs.yml: missing `font: false` (Decision 0040)")
+    if "docs/requirements.txt" in files:
+        for line in read_text("docs/requirements.txt").splitlines():
+            s = line.strip()
+            if s and not s.startswith("#") and "==" not in s:
+                problems.append(f"docs/requirements.txt: `{s}` is not pinned with `==`")
+    for face in OPENMONO_FACES:
+        if f"docs/fonts/openmono/{face}" not in files:
+            problems.append(f"docs/fonts/openmono/{face}: missing (Decision 0040)")
+    if "docs/fonts/openmono/OFL.txt" not in files:
+        problems.append("docs/fonts/openmono/OFL.txt: missing")
+    if "docs/fonts/openmono/ATTRIBUTION.md" not in files:
+        problems.append("docs/fonts/openmono/ATTRIBUTION.md: missing")
+    if "docs/stylesheets/extra.css" in files:
+        css = read_text("docs/stylesheets/extra.css")
+        if '--md-code-font: "OpenMono"' not in css:
+            problems.append('docs/stylesheets/extra.css: missing `--md-code-font: "OpenMono"`')
+    for p in sorted(files):
+        if p in ("mkdocs.yml", "docs/stylesheets/extra.css") or (p.startswith("docs/") and p.endswith((".md", ".css", ".html"))):
+            hit = FONT_HOST.search(read_text(p))
+            if hit:
+                problems.append(f"{p}: names font host `{hit.group(0)}`")
+
+    # 5. Workflows (runners, pins, reusable-docs awareness)
+    wfs = sorted(p for p in files if re.match(r"^\.github/workflows/[^/]+\.ya?ml$", p))
+    wf_texts = {p: read_text(p) for p in wfs}
+    has_docs_build = False
+    has_pages_deploy = False
+    for p, wt in wf_texts.items():
+        reusable = _is_reusable_only(wt)
+        for job_name, job_body in _workflow_jobs(wt).items():
+            for m in re.finditer(r"^\s*runs-on:\s*([^\n#]+)", job_body, flags=re.M):
+                val = m.group(1).strip().strip("'\"")
+                labels = [x.strip().strip("'\"") for x in val.strip("[]").split(",")] if val.startswith("[") else [val]
+                bad = []
+                for lb in labels:
+                    if not lb or is_allowed_runner(lb):
+                        continue
+                    if reusable and INPUT_RUNNER.match(lb):
+                        continue
+                    mm = MATRIX_RUNNER.match(lb)
+                    if mm:
+                        vals = _matrix_values(job_body, mm.group(1))
+                        if vals and all(is_allowed_runner(v) for v in vals):
+                            continue
+                    bad.append(lb)
+                if bad:
+                    problems.append(f"{p}: job `{job_name}` has disallowed runner(s): {', '.join(bad)}")
+        for m in re.finditer(r"^\s*(?:-\s*)?uses:\s*([^\s#]+)", wt, flags=re.M):
+            target = m.group(1).strip("'\"")
+            if target.startswith("./") or target.startswith("docker://"):
+                continue
+            if "@" not in target:
+                problems.append(f"{p}: action `{target}` has no version or commit pin")
+                continue
+            action, ref = target.rsplit("@", 1)
+            if action.startswith(f"{ORG}/.github/.github/workflows/"):
+                wf_name = action.rsplit("/", 1)[-1]
+                is_release_wf = "release" in wf_name
+                if is_release_wf and not re.match(r"^[0-9a-f]{40}$", ref):
+                    problems.append(f"{p}: release workflow `{target}` must pin a 40-char commit SHA")
+                elif not is_release_wf and ref != "master" and not re.match(r"^[0-9a-f]{40}$", ref):
+                    problems.append(f"{p}: `{target}` must pin `@master` or a 40-char commit SHA")
+            elif not re.match(r"^[0-9a-f]{40}$", ref):
+                problems.append(f"{p}: action `{target}` is not pinned by 40-char commit SHA")
+        if "mkdocs build --strict" in wt or "reusable-docs.yml@" in wt or "reusable-plugin-ci.yml@" in wt:
+            has_docs_build = True
+        if "actions/deploy-pages@" in wt or "reusable-docs-publish.yml@" in wt:
+            has_pages_deploy = True
+    if wfs and not has_docs_build:
+        problems.append("CI: no workflow builds MkDocs (`mkdocs build --strict` or `reusable-docs.yml`)")
+    if wfs and public and not has_pages_deploy:
+        problems.append("CI: public repository has no GitHub Pages workflow (`reusable-docs-publish.yml`)")
+    if wfs and not public and has_pages_deploy:
+        problems.append("CI: private repository must not publish to GitHub Pages")
+
+    # 6. House style, brand neutrality & personal account refs
+    prose_files = [p for p in ("README.md", "AGENTS.md") if p in files] + sorted(
+        p for p in files if p.startswith("docs/") and p.endswith(".md") and not SKIP_DOCS.search(p)
+    )
+    for p in prose_files:
+        raw = read_text(p)
+        if "\u2014" in raw:
+            problems.append(f"{p}: contains an em dash")
+        if "\u2013" in raw:
+            problems.append(f"{p}: contains an en dash")
+        body = prose(raw)
+        clean = BRITISH_SKIP.sub(" ", body)
+        c = re.search(r"\b\w+(?:n['\u2019]t|['\u2019](?:re|ve|ll|m|d))\b", clean)
+        if c:
+            problems.append(f"{p}: contraction `{c.group(0)}`")
+        am = american_spellings(clean)
+        if am:
+            problems.append(f"{p}: American spelling `{am[0][0]}`; use `{am[0][1]}`")
+        if repo and repo not in BRANDED and BRAND_WORD.search(clean):
+            problems.append(f"{p}: names a retired product brand; keep standalone prose neutral")
+
+    dep_files = sorted(
+        p for p in files
+        if p.endswith((".toml", ".json", ".yml", ".yaml", ".sh", ".tf"))
+        and "CHANGELOG" not in p and not p.endswith(("package-lock.json", "Cargo.lock"))
+    )
+    for p in dep_files:
+        txt = read_text(p)
+        for pat, host in PERSONAL_REFS:
+            for m in pat.finditer(txt):
+                target_repo = m.group(1).removesuffix(".git")
+                if target_repo not in PERSONAL_ALLOWED:
+                    problems.append(f"{p}: personal account reference `{host}/{PERSONAL}/{target_repo}`")
+
+    return problems
+
+
+def apply_fixes(
+    root: pathlib.Path,
+    *,
+    repo: str,
+    kind: str,
+    public: bool,
+    title: str | None,
+    tagline_1: str | None,
+    tagline_2: str | None,
+    strip: str | None,
+    licence: str | None,
+    lang: str | None,
+    has_release: bool,
+    ci_workflow: str | None = None,
+) -> list[str]:
+    changed: list[str] = []
+
+    # 1. .github/CODEOWNERS & .github/actionlint.yaml
+    if kind:
+        co_path = root / ".github" / "CODEOWNERS"
+        co_path.parent.mkdir(parents=True, exist_ok=True)
+        exp_co = expected_codeowners(repo, kind)
+        if not co_path.is_file() or co_path.read_text(encoding="utf-8") != exp_co:
+            co_path.write_text(exp_co, encoding="utf-8")
+            changed.append(".github/CODEOWNERS")
+
+    al_path = root / ".github" / "actionlint.yaml"
+    al_path.parent.mkdir(parents=True, exist_ok=True)
+    if not al_path.is_file() or al_path.read_text(encoding="utf-8") != ACTIONLINT_YAML:
+        al_path.write_text(ACTIONLINT_YAML, encoding="utf-8")
+        changed.append(".github/actionlint.yaml")
+
+    # 2. docs/fonts/openmono/ from .github
+    src_fonts = DOT_GITHUB_ROOT / "docs" / "fonts" / "openmono"
+    dst_fonts = root / "docs" / "fonts" / "openmono"
+    if src_fonts.is_dir() and (root / "mkdocs.yml").is_file():
+        dst_fonts.mkdir(parents=True, exist_ok=True)
+        for fname in (*OPENMONO_FACES, "OFL.txt", "ATTRIBUTION.md"):
+            src_f = src_fonts / fname
+            dst_f = dst_fonts / fname
+            if src_f.is_file() and (not dst_f.is_file() or dst_f.read_bytes() != src_f.read_bytes()):
+                shutil.copyfile(src_f, dst_f)
+                changed.append(f"docs/fonts/openmono/{fname}")
+
+    # 3. AGENTS.md baseline block
+    agents_path = root / "AGENTS.md"
+    if agents_path.is_file():
+        txt = agents_path.read_text(encoding="utf-8")
+        if BASELINE_START in txt and BASELINE_END in txt:
+            new_txt = re.sub(
+                rf"{re.escape(BASELINE_START)}.*?{re.escape(BASELINE_END)}",
+                lambda _: ORG_BASELINE_BLOCK,
+                txt,
+                flags=re.S,
+            )
+        else:
+            new_txt = txt.rstrip() + "\n\n" + ORG_BASELINE_BLOCK + "\n"
+        if new_txt != txt:
+            agents_path.write_text(new_txt, encoding="utf-8")
+            changed.append("AGENTS.md")
+
+    # 4. README.md managed header
+    readme_path = root / "README.md"
+    if readme_path.is_file():
+        txt = readme_path.read_text(encoding="utf-8")
+        existing_meta = {}
+        mm = re.search(r"<!-- header:meta (\{.*?\}) -->", txt)
+        if mm:
+            existing_meta = json.loads(mm.group(1))
+        eff_title = title or existing_meta.get("title")
+        eff_t1 = tagline_1 if tagline_1 is not None else existing_meta.get("tagline_1")
+        eff_t2 = tagline_2 if tagline_2 is not None else existing_meta.get("tagline_2")
+        eff_strip = strip if strip is not None else existing_meta.get("strip")
+        eff_lic = licence or existing_meta.get("licence") or ("MIT" if (root / "LICENSE").is_file() else "Private")
+        eff_lang = lang if lang is not None else existing_meta.get("lang", "")
+        eff_rel = has_release if mm is None else existing_meta.get("has_release", has_release)
+        default_ci_wf = "check.yml" if (not (root / ".github/workflows/ci.yml").is_file() and (root / ".github/workflows/check.yml").is_file()) else "ci.yml"
+        eff_ci_wf = ci_workflow or existing_meta.get("ci_workflow") or default_ci_wf
+        if eff_title and (eff_t1 or eff_t2):
+            block = build_header_block(
+                repo=repo,
+                title=eff_title,
+                tagline_1=eff_t1 or "",
+                tagline_2=eff_t2 or "",
+                strip=eff_strip or "",
+                public=public,
+                licence=eff_lic,
+                lang=eff_lang,
+                has_release=eff_rel,
+                ci_workflow=eff_ci_wf,
+            )
+            if HEADER_START in txt and HEADER_END in txt:
+                new_txt = re.sub(
+                    rf"{re.escape(HEADER_START)}.*?{re.escape(HEADER_END)}",
+                    lambda _: block,
+                    txt,
+                    flags=re.S,
+                )
+            else:
+                # Insert right after the top `# Title` line, stripping leading legacy badge lines
+                lines = txt.splitlines()
+                idx = 0
+                while idx < len(lines) and not lines[idx].startswith("# "):
+                    idx += 1
+                if idx < len(lines):
+                    rest_start = idx + 1
+                    while rest_start < len(lines) and (
+                        not lines[rest_start].strip() or lines[rest_start].lstrip().startswith("[![")
+                    ):
+                        rest_start += 1
+                    new_txt = "\n".join(lines[: idx + 1]) + "\n\n" + block + "\n\n" + "\n".join(lines[rest_start:]).lstrip("\n")
+                    if not new_txt.endswith("\n"):
+                        new_txt += "\n"
+                else:
+                    new_txt = f"# {eff_title}\n\n{block}\n\n{txt}"
+            if new_txt != txt:
+                readme_path.write_text(new_txt, encoding="utf-8")
+                changed.append("README.md")
+
+    return changed
+
+
+def _infer_repo(root: pathlib.Path) -> str:
+    p = subprocess.run(["git", "-C", str(root), "remote", "get-url", "origin"], capture_output=True, text=True)
+    if p.returncode == 0:
+        url = p.stdout.strip().removesuffix(".git")
+        if "/" in url:
+            return url.rsplit("/", 1)[-1]
+    return root.name
+
+
+def main(argv: list[str] | None = None) -> int:
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if argv and argv[0] == "banner":
+        title = " ".join(argv[1:]).strip()
+        if not title:
+            print("usage: repo-check banner <title>", file=sys.stderr)
+            return 2
+        print("\n".join(render_banner(title)))
+        return 0
+
+    parser = argparse.ArgumentParser(description="Check or fix repository standards locally.")
+    parser.add_argument("--local", action="store_true", help="Run local repository checks")
+    parser.add_argument("--fix", action="store_true", help="Generate/update managed blocks and standard files")
+    parser.add_argument("--root", default=".", help="Repository root directory")
+    parser.add_argument("--repo", default="", help="Repository name (inferred from origin if omitted)")
+    parser.add_argument("--kind", default="", help="Repository kind (platform, app, service, plugin, contract, deployment, tool, docs)")
+    parser.add_argument("--public", default="false", help="Whether the repository is public (true/false)")
+    parser.add_argument("--default-branch", default="", help="Default branch name to verify (must be master)")
+    parser.add_argument("--title", default=None, help="README ASCII banner title")
+    parser.add_argument("--tagline-1", default=None, help="First tagline sentence")
+    parser.add_argument("--tagline-2", default=None, help="Second tagline sentence")
+    parser.add_argument("--strip", default=None, help="Capability strip separated by middle dots")
+    parser.add_argument("--licence", default=None, help="Licence label for badge (MIT, Apache-2.0, Private)")
+    parser.add_argument("--lang", default=None, help="Language/runtime badge label (e.g. Rust, TypeScript)")
+    parser.add_argument("--no-release", action="store_true", help="Omit the release badge")
+    parser.add_argument("--ci-workflow", default=None, help="CI workflow filename for badge (defaults to ci.yml, or check.yml if present)")
+    args = parser.parse_args(argv)
+
+    root = pathlib.Path(args.root).resolve()
+    repo = args.repo or _infer_repo(root)
+    public = str(args.public).lower() in ("1", "true", "yes")
+
+    if args.fix:
+        changed = apply_fixes(
+            root,
+            repo=repo,
+            kind=args.kind,
+            public=public,
+            title=args.title,
+            tagline_1=args.tagline_1,
+            tagline_2=args.tagline_2,
+            strip=args.strip,
+            licence=args.licence,
+            lang=args.lang,
+            has_release=not args.no_release,
+            ci_workflow=args.ci_workflow,
+        )
+        print(f"repo-check --fix ({repo}): updated {len(changed)} file(s): {', '.join(changed) or 'none'}")
+        if not args.local:
+            return 0
+
+    problems = check_local(
+        root,
+        repo=repo,
+        kind=args.kind,
+        public=public,
+        default_branch=args.default_branch,
+    )
+    for item in problems:
+        print(f"{repo}: {item}")
+    print(f"repo-check ({repo}): {'ok' if not problems else f'{len(problems)} problem(s)'}")
+    return 1 if problems else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
