@@ -98,6 +98,13 @@ class LocalCheckAndFixTests(unittest.TestCase):
             self.assertIn(".github/CODEOWNERS", changed)
             problems = rc.check_local(root, repo="demo", kind="service", public=True, default_branch="master")
             self.assertEqual(problems, [])
+            # Idempotent re-run must safely handle FIGlet backslashes and Unicode escapes in existing headers
+            changed_again = rc.apply_fixes(
+                root, repo="demo", kind="service", public=True,
+                title=None, tagline_1=None, tagline_2=None, strip=None,
+                licence=None, lang=None, has_release=True,
+            )
+            self.assertEqual(changed_again, [])
 
     def test_flags_main_default_branch_and_stale_opencode_and_personal_deps(self):
         with tempfile.TemporaryDirectory() as td:

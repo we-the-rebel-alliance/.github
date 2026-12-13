@@ -692,7 +692,7 @@ def apply_fixes(
         if BASELINE_START in txt and BASELINE_END in txt:
             new_txt = re.sub(
                 rf"{re.escape(BASELINE_START)}.*?{re.escape(BASELINE_END)}",
-                ORG_BASELINE_BLOCK,
+                lambda _: ORG_BASELINE_BLOCK,
                 txt,
                 flags=re.S,
             )
@@ -735,7 +735,7 @@ def apply_fixes(
             if HEADER_START in txt and HEADER_END in txt:
                 new_txt = re.sub(
                     rf"{re.escape(HEADER_START)}.*?{re.escape(HEADER_END)}",
-                    block,
+                    lambda _: block,
                     txt,
                     flags=re.S,
                 )
