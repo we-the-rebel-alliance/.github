@@ -1,6 +1,6 @@
 # The reusable workflows
 
-Seven `workflow_call` workflows in `.github/workflows/`. A repository calls one from its own workflow and names its
+Eight `workflow_call` workflows in `.github/workflows/`. A repository calls one from its own workflow and names its
 runner. Each workflow pins every external action by 40-character commit SHA, so a caller inherits one reviewed set of
 actions rather than keeping its own copy.
 
@@ -8,7 +8,7 @@ actions rather than keeping its own copy.
 
 - **Pin CI workflows at `@master` and release workflows by 40-character commit SHA.** CI-class workflows
   (`reusable-docs.yml`, `reusable-docs-publish.yml`, `reusable-actionlint.yml`, `reusable-plugin-ci.yml`,
-  `reusable-repository-check.yml`) may be called at `@master` so standards fixes inherit cleanly (`.github` is gated by
+  `reusable-repository-check.yml`, `reusable-console-check.yml`) may be called at `@master` so standards fixes inherit cleanly (`.github` is gated by
   its required `ci` check before merge), or pinned by full 40-character commit SHA. Release-class workflows
   (`reusable-plugin-release.yml`, `reusable-service-release.yml`) always pin a full 40-character commit SHA.
 - **Name the runner.** Every workflow takes `runner`, which is `boxd` in a private repository and `boxd-public` in a
@@ -96,6 +96,27 @@ jobs:
 ```
 
 The calling job is `repo-check`; the caller's plain `ci` job adds it to its `needs`.
+
+## `reusable-console-check.yml`
+
+Runs `scripts/console-check` (Decision 0059) against a console brick's static bundle (`static-dir` or `static-file`,
+with optional `build-command`): compressed asset budget (`<= 150 KiB` brotli), brand neutrality, zero external CDN or
+font hosts, native HTML/DOM, canonical `tokens@1` (`--brand-*`) CSS custom properties and safe browser auth rules.
+Services also invoke `scripts/console-check --url http://127.0.0.1:<port>` (plus `--check-theme`, `--check-dir-marker`
+and `--check-disabled`) from their own live integration test job to prove `/` redirect, strict CSP, SPA fallback,
+`/console/config.json` schema compliance and `?brand=` immunity.
+
+```yaml
+jobs:
+  console-check:
+    uses: we-the-rebel-alliance/.github/.github/workflows/reusable-console-check.yml@master
+    with:
+      runner: boxd
+      build-command: npm --prefix apps/web ci && npm --prefix apps/web run build
+      static-dir: apps/web/dist
+```
+
+The calling job is `console-check`; the caller's plain `ci` job adds it to its `needs`.
 
 ## `reusable-plugin-ci.yml`
 

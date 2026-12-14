@@ -1,0 +1,101 @@
+name: reusable console check
+
+# Runs the organisation's brick console conformance check (`scripts/console-check`, Decision 0059) against a
+# service repository's static console bundle (`--dir` or `--file`) and/or a live service URL (`--url`):
+#   - <= 150 KiB compressed asset budget (brotli)
+#   - brand neutrality, zero external CDN or font hosts, native HTML/DOM, tokens@1 (`--brand-*`)
+#   - live GET / redirect, strict CSP, SPA deep-link 200 OK, valid `/console/config.json` (`schema: 1`) and `?brand=` immunity
+#
+# Call from `ci.yml` at `@master` (CI-class workflow, protected by `.github`'s required `ci` check):
+#
+#   console-check:
+#     uses: we-the-rebel-alliance/.github/.github/workflows/reusable-console-check.yml@master
+#     with:
+#       runner: boxd
+#       static-dir: apps/web/dist
+
+on:
+  workflow_call:
+    inputs:
+      runner:
+        description: Our runner, `boxd` in a private repository or `boxd-public` in a public one.
+        required: true
+        type: string
+      static-dir:
+        description: Path to a built static console directory to check (`--dir`).
+        required: false
+        type: string
+        default: ""
+      static-file:
+        description: Path to a single-document HTML console file to check (`--file`).
+        required: false
+        type: string
+        default: ""
+      build-command:
+        description: Optional shell command to build the console before running `console-check`.
+        required: false
+        type: string
+        default: ""
+      max-brotli-bytes:
+        description: Maximum compressed console bundle size in bytes (default 153600 = 150 KiB).
+        required: false
+        type: string
+        default: "153600"
+      allow-canvas:
+        description: Allow `<canvas>` tags inside a DOM console (for data charts).
+        required: false
+        type: boolean
+        default: false
+
+env:
+  NODE_EXTRA_CA_CERTS: /etc/ssl/certs/ca-certificates.crt
+
+permissions:
+  contents: read
+
+jobs:
+  console-check:
+    name: console-check
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Fetch organisation console checker
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: we-the-rebel-alliance/.github
+          path: .org-github
+          sparse-checkout: scripts
+          persist-credentials: false
+      - name: Build console assets
+        if: ${{ inputs.build-command != '' }}
+        env:
+          BUILD_COMMAND: ${{ inputs.build-command }}
+        run: |
+          set -euo pipefail
+          bash -eo pipefail -c "$BUILD_COMMAND"
+      - name: Run brick console conformance check
+        env:
+          STATIC_DIR: ${{ inputs.static-dir }}
+          STATIC_FILE: ${{ inputs.static-file }}
+          MAX_BROTLI_BYTES: ${{ inputs.max-brotli-bytes }}
+          ALLOW_CANVAS: ${{ inputs.allow-canvas }}
+        run: |
+          set -euo pipefail
+          args=(--max-brotli-bytes "$MAX_BROTLI_BYTES")
+          if [ -n "$STATIC_DIR" ]; then
+            args+=(--dir "$STATIC_DIR")
+          fi
+          if [ -n "$STATIC_FILE" ]; then
+            args+=(--file "$STATIC_FILE")
+          fi
+          if [ "$ALLOW_CANVAS" = "true" ]; then
+            args+=(--allow-canvas)
+          fi
+          if [ -z "$STATIC_DIR" ] && [ -z "$STATIC_FILE" ]; then
+            echo "console-check requires static-dir or static-file" >&2
+            exit 1
+          fi
+          python3 .org-github/scripts/console-check "${args[@]}"

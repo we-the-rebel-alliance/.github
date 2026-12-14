@@ -2,6 +2,13 @@
 
 Every change to the organisation's defaults, newest first.
 
+## 2026-12-14
+
+- Adds the brick default console contract and conformance tooling under Decision 0059 with zero new repositories:
+  canonical `scripts/console-contract/config.schema.json` (`schema: 1`), `scripts/console-contract/tokens.css`
+  (`tokens@1` `--brand-*` CSS custom properties), zero-dependency `scripts/console-check` (static bundle and live HTTP
+  conformance), `scripts/test_console_check.py`, and `.github/workflows/reusable-console-check.yml`.
+
 ## 2026-12-08
 
 - Sets `NODE_EXTRA_CA_CERTS=/etc/ssl/certs/ca-certificates.crt` on `.github/workflows/docs.yml`, so this repository's

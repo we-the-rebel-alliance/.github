@@ -1,0 +1,583 @@
+#!/usr/bin/env python3
+"""Brick console conformance checker (Decision 0059).
+
+Validates a service's default brick console against the organisation's console contract
+(principles/architecture/consoles.md) with zero external Python dependencies:
+
+  - Static bundle mode (`--dir <dist>` or `--file <index.html>`):
+      * compressed bundle budget <= 150 KiB brotli (153,600 bytes)
+      * brand neutrality (no leaked organisation or product brand names)
+      * no external CDN or font-host requests
+      * canonical tokens@1 (`--brand-*` CSS custom properties)
+      * no forbidden browser auth patterns (`?brand=`, `#id_token_session=`, token in `localStorage`)
+
+  - Live HTTP mode (`--url http://127.0.0.1:<port>`):
+      * `GET /` redirects to `/console/`
+      * `GET /console/` returns 200 HTML with strict CSP (`frame-ancestors 'none'`, no `unsafe-inline` script, no `*.boxd.sh`)
+      * `GET /console/__console_check__/deep/link` returns 200 HTML (internal SPA fallback)
+      * `GET /console/config.json` returns 200 JSON matching `config.schema.json` (`schema: 1`, `no-store`)
+      * `GET /console/config.json?brand=attacker.invalid` matches `/console/config.json` (no `?brand=` override)
+      * optional `--check-theme`, `--check-dir-marker`, and `--check-disabled` proofs
+
+Run:
+  python3 scripts/console-check --dir apps/web/dist
+  python3 scripts/console-check --url http://127.0.0.1:4120
+"""
+
+from __future__ import annotations
+
+import argparse
+import gzip
+import json
+import re
+import shutil
+import subprocess
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+from typing import Any
+
+MAX_BROTLI_BYTES_DEFAULT = 153_600  # 150 KiB
+
+BRAND_LEAK_RE = re.compile(
+    r"\b(?:itsnormal\.ai|toqanjelly\.ai|heyjelly|hey-jelly|toqan(?:router|os)?|normal\s+os)\b|boxd\.sh",
+    re.I,
+)
+
+EXTERNAL_HOST_RE = re.compile(
+    r"fonts\.googleapis\.com|fonts\.gstatic\.com|use\.typekit\.net|fonts\.bunny\.net|"
+    r"fontsource|cdn\.jsdelivr\.net|unpkg\.com|cdnjs\.cloudflare\.com|esm\.sh",
+    re.I,
+)
+
+REQUIRED_TOKENS = (
+    "--brand-bg",
+    "--brand-surface",
+    "--brand-ink",
+    "--brand-accent",
+)
+
+TEXT_SUFFIXES = {".html", ".htm", ".css", ".js", ".mjs", ".cjs", ".json", ".svg", ".txt", ".webmanifest"}
+
+LOCALSTORAGE_SECRET_RE = re.compile(
+    r"localStorage\s*\.\s*setItem\s*\(\s*['\"][^'\"]*(?:token|bearer|secret|api[_-]?key|jwt|session)[^'\"]*['\"]",
+    re.I,
+)
+QUERY_BRAND_RE = re.compile(r"""(?:searchParams\.get|getParam)\s*\(\s*['"]brand['"]\s*\)""", re.I)
+FRAGMENT_TOKEN_RE = re.compile(r"id_token_session", re.I)
+
+ID_RE = re.compile(r"^[a-z][a-z0-9-]{0,63}$")
+HEX_RE = re.compile(r"^#[0-9a-fA-F]{6}$")
+
+
+def is_safe_url(value: Any, *, allow_local_http: bool = False) -> bool:
+    if value is None:
+        return True
+    if not isinstance(value, str) or not value or len(value) > 512:
+        return False
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in value):
+        return False
+    if value.startswith("/"):
+        return not value.startswith("//")
+    parsed = urllib.parse.urlparse(value)
+    scheme = parsed.scheme.lower()
+    if scheme == "https" and parsed.netloc:
+        return True
+    if allow_local_http and scheme == "http" and parsed.hostname in {"localhost", "127.0.0.1", "::1"}:
+        return True
+    return False
+
+
+def validate_config(data: Any, *, allow_brand: bool = False) -> list[str]:
+    errors: list[str] = []
+    if not isinstance(data, dict):
+        return ["config.json root must be a JSON object"]
+
+    expected_top = {"schema", "service", "brand", "auth", "features", "suiteLinks"}
+    missing = expected_top - set(data.keys())
+    extra = set(data.keys()) - expected_top
+    if missing:
+        errors.append(f"config.json missing required keys: {', '.join(sorted(missing))}")
+    if extra:
+        errors.append(f"config.json has unexpected keys: {', '.join(sorted(extra))}")
+
+    if data.get("schema") != 1 or isinstance(data.get("schema"), bool):
+        errors.append(f"config.json schema must be integer 1, got {data.get('schema')!r}")
+
+    service = data.get("service")
+    if not isinstance(service, dict):
+        errors.append("config.json service must be an object")
+    else:
+        svc_extra = set(service.keys()) - {"id", "version", "apiBase"}
+        if svc_extra:
+            errors.append(f"config.json service has unexpected keys: {', '.join(sorted(svc_extra))}")
+        sid = service.get("id")
+        if not isinstance(sid, str) or not ID_RE.match(sid):
+            errors.append(f"config.json service.id must match {ID_RE.pattern}, got {sid!r}")
+        version = service.get("version")
+        if version is not None and (not isinstance(version, str) or len(version) > 64):
+            errors.append("config.json service.version must be a string <= 64 chars or null")
+        api_base = service.get("apiBase")
+        if not isinstance(api_base, str) or len(api_base) > 256:
+            errors.append("config.json service.apiBase must be a string")
+        elif api_base != "" and not is_safe_url(api_base, allow_local_http=True):
+            errors.append(f"config.json service.apiBase is not a safe relative or https URL: {api_base!r}")
+
+    brand = data.get("brand")
+    if not isinstance(brand, dict):
+        errors.append("config.json brand must be an object")
+    else:
+        brand_allowed = {
+            "name", "appId", "accentHex", "logoUrl", "faviconUrl",
+            "supportUrl", "docsUrl", "footerText", "themeUrl",
+        }
+        brand_extra = set(brand.keys()) - brand_allowed
+        if brand_extra:
+            errors.append(f"config.json brand has unexpected keys: {', '.join(sorted(brand_extra))}")
+        name = brand.get("name")
+        if not isinstance(name, str) or not name.strip() or len(name) > 80:
+            errors.append("config.json brand.name must be a non-empty string <= 80 chars")
+        app_id = brand.get("appId")
+        if app_id is not None and (not isinstance(app_id, str) or not ID_RE.match(app_id)):
+            errors.append(f"config.json brand.appId must match {ID_RE.pattern} or be null")
+        accent = brand.get("accentHex")
+        if accent is not None and (not isinstance(accent, str) or not HEX_RE.match(accent)):
+            errors.append(f"config.json brand.accentHex must match #rrggbb or be null, got {accent!r}")
+        for url_key in ("logoUrl", "faviconUrl", "supportUrl", "docsUrl", "themeUrl"):
+            val = brand.get(url_key)
+            if not is_safe_url(val):
+                errors.append(f"config.json brand.{url_key} is not a safe relative or https URL: {val!r}")
+        footer = brand.get("footerText")
+        if footer is not None and (not isinstance(footer, str) or len(footer) > 200):
+            errors.append("config.json brand.footerText must be a string <= 200 chars or null")
+
+    auth = data.get("auth")
+    if not isinstance(auth, dict):
+        errors.append("config.json auth must be an object")
+    else:
+        auth_extra = set(auth.keys()) - {"modes", "oidc", "keyLabel"}
+        if auth_extra:
+            errors.append(f"config.json auth has unexpected keys: {', '.join(sorted(auth_extra))}")
+        modes = auth.get("modes")
+        if (
+            not isinstance(modes, list)
+            or not modes
+            or len(set(modes)) != len(modes)
+            or any(m not in ("key", "oidc") for m in modes)
+        ):
+            errors.append(f"config.json auth.modes must be a unique non-empty list of 'key'/'oidc', got {modes!r}")
+        oidc = auth.get("oidc")
+        if oidc is not None:
+            if not isinstance(oidc, dict):
+                errors.append("config.json auth.oidc must be an object or null")
+            else:
+                oidc_extra = set(oidc.keys()) - {"issuer", "clientId", "audience", "scopes"}
+                if oidc_extra:
+                    errors.append(f"config.json auth.oidc has unexpected keys: {', '.join(sorted(oidc_extra))}")
+                if "issuer" not in oidc or "clientId" not in oidc:
+                    errors.append("config.json auth.oidc requires issuer and clientId keys (may be null)")
+                if not is_safe_url(oidc.get("issuer"), allow_local_http=True):
+                    errors.append(f"config.json auth.oidc.issuer is not a safe URL: {oidc.get('issuer')!r}")
+                cid = oidc.get("clientId")
+                if cid is not None and (not isinstance(cid, str) or len(cid) > 256):
+                    errors.append("config.json auth.oidc.clientId must be a string <= 256 chars or null")
+                aud = oidc.get("audience")
+                if aud is not None and (not isinstance(aud, str) or len(aud) > 256):
+                    errors.append("config.json auth.oidc.audience must be a string <= 256 chars or null")
+                scopes = oidc.get("scopes")
+                if scopes is not None and (
+                    not isinstance(scopes, list)
+                    or any(not isinstance(s, str) or not s or len(s) > 64 for s in scopes)
+                ):
+                    errors.append("config.json auth.oidc.scopes must be a list of non-empty strings")
+        if isinstance(modes, list) and "oidc" in modes:
+            if not isinstance(oidc, dict) or not oidc.get("issuer") or not oidc.get("clientId"):
+                errors.append("config.json auth.modes includes 'oidc' so auth.oidc.issuer and auth.oidc.clientId must be non-empty")
+        key_label = auth.get("keyLabel")
+        if key_label is not None and (not isinstance(key_label, str) or len(key_label) > 80):
+            errors.append("config.json auth.keyLabel must be a string <= 80 chars or null")
+
+    features = data.get("features")
+    if not isinstance(features, dict) or any(not isinstance(k, str) or not isinstance(v, bool) for k, v in features.items()):
+        errors.append("config.json features must be an object mapping strings to booleans")
+
+    suite_links = data.get("suiteLinks")
+    if not isinstance(suite_links, list) or len(suite_links) > 20:
+        errors.append("config.json suiteLinks must be a list of at most 20 items")
+    else:
+        for i, item in enumerate(suite_links):
+            if not isinstance(item, dict):
+                errors.append(f"config.json suiteLinks[{i}] must be an object")
+                continue
+            item_extra = set(item.keys()) - {"label", "href", "active"}
+            if item_extra:
+                errors.append(f"config.json suiteLinks[{i}] has unexpected keys: {', '.join(sorted(item_extra))}")
+            lbl = item.get("label")
+            href = item.get("href")
+            if not isinstance(lbl, str) or not lbl.strip() or len(lbl) > 48:
+                errors.append(f"config.json suiteLinks[{i}].label must be a non-empty string <= 48 chars")
+            if not isinstance(href, str) or not is_safe_url(href):
+                errors.append(f"config.json suiteLinks[{i}].href is not a safe relative or https URL: {href!r}")
+            if "active" in item and not isinstance(item["active"], bool):
+                errors.append(f"config.json suiteLinks[{i}].active must be boolean")
+
+    if not allow_brand:
+        raw = json.dumps(data)
+        hit = BRAND_LEAK_RE.search(raw)
+        if hit:
+            errors.append(f"config.json leaks brand string {hit.group(0)!r}")
+
+    return errors
+
+
+def compressed_size(path: Path) -> tuple[int, str]:
+    """Return compressed size in bytes and the method used ('precompressed-br', 'brotli', or 'gzip-fallback')."""
+    br_sibling = Path(str(path) + ".br")
+    if br_sibling.is_file():
+        return br_sibling.stat().st_size, "precompressed-br"
+
+    raw = path.read_bytes()
+    try:
+        import brotli  # type: ignore
+
+        return len(brotli.compress(raw, quality=11)), "brotli"
+    except Exception:
+        pass
+
+    brotli_bin = shutil.which("brotli")
+    if brotli_bin:
+        proc = subprocess.run([brotli_bin, "-q", "11", "-c"], input=raw, capture_output=True)
+        if proc.returncode == 0:
+            return len(proc.stdout), "brotli"
+
+    return len(gzip.compress(raw, compresslevel=9)), "gzip-fallback"
+
+
+def check_text_asset(label: str, text: str, *, allow_brand: bool, allow_canvas: bool, is_html: bool) -> list[str]:
+    problems: list[str] = []
+    if not allow_brand:
+        hit = BRAND_LEAK_RE.search(text)
+        if hit:
+            problems.append(f"{label}: leaks brand string {hit.group(0)!r}")
+    ext_hit = EXTERNAL_HOST_RE.search(text)
+    if ext_hit:
+        problems.append(f"{label}: references external CDN or font host {ext_hit.group(0)!r}")
+    if LOCALSTORAGE_SECRET_RE.search(text):
+        problems.append(f"{label}: writes auth token or key to localStorage (use sessionStorage or HttpOnly cookie)")
+    if QUERY_BRAND_RE.search(text):
+        problems.append(f"{label}: reads ?brand= query parameter")
+    if FRAGMENT_TOKEN_RE.search(text):
+        problems.append(f"{label}: references forbidden #id_token_session= fragment flow")
+    if is_html and not allow_canvas and re.search(r"<canvas\b", text, re.I):
+        problems.append(f"{label}: contains <canvas>; brick consoles must render native HTML/DOM")
+    return problems
+
+
+def check_static(
+    target: Path,
+    *,
+    is_file: bool,
+    max_brotli_bytes: int,
+    allow_brand: bool,
+    allow_canvas: bool,
+    require_tokens: bool,
+) -> tuple[list[str], dict[str, Any]]:
+    problems: list[str] = []
+    if is_file:
+        if not target.is_file():
+            return [f"{target}: file not found"], {}
+        files = [target]
+    else:
+        if not target.is_dir():
+            return [f"{target}: directory not found"], {}
+        if not (target / "index.html").is_file():
+            problems.append(f"{target}: missing index.html")
+        files = sorted(
+            p for p in target.rglob("*")
+            if p.is_file() and not p.name.endswith((".br", ".gz", ".map"))
+        )
+
+    total_compressed = 0
+    methods: set[str] = set()
+    combined_css_html: list[str] = []
+
+    for path in files:
+        size, method = compressed_size(path)
+        total_compressed += size
+        methods.add(method)
+        rel = path.name if is_file else str(path.relative_to(target))
+        if path.suffix.lower() in TEXT_SUFFIXES:
+            text = path.read_text(encoding="utf-8", errors="replace")
+            is_html = path.suffix.lower() in {".html", ".htm"}
+            problems.extend(
+                check_text_asset(rel, text, allow_brand=allow_brand, allow_canvas=allow_canvas, is_html=is_html)
+            )
+            if path.suffix.lower() in {".css", ".html", ".htm"}:
+                combined_css_html.append(text)
+
+    if total_compressed > max_brotli_bytes:
+        problems.append(
+            f"console bundle compressed size is {total_compressed} bytes, exceeding budget {max_brotli_bytes} bytes"
+        )
+
+    if require_tokens:
+        joined = "\n".join(combined_css_html)
+        missing_tokens = [tok for tok in REQUIRED_TOKENS if tok not in joined]
+        if missing_tokens:
+            problems.append(
+                f"tokens@1 check: missing required CSS custom properties: {', '.join(missing_tokens)}"
+            )
+
+    summary = {
+        "files": len(files),
+        "compressed_bytes": total_compressed,
+        "budget_bytes": max_brotli_bytes,
+        "compression_methods": sorted(methods),
+    }
+    return problems, summary
+
+
+class NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def http_get(url: str, timeout: float = 10.0) -> tuple[int, dict[str, str], bytes]:
+    opener = urllib.request.build_opener(NoRedirectHandler())
+    req = urllib.request.Request(url, method="GET", headers={"Accept": "*/*"})
+    try:
+        with opener.open(req, timeout=timeout) as resp:
+            headers = {k.lower(): v for k, v in resp.headers.items()}
+            return resp.status, headers, resp.read()
+    except urllib.error.HTTPError as err:
+        headers = {k.lower(): v for k, v in err.headers.items()} if err.headers else {}
+        body = err.read() if err.fp else b""
+        return err.code, headers, body
+
+
+def parse_csp(csp: str) -> dict[str, list[str]]:
+    directives: dict[str, list[str]] = {}
+    for part in csp.split(";"):
+        tokens = part.strip().split()
+        if not tokens:
+            continue
+        directives[tokens[0].lower()] = tokens[1:]
+    return directives
+
+
+def check_csp(csp: str) -> list[str]:
+    problems: list[str] = []
+    if not csp.strip():
+        return ["GET /console/ missing Content-Security-Policy header"]
+    if "boxd.sh" in csp.lower():
+        problems.append("CSP must not carry boxd.sh wildcard entries")
+    ext_hit = EXTERNAL_HOST_RE.search(csp)
+    if ext_hit:
+        problems.append(f"CSP references external CDN or font host {ext_hit.group(0)!r}")
+
+    directives = parse_csp(csp)
+    script_src = directives.get("script-src", directives.get("default-src", []))
+    if not script_src:
+        problems.append("CSP must define script-src or default-src")
+    for bad in ("'unsafe-inline'", "'unsafe-eval'", "*"):
+        if bad in script_src:
+            problems.append(f"CSP script-src must not allow {bad}")
+
+    frame_anc = directives.get("frame-ancestors")
+    if frame_anc != ["'none'"]:
+        problems.append(f"CSP must include frame-ancestors 'none' (got {frame_anc!r})")
+
+    return problems
+
+
+def check_live(
+    base_url: str,
+    *,
+    allow_brand: bool,
+    allow_canvas: bool,
+    check_theme: str | None,
+    check_dir_marker: str | None,
+    check_disabled: bool,
+) -> list[str]:
+    problems: list[str] = []
+    base = base_url.rstrip("/")
+
+    if check_disabled:
+        status, _, _ = http_get(f"{base}/console/")
+        if status != 404:
+            problems.append(f"GET /console/ with --console=off expected 404, got {status}")
+        return problems
+
+    # 1. GET / must redirect to /console/
+    status, headers, _ = http_get(f"{base}/")
+    location = headers.get("location", "")
+    if status not in {301, 302, 303, 307, 308}:
+        problems.append(f"GET / expected redirect to /console/, got HTTP {status}")
+    elif not (location == "/console/" or location.endswith("/console/")):
+        problems.append(f"GET / redirected to {location!r}, expected '/console/'")
+
+    # 2. GET /console/ returns 200 HTML with strict CSP
+    status, headers, body = http_get(f"{base}/console/")
+    html = body.decode("utf-8", errors="replace")
+    if status != 200:
+        problems.append(f"GET /console/ expected HTTP 200, got {status}")
+    ctype = headers.get("content-type", "")
+    if "text/html" not in ctype.lower():
+        problems.append(f"GET /console/ expected text/html content-type, got {ctype!r}")
+    problems.extend(check_csp(headers.get("content-security-policy", "")))
+    if headers.get("x-content-type-options", "").lower() != "nosniff":
+        problems.append("GET /console/ missing X-Content-Type-Options: nosniff")
+    problems.extend(
+        check_text_asset("GET /console/", html, allow_brand=allow_brand, allow_canvas=allow_canvas, is_html=True)
+    )
+    if check_dir_marker and check_dir_marker not in html:
+        problems.append(f"GET /console/ missing expected --console-dir marker {check_dir_marker!r}")
+
+    # 3. Deep link SPA fallback
+    dl_status, dl_headers, _ = http_get(f"{base}/console/__console_check__/deep/link")
+    if dl_status != 200 or "text/html" not in dl_headers.get("content-type", "").lower():
+        problems.append(
+            f"GET /console/__console_check__/deep/link expected 200 text/html SPA fallback, "
+            f"got {dl_status} {dl_headers.get('content-type', '')!r}"
+        )
+
+    # 4. /console/config.json contract + ?brand= immunity
+    cfg_status, cfg_headers, cfg_body = http_get(f"{base}/console/config.json")
+    if cfg_status != 200:
+        problems.append(f"GET /console/config.json expected HTTP 200, got {cfg_status}")
+    else:
+        if "application/json" not in cfg_headers.get("content-type", "").lower():
+            problems.append(f"GET /console/config.json expected application/json, got {cfg_headers.get('content-type')!r}")
+        if "no-store" not in cfg_headers.get("cache-control", "").lower():
+            problems.append("GET /console/config.json must send Cache-Control: no-store")
+        vary_tokens = [tok.strip().lower() for tok in cfg_headers.get("vary", "").split(",") if tok.strip()]
+        if "host" not in vary_tokens:
+            problems.append("GET /console/config.json must send Vary: Host")
+        try:
+            cfg = json.loads(cfg_body.decode("utf-8"))
+        except Exception as exc:
+            problems.append(f"GET /console/config.json is not valid JSON: {exc}")
+            cfg = None
+        if cfg is not None:
+            problems.extend(validate_config(cfg, allow_brand=allow_brand))
+            q_status, _, q_body = http_get(f"{base}/console/config.json?brand=attacker.invalid")
+            if q_status != 200:
+                problems.append(f"GET /console/config.json?brand=attacker.invalid returned HTTP {q_status}")
+            else:
+                try:
+                    q_cfg = json.loads(q_body.decode("utf-8"))
+                    if q_cfg != cfg:
+                        problems.append("GET /console/config.json changed output on ?brand= query parameter")
+                except Exception as exc:
+                    problems.append(f"GET /console/config.json?brand=attacker.invalid returned invalid JSON: {exc}")
+
+    # 5. Optional theme override check
+    if check_theme is not None:
+        t_status, t_headers, t_body = http_get(f"{base}/console/theme.css")
+        if t_status != 200:
+            problems.append(f"GET /console/theme.css expected HTTP 200, got {t_status}")
+        elif "text/css" not in t_headers.get("content-type", "").lower():
+            problems.append(f"GET /console/theme.css expected text/css, got {t_headers.get('content-type')!r}")
+        else:
+            css_text = t_body.decode("utf-8", errors="replace")
+            if check_theme not in css_text:
+                problems.append(f"GET /console/theme.css missing expected override {check_theme!r}")
+
+    return problems
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Check a brick default console against Decision 0059.")
+    parser.add_argument("--dir", type=Path, help="Static console bundle directory to inspect.")
+    parser.add_argument("--file", type=Path, help="Single-document HTML console file to inspect.")
+    parser.add_argument("--url", help="Running service base URL (for example http://127.0.0.1:4120).")
+    parser.add_argument(
+        "--max-brotli-bytes",
+        type=int,
+        default=MAX_BROTLI_BYTES_DEFAULT,
+        help=f"Maximum compressed bundle size in bytes (default: {MAX_BROTLI_BYTES_DEFAULT}).",
+    )
+    parser.add_argument(
+        "--allow-brand",
+        action="store_true",
+        help="Allow organisation brand names (for testing a live branded deployment).",
+    )
+    parser.add_argument(
+        "--allow-canvas",
+        action="store_true",
+        help="Permit <canvas> tags (for data-visualisation charts inside a DOM console).",
+    )
+    parser.add_argument(
+        "--skip-tokens",
+        action="store_true",
+        help="Skip the tokens@1 --brand-* static check.",
+    )
+    parser.add_argument("--check-theme", help="Verify GET /console/theme.css contains this substring.")
+    parser.add_argument("--check-dir-marker", help="Verify GET /console/ contains this --console-dir marker.")
+    parser.add_argument("--check-disabled", action="store_true", help="Verify GET /console/ returns 404 (--console=off).")
+    args = parser.parse_args(argv)
+
+    if not args.dir and not args.file and not args.url:
+        parser.error("supply at least one of --dir, --file or --url")
+
+    problems: list[str] = []
+    summaries: list[str] = []
+
+    if args.dir:
+        p, info = check_static(
+            args.dir,
+            is_file=False,
+            max_brotli_bytes=args.max_brotli_bytes,
+            allow_brand=args.allow_brand,
+            allow_canvas=args.allow_canvas,
+            require_tokens=not args.skip_tokens,
+        )
+        problems.extend(p)
+        if info:
+            summaries.append(
+                f"static dir: {info['files']} files, {info['compressed_bytes']}/{info['budget_bytes']} B "
+                f"({', '.join(info['compression_methods'])})"
+            )
+
+    if args.file:
+        p, info = check_static(
+            args.file,
+            is_file=True,
+            max_brotli_bytes=args.max_brotli_bytes,
+            allow_brand=args.allow_brand,
+            allow_canvas=args.allow_canvas,
+            require_tokens=not args.skip_tokens,
+        )
+        problems.extend(p)
+        if info:
+            summaries.append(
+                f"static file: {info['compressed_bytes']}/{info['budget_bytes']} B "
+                f"({', '.join(info['compression_methods'])})"
+            )
+
+    if args.url:
+        p = check_live(
+            args.url,
+            allow_brand=args.allow_brand,
+            allow_canvas=args.allow_canvas,
+            check_theme=args.check_theme,
+            check_dir_marker=args.check_dir_marker,
+            check_disabled=args.check_disabled,
+        )
+        problems.extend(p)
+        summaries.append(f"live: {args.url}")
+
+    if problems:
+        print("Console contract check failed:")
+        for item in problems:
+            print(f"  - {item}")
+        return 1
+
+    print("Console contract check passed (" + "; ".join(summaries) + ").")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
