@@ -92,6 +92,60 @@ jobs:
           path: .org-github
           sparse-checkout: scripts
           persist-credentials: false
+      - name: Ensure pinned Rust toolchain when kind is rust
+        if: ${{ inputs.kind == 'rust' }}
+        id: rust-toolchain
+        env:
+          RUSTUP_VERSION: "1.29.3"
+          RUSTUP_INIT_SHA256: "b1c8cb14e30889e7e2999e6b69e62d9e9b9ffc0f4df8180564d306d9680e6c55"
+          WORK_DIR: ${{ inputs.working-directory }}
+        run: |
+          set -euo pipefail
+          cd "$WORK_DIR"
+          cargo_bin="${CARGO_HOME:-$HOME/.cargo}/bin"
+          export PATH="$cargo_bin:$PATH"
+          if ! command -v rustup >/dev/null 2>&1; then
+            case "$(uname -s)-$(uname -m)" in
+              Linux-x86_64)
+                rustup_target="x86_64-unknown-linux-gnu"
+                ;;
+              *)
+                echo "::error::No pinned rustup installer for $(uname -s)-$(uname -m)." >&2
+                exit 1
+                ;;
+            esac
+            installer="${RUNNER_TEMP}/rustup-init"
+            curl --proto '=https' --tlsv1.2 --fail --silent --show-error --location \
+              --retry 5 --retry-delay 3 --retry-all-errors \
+              --output "$installer" \
+              "https://static.rust-lang.org/rustup/archive/${RUSTUP_VERSION}/${rustup_target}/rustup-init"
+            printf '%s  %s\n' "$RUSTUP_INIT_SHA256" "$installer" | sha256sum -c -
+            chmod 0755 "$installer"
+            "$installer" -y --no-modify-path --profile minimal --default-toolchain none
+          fi
+          echo "$cargo_bin" >> "$GITHUB_PATH"
+          if [ -f rust-toolchain.toml ] || [ -f rust-toolchain ]; then
+            rustup toolchain install
+          else
+            rustup toolchain install stable --profile minimal --component rustfmt --component clippy
+            rustup default stable
+          fi
+          rustup show
+          rustc -vV
+          compiler_hash="$(rustc -vV | python3 -I -c 'import hashlib,sys;print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest()[:16])')"
+          echo "compiler=${compiler_hash}" >> "$GITHUB_OUTPUT"
+      - name: Restore Rust Tear build cache
+        if: ${{ inputs.kind == 'rust' }}
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            ${{ inputs.working-directory }}/target
+          key: tear-rust-${{ github.repository }}-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust-toolchain.outputs.compiler }}-${{ hashFiles('**/rust-toolchain.toml', '**/Cargo.lock') }}
+          restore-keys: |
+            tear-rust-${{ github.repository }}-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust-toolchain.outputs.compiler }}-
       - name: Ensure pinned tear binary
         env:
           TEAR_VERSION: ${{ inputs.tear-version }}
@@ -110,6 +164,8 @@ jobs:
           TEAR_KIND: ${{ inputs.kind }}
           TEAR_TARGET: ${{ inputs.target }}
           WORK_DIR: ${{ inputs.working-directory }}
+          CARGO_INCREMENTAL: "0"
+          CARGO_PROFILE_DEV_DEBUG: "0"
         run: |
           set -euo pipefail
           cd "$WORK_DIR"
