@@ -1,7 +1,7 @@
 # .github
 
 The organisation's defaults, kept once: the issue forms, the pull request template, the security policy, the profile
-and the eight reusable workflows every repository calls. It is for everyone who opens an issue or a pull request in one of
+and the ten reusable workflows every repository calls. It is for everyone who opens an issue or a pull request in one of
 our repositories, for the people who run the checks, and for the agents that work with them.
 
 ## What is here
@@ -12,9 +12,9 @@ our repositories, for the people who run the checks, and for the agents that wor
   with its pull request and a feature never does.
 - **The security policy.** [SECURITY.md](https://github.com/we-the-rebel-alliance/.github/blob/master/SECURITY.md) says
   how to report a vulnerability privately, and never in a public issue.
-- **The reusable workflows and checkers.** Eight `workflow_call` workflows give a repository its CI, docs, Pages deploy,
-  actionlint, repository standards check, brick console conformance check, plugin release and service release, with
-  every action pinned by commit.
+- **The reusable workflows and checkers.** Ten `workflow_call` workflows give a repository its CI, docs, Pages deploy,
+  actionlint, repository standards check, brick console conformance check, Tear PR and nightly model verification,
+  plugin release and service release, with every action pinned by commit.
 - **This site.** The contract, the caller examples and the CI of this repository.
 
 ## Where to start

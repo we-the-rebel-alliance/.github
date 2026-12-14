@@ -35,8 +35,8 @@ Issue forms · reusable workflows · repository checker · security policy
 <!-- header:end -->
 
 The organisation's defaults, kept once: the issue forms, the pull request template, the security policy and the profile
-that every repository of the organisation uses when it has none of its own, and the eight reusable workflows that give a
-repository its checks, its console conformance, its documentation site and its releases. It is for everyone who opens an issue or a pull request
+that every repository of the organisation uses when it has none of its own, and the ten reusable workflows that give a
+repository its checks, its console conformance, its Tear model verification, its documentation site and its releases. It is for everyone who opens an issue or a pull request
 in one of our repositories, and for the agents that work with them.
 
 ## What it does
@@ -45,7 +45,7 @@ in one of our repositories, and for the agents that work with them.
   type already set.
 - **Asks a pull request what it changes, why, what proves it and which task it closes.** So a task closes with its pull
   request, and a feature never does.
-- **Gives a repository its checks and its release.** Eight reusable `workflow_call` workflows cover the docs build (with OpenMono font proof), the Pages deploy, actionlint, repository standards checking, brick console conformance (`scripts/console-check` plus `scripts/console-contract/`), plugin CI, plugin release and service release. Each takes `boxd` or `boxd-public` as its runner, pins every action by commit, and leaves the repository's own CI a few lines.
+- **Gives a repository its checks and its release.** Ten reusable `workflow_call` workflows cover the docs build (with OpenMono font proof), the Pages deploy, actionlint, repository standards checking, brick console conformance (`scripts/console-check` plus `scripts/console-contract/`), Tear pull-request and nightly model verification (`scripts/tear-runner`), plugin CI, plugin release and service release. Each takes `boxd` or `boxd-public` as its runner, pins every action by commit, and leaves the repository's own CI a few lines.
 - **Says how to report a vulnerability privately.** [SECURITY.md](SECURITY.md) is the policy for every repository
   without one of its own.
 - **Shows the organisation on GitHub.** [profile/README.md](profile/README.md) points at the principles and the map.
@@ -60,8 +60,8 @@ in one of our repositories, and for the agents that work with them.
   [principles](https://github.com/we-the-rebel-alliance/principles) holds the vision, the principles and the ledger of
   decisions.
 - **Publishes:** no release and no package. GitHub serves these files as the defaults for every repository of the
-  organisation that has none of its own, and the eight reusable workflows, `scripts/repo-check`, `scripts/console-check`
-  and `scripts/console-contract/` are called across the organisation.
+  organisation that has none of its own, and the ten reusable workflows, `scripts/repo-check`, `scripts/console-check`,
+  `scripts/tear-runner` and `scripts/console-contract/` are called across the organisation.
 - **Consumes:** nothing. Its check reads the files here, with Python and PyYAML, pinned in
   [requirements.txt](requirements.txt). The reusable workflows use the actions they pin by commit and the
   organisation's runners, named by the caller.
@@ -103,7 +103,7 @@ python3 -m venv .venv
 - [The repository style](https://github.com/we-the-rebel-alliance/principles/blob/master/how-we-work/repository-style.md)
   says how a repository reads, and [CI](https://github.com/we-the-rebel-alliance/principles/blob/master/how-we-work/ci.md)
   says where every check runs.
-- [The reusable workflows](docs/reference/reusable-workflows.md) has a caller example for each of the eight, and
+- [The reusable workflows](docs/reference/reusable-workflows.md) has a caller example for each of the ten, and
   [the contract](docs/reference/contract.md) says what this repository is for.
 - [The security policy](SECURITY.md) and [the pull request template](pull_request_template.md) live here.
 

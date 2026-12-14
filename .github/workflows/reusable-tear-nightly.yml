@@ -1,0 +1,174 @@
+name: reusable tear nightly
+
+# Runs non-gating nightly Tear exploration (Decision 0061): discovers every `testId`, runs each test independently
+# via `--test <id>` with its own `--runs` and `--time` budget (preventing multi-test wall-clock starvation), fails
+# loudly on 0-run starvation, always uploads `target/tear/` artefacts, and on scheduled failure files or comments on
+# a deduplicated GitHub Issue without ever auto-closing issues on green runs.
+#
+# Call from `tear-nightly.yml` at `@master` (CI-class workflow, protected by `.github`'s required `ci` check):
+#
+#   jobs:
+#     nightly:
+#       permissions:
+#         contents: read
+#         issues: write
+#       uses: we-the-rebel-alliance/.github/.github/workflows/reusable-tear-nightly.yml@master
+#       with:
+#         runner: boxd
+
+on:
+  workflow_call:
+    inputs:
+      runner:
+        description: Our runner, `boxd` in a private repository or `boxd-public` in a public one.
+        required: true
+        type: string
+      kind:
+        description: Harness language (`rust` or `ts`).
+        required: false
+        type: string
+        default: rust
+      target:
+        description: Tear target path (`tear/Cargo.toml` for Rust, `.` or a specific `.tear.ts` file path for TypeScript).
+        required: false
+        type: string
+        default: tear/Cargo.toml
+      tear-version:
+        description: Pinned `anomalyco/tear` release version.
+        required: false
+        type: string
+        default: "0.3.1"
+      tear-sha256:
+        description: Expected SHA-256 of `tear-<version>-x86_64-unknown-linux-gnu.tar.gz` when downloading fallback.
+        required: false
+        type: string
+        default: "89610957864abe7e64c712fb9fc87e51476b20990e5d02df8024e375d4945a79"
+      nightly-runs:
+        description: Independent run cap per discovered test.
+        required: false
+        type: string
+        default: "2000"
+      nightly-time:
+        description: Independent wall-clock budget per discovered test.
+        required: false
+        type: string
+        default: "3m"
+      seed:
+        description: Optional explicit seed (empty uses a fresh seed each run).
+        required: false
+        type: string
+        default: ""
+      file-issues:
+        description: File or comment on deduplicated GitHub Issues on scheduled failure (never auto-closes on green).
+        required: false
+        type: boolean
+        default: true
+      working-directory:
+        description: Repository subdirectory to run inside.
+        required: false
+        type: string
+        default: "."
+
+env:
+  NODE_EXTRA_CA_CERTS: /etc/ssl/certs/ca-certificates.crt
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  tear-nightly:
+    name: tear-nightly
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Fetch organisation Tear runner
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: we-the-rebel-alliance/.github
+          path: .org-github
+          sparse-checkout: scripts
+          persist-credentials: false
+      - name: Ensure pinned tear binary
+        env:
+          TEAR_VERSION: ${{ inputs.tear-version }}
+          TEAR_SHA256: ${{ inputs.tear-sha256 }}
+        run: |
+          set -euo pipefail
+          bin=$(python3 .org-github/scripts/tear-runner ensure-binary \
+            --version "$TEAR_VERSION" \
+            --sha256 "$TEAR_SHA256" \
+            --install-dir "$RUNNER_TEMP/tear-bin")
+          echo "TEAR_BIN=$bin" >> "$GITHUB_ENV"
+          dirname "$bin" >> "$GITHUB_PATH"
+          "$bin" --version
+      - name: Build harness
+        env:
+          TEAR_KIND: ${{ inputs.kind }}
+          TEAR_TARGET: ${{ inputs.target }}
+          WORK_DIR: ${{ inputs.working-directory }}
+        run: |
+          set -euo pipefail
+          cd "$WORK_DIR"
+          if [ "$TEAR_KIND" = "rust" ]; then
+            manifest="$TEAR_TARGET"
+            if [ -d "$manifest" ]; then
+              manifest="$manifest/Cargo.toml"
+            fi
+            target_dir="${CARGO_TARGET_DIR:-$(pwd)/target}"
+            echo "CARGO_TARGET_DIR=$target_dir" >> "$GITHUB_ENV"
+            CARGO_TARGET_DIR="$target_dir" cargo build --manifest-path "$manifest" --locked
+          elif [ "$TEAR_KIND" = "ts" ]; then
+            bun install --frozen-lockfile
+          else
+            echo "unsupported tear kind: $TEAR_KIND (expected rust or ts)" >&2
+            exit 1
+          fi
+      - name: Run per-test nightly exploration
+        env:
+          TEAR_KIND: ${{ inputs.kind }}
+          TEAR_TARGET: ${{ inputs.target }}
+          NIGHTLY_RUNS: ${{ inputs.nightly-runs }}
+          NIGHTLY_TIME: ${{ inputs.nightly-time }}
+          SEED: ${{ inputs.seed }}
+          WORK_DIR: ${{ inputs.working-directory }}
+        run: |
+          set -euo pipefail
+          runner="$(pwd)/.org-github/scripts/tear-runner"
+          cd "$WORK_DIR"
+          args=(nightly --tear-bin "$TEAR_BIN" --target "$TEAR_TARGET" --runs "$NIGHTLY_RUNS" --time "$NIGHTLY_TIME" --out-dir target/tear)
+          if [ "$TEAR_KIND" = "rust" ]; then
+            args+=(--no-build)
+          fi
+          if [ -n "$SEED" ]; then
+            args+=(--seed "$SEED")
+          fi
+          python3 "$runner" "${args[@]}"
+      - name: Upload nightly Tear reports
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: tear-nightly-reports
+          path: ${{ inputs.working-directory }}/target/tear
+          if-no-files-found: ignore
+      - name: File deduplicated failure issues
+        if: ${{ failure() && inputs.file-issues && github.event_name == 'schedule' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          WORK_DIR: ${{ inputs.working-directory }}
+        run: |
+          set -euo pipefail
+          report="$WORK_DIR/target/tear/nightly.json"
+          if [ ! -f "$report" ]; then
+            mkdir -p "$(dirname "$report")"
+            printf '{"ok":false,"failures":[],"infraErrors":["nightly build or runner failed before producing target/tear/nightly.json"]}\n' > "$report"
+          fi
+          python3 .org-github/scripts/tear-runner file-issues \
+            --report "$report" \
+            --repo "$REPO" \
+            --run-url "$RUN_URL"
