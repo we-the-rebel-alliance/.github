@@ -45,12 +45,16 @@ runs:
   steps:
     - name: Sign in as the mirror publisher
       uses: google-github-actions/auth@c200f3691d83b41bf9bbd8638997a462592937ed # v2.1.13
+      env:
+        NODE_EXTRA_CA_CERTS: /etc/ssl/certs/ca-certificates.crt
       with:
         workload_identity_provider: ${{ inputs.workload-identity-provider }}
         service_account: ${{ inputs.service-account }}
 
     - name: Set up gcloud
       uses: google-github-actions/setup-gcloud@e427ad8a34f8676edf47cf7d7925499adf3eb74f # v2.2.1
+      env:
+        NODE_EXTRA_CA_CERTS: /etc/ssl/certs/ca-certificates.crt
 
     - name: Verify SHA256SUMS and optional signature
       id: verify
@@ -93,5 +97,5 @@ runs:
         while IFS= read -r object; do
           [ -n "$object" ] || continue
           file="${object#"$PRODUCT/$TAG/"}"
-          gcloud storage cp "$DIR/$file" "gs://$BUCKET/$object" --if-generation-match=0
+          gcloud storage cp --if-generation-match=0 -- "$DIR/$file" "gs://$BUCKET/$object"
         done <<< "$OBJECTS"

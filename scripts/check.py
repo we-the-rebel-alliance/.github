@@ -359,6 +359,18 @@ def check_workflow() -> None:
         for bad in ("toqanjelly", "hey-jelly"):
             if bad in action_text.lower():
                 fail(f"{action_path.relative_to(ROOT)}: carries legacy deployment default {bad!r}")
+        action_yaml = load_yaml(action_path)
+        if isinstance(action_yaml, dict):
+            runs = action_yaml.get("runs")
+            if isinstance(runs, dict) and runs.get("using") == "composite":
+                for step in runs.get("steps") or []:
+                    if isinstance(step, dict) and is_action(str(step.get("uses") or "")):
+                        step_env = step.get("env") if isinstance(step.get("env"), dict) else {}
+                        if step_env.get("NODE_EXTRA_CA_CERTS") != CA_BUNDLE:
+                            fail(
+                                f"{action_path.relative_to(ROOT)}: step {step.get('uses')!r} "
+                                f"lacks env NODE_EXTRA_CA_CERTS: {CA_BUNDLE}"
+                            )
 
 
 def check_docs_publish() -> None:

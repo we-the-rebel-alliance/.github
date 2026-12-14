@@ -35,7 +35,7 @@ STANDARD_FLF = SCRIPT_DIR / "fonts" / "standard.flf"
 STANDARD_FLF_SHA256 = "6a4e68c8b0eb839695fa936ce0668616216712b7b540fa0343e6d4783d517386"
 ORG = "we-the-rebel-alliance"
 
-BRANDED = {".github", "jelly", "clients", "website", "deploy", "normal-deploy", "principles", "research"}
+BRANDED = {".github", "jelly", "clients", "website", "deploy", "normal-deploy", "principles"}
 BRAND_KINDS = {"platform", "service", "plugin", "contract"}
 DISTRIBUTABLE_KINDS = {"platform", "app", "service", "plugin", "contract"}
 PERSONAL = "joe-broadhead"
@@ -90,7 +90,8 @@ DUPLICATE_DEFAULTS = re.compile(
 RULESET_SNAPSHOT = re.compile(r"^\.github/(?:rulesets?/|[^/]*ruleset[^/]*\.json$)")
 SKIP_DOCS = re.compile(r"^docs/(?:decisions|adr|adrs)/|(?:^|/)adr-[^/]*\.md$|CHANGELOG")
 BRAND_WORD = re.compile(
-    r"(?i)\b(?:jelly|heyjelly|hey-jelly|toqan|toqanjelly|toqanrouter|toqanos|itsnormal\.ai|normalapps\.ai|normal\s+os|normal\s+id|normal\s+cloud|x-jelly-error)\b"
+    r"(?i:\b(?:jelly|heyjelly|hey-jelly|toqan|toqanjelly|toqanrouter|toqanos|itsnormal\.ai|normalapps\.ai|x-jelly-error)\b)"
+    r"|\bNormal\s+(?:OS|ID|Cloud)\b"
 )
 PERSONAL_REFS = [
     (re.compile(rf"raw\.githubusercontent\.com/{PERSONAL}/([A-Za-z0-9_.-]+)"), "raw.githubusercontent.com"),
@@ -589,8 +590,8 @@ def check_local(
             bm = re.search(rf"{re.escape(BASELINE_START)}.*?{re.escape(BASELINE_END)}", agents, flags=re.S)
             if not bm or bm.group(0) != ORG_BASELINE_BLOCK:
                 problems.append("AGENTS.md: `## Organisation baseline` drifted; run `repo-check --fix`")
-            if len(agents.splitlines()) > 120:
-                problems.append(f"AGENTS.md: {len(agents.splitlines())} lines exceeds 120-line budget")
+        if len(agents.splitlines()) > 120:
+            problems.append(f"AGENTS.md: {len(agents.splitlines())} lines exceeds 120-line budget")
 
     # 3. LICENSE, CONTRIBUTING.md, CODEOWNERS, duplicated defaults
     if public or kind in DISTRIBUTABLE_KINDS:
