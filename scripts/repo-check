@@ -90,7 +90,7 @@ DUPLICATE_DEFAULTS = re.compile(
 RULESET_SNAPSHOT = re.compile(r"^\.github/(?:rulesets?/|[^/]*ruleset[^/]*\.json$)")
 SKIP_DOCS = re.compile(r"^docs/(?:decisions|adr|adrs)/|(?:^|/)adr-[^/]*\.md$|CHANGELOG")
 BRAND_WORD = re.compile(
-    r"(?i:\b(?:jelly|heyjelly|hey-jelly|toqan|toqanjelly|toqanrouter|toqanos|itsnormal\.ai|normalapps\.ai|x-jelly-error)\b)"
+    r"(?i:\b(?:jelly|heyjelly|hey-jelly|toqan|toqanjelly|toqanrouter|toqanos|itsnormal\.ai|itsnormalusercontent\.ai|normalapps\.ai|x-jelly-error)\b)"
     r"|\bNormal\s+(?:OS|ID|Cloud)\b"
 )
 PERSONAL_REFS = [

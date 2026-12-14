@@ -244,7 +244,7 @@ class LocalCheckAndFixTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             root = pathlib.Path(td)
             self._make_clean_repo(root, public=False, kind="service")
-            (root / "docs" / "index.md").write_text("# Demo\n\nDeployed on Normal OS at itsnormal.ai.\n", encoding="utf-8")
+            (root / "docs" / "index.md").write_text("# Demo\n\nDeployed on Normal OS at itsnormalusercontent.ai.\n", encoding="utf-8")
             probs = rc.check_local(root, repo="demo", kind="service", public=False, default_branch="master")
             joined = "\n".join(probs)
             self.assertIn("missing managed FIGlet header", joined)
