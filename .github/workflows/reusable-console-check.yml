@@ -1,10 +1,11 @@
 name: reusable console check
 
-# Runs the organisation's brick console conformance check (`scripts/console-check`, Decision 0059) against a
-# service repository's static console bundle (`--dir` or `--file`) and/or a live service URL (`--url`):
+# Runs the organisation's brick console static conformance check (`scripts/console-check`, Decision 0059) against a
+# service repository's built console bundle (`--dir` or `--file`):
 #   - <= 150 KiB compressed asset budget (brotli)
-#   - brand neutrality, zero external CDN or font hosts, native HTML/DOM, tokens@1 (`--brand-*`)
-#   - live GET / redirect, strict CSP, SPA deep-link 200 OK, valid `/console/config.json` (`schema: 1`) and `?brand=` immunity
+#   - brand neutrality, zero external CDN or font hosts, native HTML/DOM, tokens@1 (`--brand-*`) and safe browser auth
+# Live HTTP checks (`--url`, `--check-theme`, `--check-dir-marker`, `--check-disabled`) run from the caller's own
+# integration test job once the service binary is booted.
 #
 # Call from `ci.yml` at `@master` (CI-class workflow, protected by `.github`'s required `ci` check):
 #

@@ -103,6 +103,37 @@ class ConfigValidationTests(unittest.TestCase):
         key_only["auth"] = {"modes": ["key"], "oidc": None, "keyLabel": "Workspace key"}
         self.assertEqual(cc.validate_config(key_only), [])
 
+    def test_rejects_backslash_open_redirect_whitespace_unhashable_and_null_scopes(self) -> None:
+        self.assertFalse(cc.is_safe_url("/\\evil.com"))
+        self.assertFalse(cc.is_safe_url(" https://example.org"))
+        self.assertFalse(cc.is_safe_url("https://example.org "))
+        self.assertTrue(cc.is_safe_url("/console/assets/logo.svg"))
+
+        bad = json.loads(json.dumps(VALID_CONFIG))
+        bad["auth"]["modes"] = [{}]
+        bad["auth"]["oidc"]["scopes"] = None
+        errs = cc.validate_config(bad)
+        self.assertTrue(any("auth.modes" in e for e in errs))
+        self.assertTrue(any("auth.oidc.scopes" in e for e in errs))
+
+    def test_csp_case_insensitivity_first_wins_and_script_src_elem(self) -> None:
+        self.assertEqual(cc.check_csp("default-src 'none'; script-src 'SELF'; frame-ancestors 'NONE'"), [])
+        self.assertTrue(
+            any("'unsafe-inline'" in e for e in cc.check_csp("script-src 'self' 'UNSAFE-INLINE'; frame-ancestors 'none'"))
+        )
+        self.assertTrue(
+            any(
+                "'unsafe-inline'" in e
+                for e in cc.check_csp("script-src 'unsafe-inline'; script-src 'self'; frame-ancestors 'none'")
+            )
+        )
+        self.assertTrue(
+            any(
+                "script-src-elem" in e
+                for e in cc.check_csp("script-src 'self'; script-src-elem 'UNSAFE-INLINE'; frame-ancestors 'none'")
+            )
+        )
+
     def test_rejects_brand_leak_unless_allowed(self) -> None:
         leaked = json.loads(json.dumps(VALID_CONFIG))
         leaked["brand"]["docsUrl"] = "https://docs.itsnormal.ai/"

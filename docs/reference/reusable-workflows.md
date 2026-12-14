@@ -283,6 +283,7 @@ bare name. `build` is optional: leave it empty when the files are already in the
 | `reusable-docs-publish.yml` | `boxd-public` | `pages: write`, `id-token: write` | none |
 | `reusable-actionlint.yml` | `boxd` or `boxd-public` | none | none |
 | `reusable-repository-check.yml` | `boxd` or `boxd-public` | none | none |
+| `reusable-console-check.yml` | `boxd` or `boxd-public` | none | none |
 | `reusable-plugin-ci.yml` | `boxd` or `boxd-public` | none | none |
 | `reusable-plugin-release.yml` | `boxd` or `boxd-public` | `contents: write` | none |
 | `reusable-service-release.yml` | `boxd` or `boxd-public` | `contents: write` | `RELEASE_MINISIGN_KEY`, optional |

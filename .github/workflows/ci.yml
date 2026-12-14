@@ -1,6 +1,6 @@
 name: ci
 
-# The organisation's defaults are files GitHub reads, and the six reusable workflows every repository calls. The check
+# The organisation's defaults are files GitHub reads, and the eight reusable workflows every repository calls. The check
 # proves that each default is present and valid, that every form asks for the fields the organisation needs, and that
 # the reusable workflows take their runner as an input and pin every action by commit. `docs` builds this repository's
 # own site with `mkdocs build --strict`, `actionlint` lints every workflow through the reusable workflow, and `ci` is
