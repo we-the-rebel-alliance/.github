@@ -182,6 +182,50 @@ class LocalCheckAndFixTests(unittest.TestCase):
             probs3 = rc.check_local(root, repo="demo", kind="service", public=False, default_branch="master")
             self.assertFalse([p for p in probs3 if "disallowed runner" in p], probs3)
 
+    def test_tear_pin_and_ci_wiring_checks(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            self._make_clean_repo(root, public=False, kind="service")
+            rc.apply_fixes(
+                root, repo="demo", kind="service", public=False,
+                title="Demo", tagline_1="One.", tagline_2="Two.",
+                strip="A · B", licence="MIT", lang="Rust", has_release=True,
+            )
+            (root / "tear").mkdir()
+            (root / "tear" / "Cargo.toml").write_text(
+                '[dependencies]\ntear-host = { git = "https://github.com/anomalyco/tear", rev = "0000000000000000000000000000000000000000" }\n',
+                encoding="utf-8",
+            )
+            (root / "package.json").write_text(
+                '{"private": true, "dependencies": {"@anomaly/tear": "^0.3.1"}, "devDependencies": {"@anomaly/tear": "^0.3.1"}}\n',
+                encoding="utf-8",
+            )
+            probs = rc.check_local(root, repo="demo", kind="service", public=False, default_branch="master")
+            joined = "\n".join(probs)
+            self.assertIn("tear/Cargo.toml: anomalyco/tear must pin", joined)
+            self.assertIn("no `tear` job is wired in CI", joined)
+            self.assertIn("move `@anomaly/tear` from `dependencies`", joined)
+            self.assertIn("expected exact `0.3.1`", joined)
+
+            # Fix pin, package.json, and multi-line ci.needs wiring -> clean
+            (root / "tear" / "Cargo.toml").write_text(
+                f'[dependencies]\ntear-host = {{ git = "https://github.com/anomalyco/tear", rev = "{rc.TEAR_REV}" }}\n',
+                encoding="utf-8",
+            )
+            (root / "package.json").write_text(
+                f'{{"private": true, "devDependencies": {{"@anomaly/tear": "{rc.TEAR_VERSION}"}}}}\n',
+                encoding="utf-8",
+            )
+            (root / ".github" / "workflows" / "ci.yml").write_text(
+                "name: ci\non: [pull_request, merge_group]\njobs:\n"
+                "  docs:\n    uses: we-the-rebel-alliance/.github/.github/workflows/reusable-docs.yml@master\n    with:\n      runner: boxd\n"
+                "  tear:\n    uses: we-the-rebel-alliance/.github/.github/workflows/reusable-tear.yml@master\n    with:\n      runner: boxd\n"
+                "  ci:\n    runs-on: boxd\n    needs:\n      - docs\n      - tear\n    steps:\n      - run: echo ok\n",
+                encoding="utf-8",
+            )
+            probs_ok = rc.check_local(root, repo="demo", kind="service", public=False, default_branch="master")
+            self.assertEqual(probs_ok, [])
+
     def test_dot_github_self_check_passes(self):
         root = pathlib.Path(__file__).resolve().parents[1]
         problems = rc.check_local(root, repo=".github", kind="docs", public=True, default_branch="master")

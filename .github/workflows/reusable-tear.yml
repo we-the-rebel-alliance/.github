@@ -1,0 +1,129 @@
+name: reusable tear
+
+# Runs the organisation's pull-request Tear model-based test gate (Decision 0061) under least privilege
+# (`contents: read`): verifies the pinned `tear` binary (`/opt/tear/bin/tear` on `ci-base`, falling back to a
+# SHA-256-verified GitHub Release tarball), builds with `--locked`, runs a deterministic `--seed 1 --runs 100`
+# smoke pass, runs the repository's planted-mutant proof, and checks `git diff --exit-code`.
+#
+# Call from `ci.yml` at `@master` (CI-class workflow, protected by `.github`'s required `ci` check):
+#
+#   tear:
+#     uses: we-the-rebel-alliance/.github/.github/workflows/reusable-tear.yml@master
+#     with:
+#       runner: boxd
+
+on:
+  workflow_call:
+    inputs:
+      runner:
+        description: Our runner, `boxd` in a private repository or `boxd-public` in a public one.
+        required: true
+        type: string
+      kind:
+        description: Harness language (`rust` or `ts`).
+        required: false
+        type: string
+        default: rust
+      target:
+        description: Tear target path (`tear/Cargo.toml` for Rust, `.` or `*.tear.ts` for TypeScript).
+        required: false
+        type: string
+        default: tear/Cargo.toml
+      tear-version:
+        description: Pinned `anomalyco/tear` release version.
+        required: false
+        type: string
+        default: "0.3.1"
+      tear-sha256:
+        description: Expected SHA-256 of `tear-<version>-x86_64-unknown-linux-gnu.tar.gz` when downloading fallback.
+        required: false
+        type: string
+        default: "89610957864abe7e64c712fb9fc87e51476b20990e5d02df8024e375d4945a79"
+      smoke-runs:
+        description: Deterministic pull-request smoke run count per test.
+        required: false
+        type: string
+        default: "100"
+      seed:
+        description: Deterministic seed for pull-request smoke runs.
+        required: false
+        type: string
+        default: "1"
+      prove-command:
+        description: Planted-mutant proof command (empty string skips only when no mutant script exists).
+        required: false
+        type: string
+        default: "./tear/prove.sh"
+      working-directory:
+        description: Repository subdirectory to run inside.
+        required: false
+        type: string
+        default: "."
+
+env:
+  NODE_EXTRA_CA_CERTS: /etc/ssl/certs/ca-certificates.crt
+
+permissions:
+  contents: read
+
+jobs:
+  tear:
+    name: tear
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Fetch organisation Tear runner
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: we-the-rebel-alliance/.github
+          path: .org-github
+          sparse-checkout: scripts
+          persist-credentials: false
+      - name: Ensure pinned tear binary
+        env:
+          TEAR_VERSION: ${{ inputs.tear-version }}
+          TEAR_SHA256: ${{ inputs.tear-sha256 }}
+        run: |
+          set -euo pipefail
+          bin=$(python3 .org-github/scripts/tear-runner ensure-binary \
+            --version "$TEAR_VERSION" \
+            --sha256 "$TEAR_SHA256" \
+            --install-dir "$RUNNER_TEMP/tear-bin")
+          echo "TEAR_BIN=$bin" >> "$GITHUB_ENV"
+          dirname "$bin" >> "$GITHUB_PATH"
+          "$bin" --version
+      - name: Run pull-request Tear gate
+        env:
+          TEAR_KIND: ${{ inputs.kind }}
+          TEAR_TARGET: ${{ inputs.target }}
+          SMOKE_RUNS: ${{ inputs.smoke-runs }}
+          SEED: ${{ inputs.seed }}
+          PROVE_COMMAND: ${{ inputs.prove-command }}
+          WORK_DIR: ${{ inputs.working-directory }}
+        run: |
+          set -euo pipefail
+          cd "$WORK_DIR"
+          mkdir -p target/tear
+          if [ "$TEAR_KIND" = "rust" ]; then
+            manifest="$TEAR_TARGET"
+            if [ -d "$manifest" ]; then
+              manifest="$manifest/Cargo.toml"
+            fi
+            cargo fmt --manifest-path "$manifest" -- --check
+            cargo clippy --manifest-path "$manifest" --locked --all-targets -- -D warnings
+            cargo build --manifest-path "$manifest" --locked
+            "$TEAR_BIN" test "$TEAR_TARGET" --no-build --jobs 1 --seed "$SEED" --runs "$SMOKE_RUNS" --out target/tear/smoke.json
+          elif [ "$TEAR_KIND" = "ts" ]; then
+            bun install --frozen-lockfile
+            "$TEAR_BIN" test "$TEAR_TARGET" --jobs 1 --seed "$SEED" --runs "$SMOKE_RUNS" --out target/tear/smoke.json
+          else
+            echo "unsupported tear kind: $TEAR_KIND (expected rust or ts)" >&2
+            exit 1
+          fi
+          if [ -n "$PROVE_COMMAND" ]; then
+            bash -eo pipefail -c "$PROVE_COMMAND"
+          fi
+          git diff --exit-code

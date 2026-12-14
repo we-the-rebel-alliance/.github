@@ -1,6 +1,6 @@
 # The reusable workflows
 
-Eight `workflow_call` workflows in `.github/workflows/`. A repository calls one from its own workflow and names its
+Ten `workflow_call` workflows in `.github/workflows/`. A repository calls one from its own workflow and names its
 runner. Each workflow pins every external action by 40-character commit SHA, so a caller inherits one reviewed set of
 actions rather than keeping its own copy.
 
@@ -8,7 +8,7 @@ actions rather than keeping its own copy.
 
 - **Pin CI workflows at `@master` and release workflows by 40-character commit SHA.** CI-class workflows
   (`reusable-docs.yml`, `reusable-docs-publish.yml`, `reusable-actionlint.yml`, `reusable-plugin-ci.yml`,
-  `reusable-repository-check.yml`, `reusable-console-check.yml`) may be called at `@master` so standards fixes inherit cleanly (`.github` is gated by
+  `reusable-repository-check.yml`, `reusable-console-check.yml`, `reusable-tear.yml`, `reusable-tear-nightly.yml`) may be called at `@master` so standards fixes inherit cleanly (`.github` is gated by
   its required `ci` check before merge), or pinned by full 40-character commit SHA. Release-class workflows
   (`reusable-plugin-release.yml`, `reusable-service-release.yml`) always pin a full 40-character commit SHA.
 - **Name the runner.** Every workflow takes `runner`, which is `boxd` in a private repository and `boxd-public` in a
@@ -117,6 +117,51 @@ jobs:
 ```
 
 The calling job is `console-check`; the caller's plain `ci` job adds it to its `needs`.
+
+## `reusable-tear.yml`
+
+Runs the pull-request Tear model-based test gate (Decision 0061) under least privilege (`contents: read`): verifies the
+pinned `/opt/tear/bin/tear` binary (falling back to a SHA-256-verified GitHub Release tarball), builds with `--locked`,
+runs deterministic `--seed 1 --runs 100` smoke checks, runs the repository's planted-mutant proof (`./tear/prove.sh`)
+and verifies `git diff --exit-code`.
+
+```yaml
+jobs:
+  tear:
+    uses: we-the-rebel-alliance/.github/.github/workflows/reusable-tear.yml@master
+    with:
+      runner: boxd
+```
+
+The calling job is `tear`; the caller's plain `ci` job adds it to its `needs`.
+
+## `reusable-tear-nightly.yml`
+
+Runs non-gating nightly Tear exploration (Decision 0061): discovers every `testId`, runs each test independently via
+`--test <id>` with its own `--runs` and `--time` budget (preventing multi-test wall-clock starvation), fails on zero-run
+starvation, always uploads `target/tear/` artefacts, and on scheduled failure opens or comments on a deduplicated GitHub
+Issue without auto-closing issues on green runs.
+
+```yaml
+name: tear-nightly
+on:
+  schedule:
+    - cron: "0 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  nightly:
+    permissions:
+      contents: read
+      issues: write
+    uses: we-the-rebel-alliance/.github/.github/workflows/reusable-tear-nightly.yml@master
+    with:
+      runner: boxd
+```
 
 ## `reusable-plugin-ci.yml`
 
@@ -284,6 +329,8 @@ bare name. `build` is optional: leave it empty when the files are already in the
 | `reusable-actionlint.yml` | `boxd` or `boxd-public` | none | none |
 | `reusable-repository-check.yml` | `boxd` or `boxd-public` | none | none |
 | `reusable-console-check.yml` | `boxd` or `boxd-public` | none | none |
+| `reusable-tear.yml` | `boxd` or `boxd-public` | none | none |
+| `reusable-tear-nightly.yml` | `boxd` or `boxd-public` | `issues: write` | none |
 | `reusable-plugin-ci.yml` | `boxd` or `boxd-public` | none | none |
 | `reusable-plugin-release.yml` | `boxd` or `boxd-public` | `contents: write` | none |
 | `reusable-service-release.yml` | `boxd` or `boxd-public` | `contents: write` | `RELEASE_MINISIGN_KEY`, optional |

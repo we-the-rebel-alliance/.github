@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Check the organisation's defaults.
 
-The issue forms, the pull request template, the security policy, the profile, the documentation site and the eight
+The issue forms, the pull request template, the security policy, the profile, the documentation site and the ten
 reusable workflows that every repository of the organisation uses when it has none of its own.
 Run: python3 scripts/check.py
 """
@@ -18,7 +18,7 @@ ROOT = Path(__file__).resolve().parents[1]
 TEMPLATES = ROOT / ".github" / "ISSUE_TEMPLATE"
 WORKFLOWS = ROOT / ".github" / "workflows"
 
-# The eight reusable workflows, by file name. Each takes the caller's runner and pins every action by commit.
+# The ten reusable workflows, by file name. Each takes the caller's runner and pins every action by commit.
 REUSABLE_WORKFLOWS = [
     "reusable-actionlint.yml",
     "reusable-console-check.yml",
@@ -28,6 +28,8 @@ REUSABLE_WORKFLOWS = [
     "reusable-plugin-release.yml",
     "reusable-repository-check.yml",
     "reusable-service-release.yml",
+    "reusable-tear-nightly.yml",
+    "reusable-tear.yml",
 ]
 
 # The four runner labels our scale sets carry. actionlint refuses a label it does not know.

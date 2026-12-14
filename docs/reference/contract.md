@@ -3,17 +3,17 @@
 What `we-the-rebel-alliance/.github` is for, and where its concerns end, so two repositories never hold the same thing.
 
 - **For:** every repository of the organisation, and everyone who opens an issue or a pull request in one, so each
-  default is written once. It also gives every repository the eight reusable workflows it calls for its checks, its
-  console conformance, its docs site and its releases.
+  default is written once. It also gives every repository the ten reusable workflows it calls for its checks, its
+  console conformance, its Tear model verification, its docs site and its releases.
 - **Not for:** product code, releases, deployments or the vision. Each product's repository holds its code and its
   release, [`normal-deploy`](https://github.com/we-the-rebel-alliance/normal-deploy) holds Normal Cloud, and
   [principles](https://github.com/we-the-rebel-alliance/principles) holds the vision, the principles and the ledger of
   decisions.
 - **Publishes:** no release and no package. GitHub serves the issue forms, the pull request template and the security
-  policy as the defaults for every repository of the organisation that has none of its own. The eight reusable workflows
-  in `.github/workflows/` cover docs, docs publish, actionlint, repository standards, brick console conformance, plugin
-  CI, plugin release and service release, alongside the canonical console schema and `tokens@1` stylesheet under
-  `scripts/console-contract/`.
+  policy as the defaults for every repository of the organisation that has none of its own. The ten reusable workflows
+  in `.github/workflows/` cover docs, docs publish, actionlint, repository standards, brick console conformance, Tear PR
+  and nightly verification, plugin CI, plugin release and service release, alongside the canonical console schema and
+  `tokens@1` stylesheet under `scripts/console-contract/`.
 - **Consumes:** nothing. The check reads the files here with Python and PyYAML, pinned in
   [`requirements.txt`](https://github.com/we-the-rebel-alliance/.github/blob/master/requirements.txt). The reusable
   workflows use the actions they pin by commit and the organisation's runners, named by the caller.

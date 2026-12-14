@@ -4,6 +4,11 @@ Every change to the organisation's defaults, newest first.
 
 ## 2026-12-14
 
+- Adds org-wide `anomalyco/tear` verification workflows and standards guards under Decision 0061: zero-dependency
+  `scripts/tear-runner` (`ensure-binary` with SHA-256 verification, starvation-proof per-test `nightly` runner with
+  0-run detection, and deduplicated `file-issues` without auto-closing on green), `scripts/test_tear_runner.py`,
+  `.github/workflows/reusable-tear.yml` (`contents: read` PR gate), `.github/workflows/reusable-tear-nightly.yml`
+  (`issues: write` nightly exploration), and Tear baseline pin / `ci.yml` wiring checks in `scripts/repo-check`.
 - Adds the brick default console contract and conformance tooling under Decision 0059 with zero new repositories:
   canonical `scripts/console-contract/config.schema.json` (`schema: 1`), `scripts/console-contract/tokens.css`
   (`tokens@1` `--brand-*` CSS custom properties), zero-dependency `scripts/console-check` (static bundle and live HTTP
