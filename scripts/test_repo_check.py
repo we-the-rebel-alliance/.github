@@ -192,8 +192,9 @@ class LocalCheckAndFixTests(unittest.TestCase):
                 strip="A · B", licence="MIT", lang="Rust", has_release=True,
             )
             (root / "tear").mkdir()
+            # Commented-out TEAR_REV + branch="dev" must NOT bypass check
             (root / "tear" / "Cargo.toml").write_text(
-                '[dependencies]\ntear-host = { git = "https://github.com/anomalyco/tear", rev = "0000000000000000000000000000000000000000" }\n',
+                f'[dependencies]\n# rev = "{rc.TEAR_REV}"\ntear-host = {{ git = "https://github.com/anomalyco/tear", branch = "dev" }}\n',
                 encoding="utf-8",
             )
             (root / "package.json").write_text(
@@ -202,14 +203,16 @@ class LocalCheckAndFixTests(unittest.TestCase):
             )
             probs = rc.check_local(root, repo="demo", kind="service", public=False, default_branch="master")
             joined = "\n".join(probs)
-            self.assertIn("tear/Cargo.toml: anomalyco/tear must pin", joined)
+            self.assertIn("`tear-host` from anomalyco/tear must pin", joined)
             self.assertIn("no `tear` job is wired in CI", joined)
             self.assertIn("move `@anomaly/tear` from `dependencies`", joined)
             self.assertIn("expected exact `0.3.1`", joined)
 
-            # Fix pin, package.json, and multi-line ci.needs wiring -> clean
+            # `needs: [tear-nightly]` must NOT falsely satisfy job `tear`
             (root / "tear" / "Cargo.toml").write_text(
-                f'[dependencies]\ntear-host = {{ git = "https://github.com/anomalyco/tear", rev = "{rc.TEAR_REV}" }}\n',
+                f'[dependencies]\n'
+                f'tear-host = {{ git = "https://github.com/anomalyco/tear", rev = "{rc.TEAR_REV}" }}\n'
+                f'other-dep = {{ git = "https://github.com/example/other", rev = "1111111111111111111111111111111111111111" }}\n',
                 encoding="utf-8",
             )
             (root / "package.json").write_text(
@@ -220,7 +223,18 @@ class LocalCheckAndFixTests(unittest.TestCase):
                 "name: ci\non: [pull_request, merge_group]\njobs:\n"
                 "  docs:\n    uses: we-the-rebel-alliance/.github/.github/workflows/reusable-docs.yml@master\n    with:\n      runner: boxd\n"
                 "  tear:\n    uses: we-the-rebel-alliance/.github/.github/workflows/reusable-tear.yml@master\n    with:\n      runner: boxd\n"
-                "  ci:\n    runs-on: boxd\n    needs:\n      - docs\n      - tear\n    steps:\n      - run: echo ok\n",
+                "  ci:\n    runs-on: boxd\n    needs: [docs, tear-nightly]\n    steps:\n      - run: echo ok\n",
+                encoding="utf-8",
+            )
+            probs_bad_needs = rc.check_local(root, repo="demo", kind="service", public=False, default_branch="master")
+            self.assertTrue(any("must need the `tear` job" in p for p in probs_bad_needs), probs_bad_needs)
+
+            # Multi-line `needs:` with inline and full-line comments passes cleanly
+            (root / ".github" / "workflows" / "ci.yml").write_text(
+                "name: ci\non: [pull_request, merge_group]\njobs:\n"
+                "  docs:\n    uses: we-the-rebel-alliance/.github/.github/workflows/reusable-docs.yml@master\n    with:\n      runner: boxd\n"
+                "  tear:\n    uses: we-the-rebel-alliance/.github/.github/workflows/reusable-tear.yml@master\n    with:\n      runner: boxd\n"
+                "  ci:\n    runs-on: boxd\n    needs: # aggregate\n      - docs\n      # model tests\n      - tear\n    steps:\n      - run: echo ok\n",
                 encoding="utf-8",
             )
             probs_ok = rc.check_local(root, repo="demo", kind="service", public=False, default_branch="master")

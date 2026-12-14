@@ -32,6 +32,7 @@ DEFAULT_TEAR_VERSION = "0.3.1"
 DEFAULT_TEAR_SHA256 = "89610957864abe7e64c712fb9fc87e51476b20990e5d02df8024e375d4945a79"
 DEFAULT_ARCH = "x86_64-unknown-linux-gnu"
 OPT_TEAR_BIN = Path("/opt/tear/bin/tear")
+MAX_EXTRACTED_BYTES = 256 * 1024 * 1024  # 256 MiB decompression-bomb ceiling
 
 
 def version_matches(output: str, expected_version: str) -> bool:
@@ -50,29 +51,49 @@ def probe_binary(path: Path, expected_version: str) -> bool:
     return proc.returncode == 0 and version_matches(proc.stdout + "\n" + proc.stderr, expected_version)
 
 
-def safe_extract_tear(archive: Path, dest_dir: Path) -> Path:
-    """Extract only the `tear` binary from a release tarball, rejecting traversal or links."""
+def safe_extract_tear(archive: Path, dest_dir: Path, *, max_bytes: int = MAX_EXTRACTED_BYTES) -> Path:
+    """Extract only the single `tear` binary from a release tarball, rejecting traversal, links, duplicates or bombs."""
     dest_dir.mkdir(parents=True, exist_ok=True)
     target_path = dest_dir / "tear"
     with tarfile.open(archive, "r:gz") as tf:
         found = None
         for member in tf.getmembers():
             name = member.name
-            if name.startswith("/") or ".." in Path(name).parts:
+            if "\\" in name or name.startswith("/") or ".." in Path(name).parts:
                 raise ValueError(f"tarball member has unsafe path: {name!r}")
             if member.issym() or member.islnk():
                 raise ValueError(f"tarball member is an unexpected link: {name!r}")
             if member.isfile() and Path(name).name == "tear":
+                if found is not None:
+                    raise ValueError(f"tarball contains duplicate `tear` binary member: {name!r}")
+                if member.size > max_bytes:
+                    raise ValueError(f"tarball `tear` member exceeds {max_bytes} bytes ({member.size})")
                 found = member
         if found is None:
             raise ValueError("tarball does not contain a `tear` binary")
         src = tf.extractfile(found)
         if src is None:
             raise ValueError("failed to read `tear` member from tarball")
+        copied = 0
         with target_path.open("wb") as out:
-            shutil.copyfileobj(src, out)
+            while True:
+                chunk = src.read(65536)
+                if not chunk:
+                    break
+                copied += len(chunk)
+                if copied > max_bytes:
+                    raise ValueError(f"extracted `tear` binary exceeded {max_bytes} byte ceiling")
+                out.write(chunk)
     target_path.chmod(target_path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
     return target_path
+
+
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
 
 
 def ensure_binary(version: str, sha256: str, arch: str, install_dir: Path) -> Path:
@@ -94,9 +115,21 @@ def ensure_binary(version: str, sha256: str, arch: str, install_dir: Path) -> Pa
     with tempfile.TemporaryDirectory() as td:
         tar_path = Path(td) / f"tear-{version}-{arch}.tar.gz"
         req = urllib.request.Request(url, headers={"User-Agent": "we-the-rebel-alliance-tear-runner"})
-        with urllib.request.urlopen(req, timeout=120) as resp, tar_path.open("wb") as out:
-            shutil.copyfileobj(resp, out)
-        actual = hashlib.sha256(tar_path.read_bytes()).hexdigest()
+        with urllib.request.urlopen(req, timeout=120) as resp:
+            final_url = resp.geturl()
+            if not final_url.startswith("https://"):
+                raise ValueError(f"refusing non-HTTPS redirect destination: {final_url!r}")
+            downloaded = 0
+            with tar_path.open("wb") as out:
+                while True:
+                    chunk = resp.read(65536)
+                    if not chunk:
+                        break
+                    downloaded += len(chunk)
+                    if downloaded > MAX_EXTRACTED_BYTES:
+                        raise ValueError(f"downloaded tarball exceeded {MAX_EXTRACTED_BYTES} byte ceiling")
+                    out.write(chunk)
+        actual = sha256_file(tar_path)
         if actual.lower() != sha256.lower():
             raise ValueError(f"SHA-256 mismatch for {url}: got {actual}, expected {sha256}")
         binary = safe_extract_tear(tar_path, install_dir)
@@ -106,23 +139,38 @@ def ensure_binary(version: str, sha256: str, arch: str, install_dir: Path) -> Pa
     return binary
 
 
+def _unwrap_record(entry: dict[str, Any]) -> dict[str, Any]:
+    """Unwrap Tear v0.3.1 `{test, status, report: {testId, passed, ...}}` wrapper entries."""
+    inner = entry.get("report")
+    if isinstance(inner, dict):
+        merged = dict(inner)
+        if not merged.get("testId") and isinstance(entry.get("test"), str):
+            merged["testId"] = entry["test"]
+        if "status" not in merged and "status" in entry:
+            merged["status"] = entry["status"]
+        return merged
+    return entry
+
+
 def extract_test_records(report: Any) -> list[dict[str, Any]]:
-    """Normalise Tear JSON report shapes into a list of per-test dicts."""
+    """Normalise Tear JSON report shapes (v0.3.1 wrapped and flat) into per-test dicts."""
     if isinstance(report, list):
-        return [r for r in report if isinstance(r, dict)]
+        return [_unwrap_record(r) for r in report if isinstance(r, dict)]
     if not isinstance(report, dict):
         return []
     for key in ("tests", "results", "cases"):
         val = report.get(key)
         if isinstance(val, list):
-            return [r for r in val if isinstance(r, dict)]
-    if any(k in report for k in ("testId", "id", "name", "passed", "failedRuns")):
+            return [_unwrap_record(r) for r in val if isinstance(r, dict)]
+    if isinstance(report.get("report"), dict):
+        return [_unwrap_record(report)]
+    if any(k in report for k in ("testId", "test", "id", "name", "passed", "failedRuns")):
         return [report]
     return []
 
 
 def test_id_of(rec: dict[str, Any]) -> str:
-    for key in ("testId", "test_id", "id", "name"):
+    for key in ("testId", "test_id", "test", "id", "name"):
         val = rec.get(key)
         if isinstance(val, str) and val.strip():
             return val.strip()
@@ -133,7 +181,9 @@ def safe_filename(text: str) -> str:
     return re.sub(r"[^A-Za-z0-9._-]+", "_", text).strip("_") or "test"
 
 
-def evaluate_test_result(test_id: str, exit_code: int, report_path: Path) -> tuple[dict[str, Any], dict[str, Any] | None, str | None]:
+def evaluate_test_result(
+    test_id: str, exit_code: int, report_path: Path
+) -> tuple[dict[str, Any], dict[str, Any] | None, str | None]:
     """Classify one per-test Tear run into (summary_record, product_failure_or_None, infra_error_or_None)."""
     if not report_path.is_file():
         return (
@@ -162,10 +212,11 @@ def evaluate_test_result(test_id: str, exit_code: int, report_path: Path) -> tup
     passed = int(rec.get("passed", rec.get("passedRuns", 0)) or 0)
     failed_runs = int(rec.get("failedRuns", rec.get("failed", 0)) or 0)
     failure = rec.get("failure")
+    last_token = rec.get("lastReplayToken") if isinstance(rec.get("lastReplayToken"), str) else None
 
     if failure is not None or failed_runs > 0:
         fail_obj = failure if isinstance(failure, dict) else {"message": str(failure or "test failed")}
-        summary = {
+        summary: dict[str, Any] = {
             "testId": test_id,
             "exitCode": exit_code,
             "passed": passed,
@@ -173,6 +224,8 @@ def evaluate_test_result(test_id: str, exit_code: int, report_path: Path) -> tup
             "status": "failed",
             "failure": fail_obj,
         }
+        if last_token:
+            summary["lastReplayToken"] = last_token
         return summary, summary, None
 
     if exit_code != 0:
@@ -208,6 +261,7 @@ def run_nightly(
 ) -> tuple[int, dict[str, Any]]:
     out_dir.mkdir(parents=True, exist_ok=True)
     discover_path = out_dir / "discover.json"
+    discover_path.unlink(missing_ok=True)
 
     base_cmd = [tear_bin, "test", target]
     if no_build:
@@ -256,6 +310,7 @@ def run_nightly(
 
     for tid in discovered_ids:
         test_out = out_dir / f"test-{safe_filename(tid)}.json"
+        test_out.unlink(missing_ok=True)
         cmd = [*base_cmd, "--test", tid, "--runs", str(runs), "--time", time_budget, "--out", str(test_out)]
         if seed:
             cmd.extend(["--seed", seed])
@@ -285,18 +340,39 @@ def run_nightly(
     return 0, merged
 
 
-def build_issue_payloads(merged: dict[str, Any], *, run_url: str) -> list[tuple[str, str]]:
-    """Build deterministic deduplicated (title, body) issue payloads. Never closes issues on green."""
-    payloads: list[tuple[str, str]] = []
+def build_issue_payloads(merged: dict[str, Any], *, run_url: str) -> list[dict[str, str]]:
+    """Build deterministic deduplicated issue payloads (`title`, `body`, `issue_type`). Never closes issues on green."""
+    payloads: list[dict[str, str]] = []
+    target = str(merged.get("target") or "tear/Cargo.toml")
     for item in merged.get("failures") or []:
-        tid = str(item.get("testId") or "unknown")
+        tid = str(item.get("testId") or "unknown").strip()
         fail = item.get("failure") if isinstance(item.get("failure"), dict) else {}
-        ident = str(fail.get("ident") or fail.get("invariant") or fail.get("kind") or "failure").strip()
-        title = f"tear: {tid} {ident}"[:120]
-        token = fail.get("replayToken") or fail.get("replay_token") or fail.get("token") or ""
+        origin_obj = fail.get("origin") if isinstance(fail.get("origin"), dict) else {}
+        kind_obj = fail.get("kind") if isinstance(fail.get("kind"), dict) else {}
+
+        ident_raw = (
+            fail.get("ident")
+            or fail.get("invariant")
+            or origin_obj.get("operator")
+            or kind_obj.get("name")
+            or (fail.get("kind") if isinstance(fail.get("kind"), str) else "")
+            or kind_obj.get("kind")
+            or "failure"
+        )
+        ident = " ".join(str(ident_raw).split()) or "failure"
+        title = " ".join(f"tear: {tid} {ident}".split())[:120]
+
+        token = (
+            fail.get("replayToken")
+            or fail.get("replay_token")
+            or fail.get("token")
+            or item.get("lastReplayToken")
+            or ""
+        )
         seed = fail.get("seed")
         steps = fail.get("steps") or fail.get("shrunkSteps") or []
-        msg = fail.get("message") or ""
+        msg = " ".join(str(fail.get("message") or kind_obj.get("message") or "").split())
+
         lines = [
             "Nightly Tear exploration found a failing counterexample.",
             "",
@@ -306,7 +382,7 @@ def build_issue_payloads(merged: dict[str, Any], *, run_url: str) -> list[tuple[
         if seed is not None:
             lines.append(f"- **Seed:** `{seed}`")
         if token:
-            lines.append(f"- **Replay:** `tear test {merged.get('target', 'tear/Cargo.toml')} --replay {token}`")
+            lines.append(f"- **Replay:** `tear test {target} --test {tid} --replay {token}`")
         if msg:
             lines.append(f"- **Message:** {msg}")
         if steps:
@@ -320,7 +396,7 @@ def build_issue_payloads(merged: dict[str, Any], *, run_url: str) -> list[tuple[
             lines.append(f"Workflow run: {run_url}")
         lines.append("")
         lines.append("Triage classification (`tear:product` / `tear:spec` / `tear:oracle` / `tear:tool`): pending review.")
-        payloads.append((title, "\n".join(lines)))
+        payloads.append({"title": title, "body": "\n".join(lines), "issue_type": "Bug"})
 
     infra = merged.get("infraErrors") or []
     if infra:
@@ -331,9 +407,26 @@ def build_issue_payloads(merged: dict[str, Any], *, run_url: str) -> list[tuple[
         ]
         if run_url:
             lines.extend(["", f"Workflow run: {run_url}"])
-        payloads.append(("tear: nightly infrastructure", "\n".join(lines)))
+        payloads.append({"title": "tear: nightly infrastructure", "body": "\n".join(lines), "issue_type": "Task"})
 
     return payloads
+
+
+def _create_issue(repo: str, *, title: str, body: str, issue_type: str) -> str:
+    """Create a GitHub issue with type + status:needs-triage label, gracefully falling back if repo lacks them."""
+    attempts = [
+        ["gh", "issue", "create", "--repo", repo, "--title", title, "--type", issue_type, "--label", "status:needs-triage", "--body", body],
+        ["gh", "issue", "create", "--repo", repo, "--title", title, "--label", "status:needs-triage", "--body", body],
+        ["gh", "issue", "create", "--repo", repo, "--title", title, "--type", issue_type, "--body", body],
+        ["gh", "issue", "create", "--repo", repo, "--title", title, "--body", body],
+    ]
+    last_err = ""
+    for cmd in attempts:
+        res = subprocess.run(cmd, capture_output=True, text=True)
+        if res.returncode == 0:
+            return res.stdout.strip().splitlines()[-1]
+        last_err = res.stderr.strip()
+    raise RuntimeError(f"failed to create issue {title!r}: {last_err}")
 
 
 def file_issues(merged_path: Path, *, repo: str, run_url: str, dry_run: bool = False) -> list[dict[str, str]]:
@@ -343,21 +436,25 @@ def file_issues(merged_path: Path, *, repo: str, run_url: str, dry_run: bool = F
     if not payloads:
         return actions
 
-    for title, body in payloads:
-        if dry_run:
-            actions.append({"action": "dry-run", "title": title, "body": body})
-            continue
+    existing_map: dict[str, int] = {}
+    if not dry_run:
         existing = subprocess.run(
-            ["gh", "issue", "list", "--repo", repo, "--state", "open", "--limit", "200", "--json", "number,title"],
+            ["gh", "issue", "list", "--repo", repo, "--state", "open", "--limit", "1000", "--json", "number,title"],
             capture_output=True,
             text=True,
         )
-        matched_num = None
         if existing.returncode == 0:
             for row in json.loads(existing.stdout or "[]"):
-                if row.get("title") == title:
-                    matched_num = row["number"]
-                    break
+                t = row.get("title")
+                if isinstance(t, str) and t not in existing_map:
+                    existing_map[t] = int(row["number"])
+
+    for p in payloads:
+        title, body, issue_type = p["title"], p["body"], p["issue_type"]
+        if dry_run:
+            actions.append({"action": "dry-run", "title": title, "issue_type": issue_type, "body": body})
+            continue
+        matched_num = existing_map.get(title)
         if matched_num is not None:
             res = subprocess.run(
                 ["gh", "issue", "comment", str(matched_num), "--repo", repo, "--body", body],
@@ -368,14 +465,8 @@ def file_issues(merged_path: Path, *, repo: str, run_url: str, dry_run: bool = F
                 raise RuntimeError(f"failed to comment on #{matched_num}: {res.stderr.strip()}")
             actions.append({"action": "commented", "title": title, "issue": str(matched_num)})
         else:
-            res = subprocess.run(
-                ["gh", "issue", "create", "--repo", repo, "--title", title, "--label", "status:needs-triage", "--body", body],
-                capture_output=True,
-                text=True,
-            )
-            if res.returncode != 0:
-                raise RuntimeError(f"failed to create issue {title!r}: {res.stderr.strip()}")
-            actions.append({"action": "created", "title": title, "url": res.stdout.strip().splitlines()[-1]})
+            url = _create_issue(repo, title=title, body=body, issue_type=issue_type)
+            actions.append({"action": "created", "title": title, "issue_type": issue_type, "url": url})
     return actions
 
 

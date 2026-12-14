@@ -27,6 +27,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tomllib
 
 SCRIPT_DIR = pathlib.Path(__file__).resolve().parent
 DOT_GITHUB_ROOT = SCRIPT_DIR.parent
@@ -414,6 +415,91 @@ def _matrix_values(job_body: str, key: str) -> list[str]:
     return found
 
 
+def _strip_yaml_comment(line: str) -> str:
+    in_quote: str | None = None
+    for i, ch in enumerate(line):
+        if in_quote:
+            if ch == in_quote:
+                in_quote = None
+        elif ch in ("'", '"'):
+            in_quote = ch
+        elif ch == "#" and (i == 0 or line[i - 1].isspace()):
+            return line[:i]
+    return line
+
+
+def _parse_job_needs(job_body: str) -> list[str]:
+    """Parse exact job IDs listed under a job's `needs:` key (scalar, inline list or multi-line list)."""
+    lines = job_body.splitlines()
+    for idx, raw in enumerate(lines):
+        clean = _strip_yaml_comment(raw).rstrip()
+        m = re.match(r"^([ \t]*)needs:[ \t]*(.*)$", clean)
+        if not m:
+            continue
+        indent = len(m.group(1))
+        rest = m.group(2).strip()
+        if rest:
+            if rest.startswith("[") and rest.endswith("]"):
+                return [item.strip().strip("'\"") for item in rest[1:-1].split(",") if item.strip().strip("'\"")]
+            return [rest.strip("'\"")]
+        items: list[str] = []
+        for sub in lines[idx + 1 :]:
+            sub_clean = _strip_yaml_comment(sub).rstrip()
+            if not sub_clean.strip():
+                continue
+            sub_indent = len(sub_clean) - len(sub_clean.lstrip(" \t"))
+            if sub_indent <= indent:
+                break
+            im = re.match(r"^[ \t]*-[ \t]+(.+)$", sub_clean)
+            if im:
+                val = im.group(1).strip().strip("'\"")
+                if val:
+                    items.append(val)
+        return items
+    return []
+
+
+def _tear_cargo_pin_problems(path: str, text: str) -> list[str]:
+    """Check every anomalyco/tear dependency in a tear Cargo.toml via stdlib tomllib."""
+    problems: list[str] = []
+    try:
+        doc = tomllib.loads(text)
+    except Exception as exc:
+        return [f"{path}: invalid TOML ({exc})"]
+
+    dep_tables: list[dict] = []
+    for key in ("dependencies", "dev-dependencies", "build-dependencies"):
+        tbl = doc.get(key)
+        if isinstance(tbl, dict):
+            dep_tables.append(tbl)
+    workspace = doc.get("workspace")
+    if isinstance(workspace, dict) and isinstance(workspace.get("dependencies"), dict):
+        dep_tables.append(workspace["dependencies"])
+    target_tbl = doc.get("target")
+    if isinstance(target_tbl, dict):
+        for cfg_tbl in target_tbl.values():
+            if isinstance(cfg_tbl, dict):
+                for key in ("dependencies", "dev-dependencies", "build-dependencies"):
+                    if isinstance(cfg_tbl.get(key), dict):
+                        dep_tables.append(cfg_tbl[key])
+
+    for tbl in dep_tables:
+        for dep_name, spec in tbl.items():
+            if not isinstance(spec, dict):
+                continue
+            git_url = str(spec.get("git") or "")
+            if "anomalyco/tear" in git_url:
+                if spec.get("rev") != TEAR_REV:
+                    problems.append(
+                        f"{path}: `{dep_name}` from anomalyco/tear must pin rev = `{TEAR_REV}` (v{TEAR_VERSION}, Decision 0061)"
+                    )
+    return problems
+
+
+def _without_yaml_comments(text: str) -> str:
+    return "\n".join(_strip_yaml_comment(line) for line in text.splitlines())
+
+
 def check_local(
     root: pathlib.Path,
     *,
@@ -643,31 +729,27 @@ def check_local(
                     problems.append(f"{p}: personal account reference `{host}/{PERSONAL}/{target_repo}`")
 
     # 7. Tear baseline pin and CI wiring (Decision 0061)
-    if "tear/Cargo.toml" in files:
-        tear_toml = read_text("tear/Cargo.toml")
-        if "anomalyco/tear" in tear_toml:
-            rev_hits = re.findall(r'rev\s*=\s*"([0-9a-f]{40})"', tear_toml)
-            if TEAR_REV not in rev_hits or any(r != TEAR_REV for r in rev_hits):
-                problems.append(
-                    f"tear/Cargo.toml: anomalyco/tear must pin rev = `{TEAR_REV}` (v{TEAR_VERSION}, Decision 0061)"
-                )
+    tear_manifests = sorted(
+        p for p in files
+        if p == "tear/Cargo.toml" or p.endswith("/tear/Cargo.toml")
+    )
+    for tm in tear_manifests:
+        problems.extend(_tear_cargo_pin_problems(tm, read_text(tm)))
+    if tear_manifests:
         ci_wf_text = wf_texts.get(".github/workflows/ci.yml", "")
         if ci_wf_text:
             ci_jobs = _workflow_jobs(ci_wf_text)
             tear_job_ids = [
                 jid for jid, body in ci_jobs.items()
-                if jid == "tear" or "reusable-tear.yml@" in body or "tear test" in body
+                if jid == "tear"
+                or "reusable-tear.yml@" in _without_yaml_comments(body)
+                or "tear test" in _without_yaml_comments(body)
             ]
             if not tear_job_ids:
                 problems.append(".github/workflows/ci.yml: `tear/Cargo.toml` exists but no `tear` job is wired in CI")
             elif "ci" in ci_jobs:
-                needs_block = re.search(
-                    r"^[ \t]*needs:[ \t]*(?:(\[[^\]]*\])|(\S+)|((?:\n[ \t]+-[ \t]+\S+)+))",
-                    ci_jobs["ci"],
-                    flags=re.M,
-                )
-                needs_raw = needs_block.group(0) if needs_block else ""
-                if not any(re.search(rf"\b{re.escape(jid)}\b", needs_raw) for jid in tear_job_ids):
+                ci_needs = set(_parse_job_needs(ci_jobs["ci"]))
+                if not any(jid in ci_needs for jid in tear_job_ids):
                     problems.append(".github/workflows/ci.yml: `ci` job must need the `tear` job (Decision 0061)")
 
     if "package.json" in files:
