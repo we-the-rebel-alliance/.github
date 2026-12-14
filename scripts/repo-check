@@ -35,7 +35,7 @@ STANDARD_FLF = SCRIPT_DIR / "fonts" / "standard.flf"
 STANDARD_FLF_SHA256 = "6a4e68c8b0eb839695fa936ce0668616216712b7b540fa0343e6d4783d517386"
 ORG = "we-the-rebel-alliance"
 
-BRANDED = {"jelly", "clients", "website", "deploy", "normal-deploy", "principles"}
+BRANDED = {".github", "jelly", "clients", "website", "deploy", "normal-deploy", "principles", "research"}
 BRAND_KINDS = {"platform", "service", "plugin", "contract"}
 DISTRIBUTABLE_KINDS = {"platform", "app", "service", "plugin", "contract"}
 PERSONAL = "joe-broadhead"
@@ -89,7 +89,9 @@ DUPLICATE_DEFAULTS = re.compile(
 )
 RULESET_SNAPSHOT = re.compile(r"^\.github/(?:rulesets?/|[^/]*ruleset[^/]*\.json$)")
 SKIP_DOCS = re.compile(r"^docs/(?:decisions|adr|adrs)/|(?:^|/)adr-[^/]*\.md$|CHANGELOG")
-BRAND_WORD = re.compile(r"(?i)\b(?:jelly|toqan)\b")
+BRAND_WORD = re.compile(
+    r"(?i)\b(?:jelly|heyjelly|hey-jelly|toqan|toqanjelly|toqanrouter|toqanos|itsnormal\.ai|normalapps\.ai|normal\s+os|normal\s+id|normal\s+cloud|x-jelly-error)\b"
+)
 PERSONAL_REFS = [
     (re.compile(rf"raw\.githubusercontent\.com/{PERSONAL}/([A-Za-z0-9_.-]+)"), "raw.githubusercontent.com"),
     (re.compile(rf"github\.com/{PERSONAL}/([A-Za-z0-9_.-]+)"), "github.com"),
@@ -546,8 +548,10 @@ def check_local(
                 if f"**{key}:**" not in readme:
                     problems.append(f"README.md: `## Contract` missing `**{key}:**`")
 
-        # Verify managed header byte-for-byte when present
-        if HEADER_START in readme or HEADER_END in readme:
+        # Require and byte-verify managed header (Decision 0058 / Decision 0062)
+        if HEADER_START not in readme and HEADER_END not in readme:
+            problems.append("README.md: missing managed FIGlet header; run `repo-check --fix`")
+        else:
             m = re.search(rf"{re.escape(HEADER_START)}.*?{re.escape(HEADER_END)}", readme, flags=re.S)
             mm = re.search(r"<!-- header:meta (\{.*?\}) -->", m.group(0)) if m else None
             if not m or not mm:
@@ -579,7 +583,9 @@ def check_local(
         agents = read_text("AGENTS.md")
         if STALE_OPENCODE_SEMVER.search(prose(agents)):
             problems.append("AGENTS.md: stale OpenCode 2.4.x version literal; read version from manifest/contract")
-        if BASELINE_START in agents or BASELINE_END in agents:
+        if BASELINE_START not in agents and BASELINE_END not in agents:
+            problems.append("AGENTS.md: missing `## Organisation baseline`; run `repo-check --fix`")
+        else:
             bm = re.search(rf"{re.escape(BASELINE_START)}.*?{re.escape(BASELINE_END)}", agents, flags=re.S)
             if not bm or bm.group(0) != ORG_BASELINE_BLOCK:
                 problems.append("AGENTS.md: `## Organisation baseline` drifted; run `repo-check --fix`")

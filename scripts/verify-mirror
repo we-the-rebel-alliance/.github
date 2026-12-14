@@ -1,0 +1,146 @@
+#!/usr/bin/env python3
+"""Verify a release directory against SHA256SUMS before write-once mirror publication (Decision 0062).
+
+Zero third-party dependencies (Python 3 stdlib only). Checks:
+  1. `product` and `tag` are safe single path segments (no `/`, `..`, backslashes or control chars).
+  2. `SHA256SUMS` exists, uses bare filenames (no `./` or `/` prefixes), and matches every file in `dir`.
+  3. No unlisted extra file sits in `dir` (only listed files, `SHA256SUMS`, and optional `SHA256SUMS.minisig`).
+  4. When `SHA256SUMS.minisig` is present, verifies it with `minisign -Vm` against `--public-key`.
+  5. Prints GitHub Actions output lines (`summary=...`, multiline `objects<<EOF ... EOF`) with files first,
+     `SHA256SUMS` second-to-last, and `SHA256SUMS.minisig` last so readers never see an incomplete list.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import re
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+PRODUCT_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,62}$")
+TAG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+SUM_LINE_RE = re.compile(r"^([0-9a-f]{64})  ([^\s/\\][^\n/\\]*)$")
+
+
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def verify_directory(directory: Path, *, product: str, tag: str, public_key: str = "") -> tuple[str, list[str]]:
+    if not PRODUCT_RE.match(product):
+        raise ValueError(f"invalid product path segment: {product!r}")
+    if not TAG_RE.match(tag) or ".." in tag:
+        raise ValueError(f"invalid tag path segment: {tag!r}")
+    if not directory.is_dir():
+        raise ValueError(f"release directory does not exist: {directory}")
+
+    sums_path = directory / "SHA256SUMS"
+    if not sums_path.is_file():
+        raise ValueError(f"{directory}: missing SHA256SUMS")
+
+    listed: dict[str, str] = {}
+    for line_no, raw in enumerate(sums_path.read_text(encoding="utf-8").splitlines(), start=1):
+        line = raw.strip()
+        if not line:
+            continue
+        m = SUM_LINE_RE.match(raw)
+        if not m:
+            raise ValueError(f"SHA256SUMS line {line_no}: expected `<64-hex>  <bare-filename>`, got {raw!r}")
+        digest, fname = m.group(1), m.group(2)
+        if fname in (".", "..", "SHA256SUMS", "SHA256SUMS.minisig") or fname.startswith("."):
+            raise ValueError(f"SHA256SUMS line {line_no}: disallowed filename {fname!r}")
+        if fname in listed:
+            raise ValueError(f"SHA256SUMS line {line_no}: duplicate entry for {fname!r}")
+        listed[fname] = digest
+
+    if not listed:
+        raise ValueError("SHA256SUMS contains no file entries")
+
+    entries = sorted(p for p in directory.iterdir())
+    present_files: set[str] = set()
+    for p in entries:
+        if p.is_symlink() or not p.is_file():
+            raise ValueError(f"{directory}: unexpected directory or symlink {p.name!r}")
+        present_files.add(p.name)
+
+    has_sig = "SHA256SUMS.minisig" in present_files
+    expected_files = set(listed.keys()) | {"SHA256SUMS"} | ({"SHA256SUMS.minisig"} if has_sig else set())
+    extra = sorted(present_files - expected_files)
+    missing = sorted(set(listed.keys()) - present_files)
+    if missing:
+        raise ValueError(f"files listed in SHA256SUMS missing from {directory}: {', '.join(missing)}")
+    if extra:
+        raise ValueError(f"unlisted files in {directory}: {', '.join(extra)}")
+
+    for fname, expected_hex in listed.items():
+        actual_hex = sha256_file(directory / fname)
+        if actual_hex != expected_hex:
+            raise ValueError(f"{fname}: SHA-256 mismatch (got {actual_hex}, expected {expected_hex})")
+
+    if has_sig:
+        if not public_key.strip():
+            raise ValueError("SHA256SUMS.minisig is present but public-key input is empty")
+        minisign = shutil.which("minisign")
+        if not minisign:
+            raise ValueError("SHA256SUMS.minisig is present but `minisign` is not installed on PATH")
+        proc = subprocess.run(
+            [minisign, "-Vm", str(sums_path), "-P", public_key.strip()],
+            capture_output=True,
+            text=True,
+        )
+        if proc.returncode != 0:
+            raise ValueError(f"minisign verification failed: {(proc.stderr or proc.stdout).strip()}")
+        summary = f"signed (minisign verified, {len(listed)} files)"
+    else:
+        rel_json = directory / "release.json"
+        if rel_json.is_file():
+            meta = json.loads(rel_json.read_text(encoding="utf-8"))
+            sig_field = meta.get("signature")
+            if sig_field not in (None, "none"):
+                raise ValueError(f"release.json declares signature={sig_field!r} but SHA256SUMS.minisig is absent")
+        summary = f"unsigned (SHA256SUMS verified, {len(listed)} files)"
+
+    # Upload order: release files first, then SHA256SUMS, then SHA256SUMS.minisig last.
+    ordered_names = sorted(listed.keys()) + ["SHA256SUMS"] + (["SHA256SUMS.minisig"] if has_sig else [])
+    objects = [f"{product}/{tag}/{name}" for name in ordered_names]
+    return summary, objects
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Verify release files before write-once mirror upload.")
+    parser.add_argument("--dir", type=Path, required=True)
+    parser.add_argument("--product", required=True)
+    parser.add_argument("--tag", required=True)
+    parser.add_argument("--public-key", default="")
+    parser.add_argument("--github-output", type=Path, default=None)
+    args = parser.parse_args(argv)
+
+    try:
+        summary, objects = verify_directory(args.dir, product=args.product, tag=args.tag, public_key=args.public_key)
+    except Exception as exc:
+        print(f"verify-mirror failed: {exc}", file=sys.stderr)
+        return 1
+
+    if args.github_output:
+        delimiter = "EOF_VERIFY_MIRROR_OBJECTS"
+        with args.github_output.open("a", encoding="utf-8") as out:
+            out.write(f"summary={summary}\n")
+            out.write(f"objects<<{delimiter}\n")
+            for obj in objects:
+                out.write(f"{obj}\n")
+            out.write(f"{delimiter}\n")
+    else:
+        print(json.dumps({"summary": summary, "objects": objects}, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

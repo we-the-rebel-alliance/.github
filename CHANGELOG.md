@@ -4,6 +4,10 @@ Every change to the organisation's defaults, newest first.
 
 ## 2026-12-14
 
+- Ships Decision 0062 Wave 1 trust-root and white-label updates: rewrites `profile/README.md` for Normal OS (replacing
+  retired `toqan jelly`), cleans `CONTRIBUTING.md`, adds zero-default brand-neutral `.github/actions/release-mirror`
+  backed by `scripts/verify-mirror` (`scripts/test_verify_mirror.py`), and tightens `scripts/repo-check` to require
+  managed README headers, `AGENTS.md` baselines and a widened brand-neutrality lexicon.
 - Adds org-wide `anomalyco/tear` verification workflows and standards guards under Decision 0061: zero-dependency
   `scripts/tear-runner` (`ensure-binary` with SHA-256 verification, starvation-proof per-test `nightly` runner with
   0-run detection, and deduplicated `file-issues` without auto-closing on green), `scripts/test_tear_runner.py`,

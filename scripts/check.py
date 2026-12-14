@@ -352,6 +352,14 @@ def check_workflow() -> None:
                 if word in runner:
                     fail(f"{workflow_path.relative_to(ROOT)}: runs on {runner!r}, which is not one of our runners")
 
+    for action_path in sorted((ROOT / ".github" / "actions").glob("*/action.yml")):
+        action_text = read(action_path)
+        for problem in action_pin_failures(action_text):
+            fail(f"{action_path.relative_to(ROOT)}: {problem}")
+        for bad in ("toqanjelly", "hey-jelly"):
+            if bad in action_text.lower():
+                fail(f"{action_path.relative_to(ROOT)}: carries legacy deployment default {bad!r}")
+
 
 def check_docs_publish() -> None:
     """docs.yml: a build and a Pages deploy, held to a push to master."""
