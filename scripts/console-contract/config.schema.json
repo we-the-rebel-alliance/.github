@@ -1,0 +1,154 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/we-the-rebel-alliance/.github/blob/master/scripts/console-contract/config.schema.json",
+  "title": "Brick Console Config v1",
+  "description": "Runtime configuration served at GET /console/config.json by every console brick (Decision 0059).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "service", "brand", "auth", "features", "suiteLinks"],
+  "properties": {
+    "schema": {
+      "const": 1
+    },
+    "service": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "apiBase"],
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9-]{0,63}$"
+        },
+        "version": {
+          "type": ["string", "null"],
+          "maxLength": 64
+        },
+        "apiBase": {
+          "type": "string",
+          "maxLength": 256
+        }
+      }
+    },
+    "brand": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name"],
+      "properties": {
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "appId": {
+          "type": ["string", "null"],
+          "pattern": "^[a-z][a-z0-9-]{0,63}$"
+        },
+        "accentHex": {
+          "type": ["string", "null"],
+          "pattern": "^#[0-9a-fA-F]{6}$"
+        },
+        "logoUrl": {
+          "type": ["string", "null"],
+          "maxLength": 512
+        },
+        "faviconUrl": {
+          "type": ["string", "null"],
+          "maxLength": 512
+        },
+        "supportUrl": {
+          "type": ["string", "null"],
+          "maxLength": 512
+        },
+        "docsUrl": {
+          "type": ["string", "null"],
+          "maxLength": 512
+        },
+        "footerText": {
+          "type": ["string", "null"],
+          "maxLength": 200
+        },
+        "themeUrl": {
+          "type": ["string", "null"],
+          "maxLength": 512
+        }
+      }
+    },
+    "auth": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["modes"],
+      "properties": {
+        "modes": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "enum": ["key", "oidc"]
+          }
+        },
+        "oidc": {
+          "type": ["object", "null"],
+          "additionalProperties": false,
+          "required": ["issuer", "clientId"],
+          "properties": {
+            "issuer": {
+              "type": ["string", "null"],
+              "maxLength": 512
+            },
+            "clientId": {
+              "type": ["string", "null"],
+              "maxLength": 256
+            },
+            "audience": {
+              "type": ["string", "null"],
+              "maxLength": 256
+            },
+            "scopes": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 64
+              }
+            }
+          }
+        },
+        "keyLabel": {
+          "type": ["string", "null"],
+          "maxLength": 80
+        }
+      }
+    },
+    "features": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "boolean"
+      }
+    },
+    "suiteLinks": {
+      "type": "array",
+      "maxItems": 20,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["label", "href"],
+        "properties": {
+          "label": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 48
+          },
+          "href": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 512
+          },
+          "active": {
+            "type": "boolean"
+          }
+        }
+      }
+    }
+  }
+}

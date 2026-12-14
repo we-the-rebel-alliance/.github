@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Check the organisation's defaults.
 
-The issue forms, the pull request template, the security policy, the profile, the documentation site and the seven
+The issue forms, the pull request template, the security policy, the profile, the documentation site and the eight
 reusable workflows that every repository of the organisation uses when it has none of its own.
 Run: python3 scripts/check.py
 """
@@ -18,9 +18,10 @@ ROOT = Path(__file__).resolve().parents[1]
 TEMPLATES = ROOT / ".github" / "ISSUE_TEMPLATE"
 WORKFLOWS = ROOT / ".github" / "workflows"
 
-# The seven reusable workflows, by file name. Each takes the caller's runner and pins every action by commit.
+# The eight reusable workflows, by file name. Each takes the caller's runner and pins every action by commit.
 REUSABLE_WORKFLOWS = [
     "reusable-actionlint.yml",
+    "reusable-console-check.yml",
     "reusable-docs-publish.yml",
     "reusable-docs.yml",
     "reusable-plugin-ci.yml",

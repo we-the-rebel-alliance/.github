@@ -1,0 +1,62 @@
+/* Canonical tokens@1 stylesheet for brick default consoles (Decision 0059).
+ *
+ * Services load these defaults first and load `/console/theme.css` (`--console-theme`)
+ * afterwards so white-label operators can override any token without touching code.
+ * Token names are semver-stable within v1; internal DOM markup is not a contract.
+ */
+:root {
+  color-scheme: light dark;
+  --brand-bg: #f6f6f7;
+  --brand-surface: #ffffff;
+  --brand-surface-subtle: #eff0f3;
+  --brand-ink: #14151a;
+  --brand-muted: #5b6472;
+  --brand-line: rgba(20, 21, 26, 0.12);
+  --brand-accent: #2563eb;
+  --brand-accent-hover: #1d4ed8;
+  --brand-accent-ink: #ffffff;
+  --brand-focus: #2563eb;
+  --brand-ok: #15803d;
+  --brand-warn: #b45309;
+  --brand-danger: #b91c1c;
+  --brand-danger-surface: #fdeceb;
+  --brand-radius: 12px;
+  --brand-font-sans: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  --brand-font-mono: "OpenMono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-brand-mode="light"]) {
+    --brand-bg: #0f1116;
+    --brand-surface: #171a22;
+    --brand-surface-subtle: #1f2430;
+    --brand-ink: #f2f4f8;
+    --brand-muted: #98a0b2;
+    --brand-line: rgba(255, 255, 255, 0.12);
+    --brand-accent: #60a5fa;
+    --brand-accent-hover: #93c5fd;
+    --brand-accent-ink: #0b1020;
+    --brand-focus: #60a5fa;
+    --brand-ok: #4ade80;
+    --brand-warn: #fbbf24;
+    --brand-danger: #f87171;
+    --brand-danger-surface: #3a1a18;
+  }
+}
+
+:root[data-brand-mode="dark"] {
+  --brand-bg: #0f1116;
+  --brand-surface: #171a22;
+  --brand-surface-subtle: #1f2430;
+  --brand-ink: #f2f4f8;
+  --brand-muted: #98a0b2;
+  --brand-line: rgba(255, 255, 255, 0.12);
+  --brand-accent: #60a5fa;
+  --brand-accent-hover: #93c5fd;
+  --brand-accent-ink: #0b1020;
+  --brand-focus: #60a5fa;
+  --brand-ok: #4ade80;
+  --brand-warn: #fbbf24;
+  --brand-danger: #f87171;
+  --brand-danger-surface: #3a1a18;
+}
