@@ -4,6 +4,9 @@ Every change to the organisation's defaults, newest first.
 
 ## 2026-12-14
 
+- Installs the pinned Rust toolchain (`rustup` from `rust-toolchain.toml`) and restores the Cargo cache in
+  `reusable-tear.yml` and `reusable-tear-nightly.yml` when `kind: rust` so Tear jobs on `boxd` runners have `cargo`,
+  `rustfmt`, and `clippy` on `PATH`.
 - Adds org-wide `anomalyco/tear` verification workflows and standards guards under Decision 0061: zero-dependency
   `scripts/tear-runner` (`ensure-binary` with SHA-256 verification, starvation-proof per-test `nightly` runner with
   0-run detection, and deduplicated `file-issues` without auto-closing on green), `scripts/test_tear_runner.py`,

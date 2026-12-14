@@ -62,6 +62,7 @@ on:
 
 env:
   NODE_EXTRA_CA_CERTS: /etc/ssl/certs/ca-certificates.crt
+  CARGO_INCREMENTAL: "0"
 
 permissions:
   contents: read
@@ -82,6 +83,53 @@ jobs:
           path: .org-github
           sparse-checkout: scripts
           persist-credentials: false
+      - name: Install pinned Rust toolchain
+        if: ${{ inputs.kind == 'rust' }}
+        id: toolchain
+        env:
+          RUSTUP_VERSION: "1.29.3"
+          RUSTUP_INIT_SHA256: "b1c8cb14e30889e7e2999e6b69e62d9e9b9ffc0f4df8180564d306d9680e6c55"
+          WORK_DIR: ${{ inputs.working-directory }}
+        run: |
+          set -euo pipefail
+          case "$(uname -m)" in
+            x86_64) rustup_target=x86_64-unknown-linux-gnu ;;
+            *)
+              echo "::error::No pinned rustup for this architecture: $(uname -m)."
+              exit 1
+              ;;
+          esac
+          if ! command -v rustup >/dev/null 2>&1; then
+            installer="${RUNNER_TEMP}/rustup-init"
+            curl --proto '=https' --tlsv1.2 --fail --silent --show-error --location \
+              --output "$installer" \
+              "https://static.rust-lang.org/rustup/archive/${RUSTUP_VERSION}/${rustup_target}/rustup-init"
+            printf '%s  %s\n' "$RUSTUP_INIT_SHA256" "$installer" | sha256sum -c -
+            chmod 0755 "$installer"
+            "$installer" -y --no-modify-path --profile minimal --default-toolchain none
+          fi
+          echo "${CARGO_HOME:-$HOME/.cargo}/bin" >> "$GITHUB_PATH"
+          export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
+          cd "$WORK_DIR"
+          if [ -f rust-toolchain.toml ] || [ -f toolchain.toml ]; then
+            rustup toolchain install
+          else
+            rustup toolchain install stable --component rustfmt,clippy
+          fi
+          rustup show
+          rustc -vV
+          echo "compiler=$(rustc -vV | sha256sum | cut -d ' ' -f 1)" >> "$GITHUB_OUTPUT"
+      - name: Restore the Cargo build cache
+        if: ${{ inputs.kind == 'rust' }}
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            ${{ inputs.working-directory }}/target
+          key: tear-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.compiler }}-${{ inputs.tear-version }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.toml', 'Cargo.lock', 'crates/*/Cargo.toml', '**/tear/Cargo.toml', '**/tear/Cargo.lock') }}
+          restore-keys: |
+            tear-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.compiler }}-${{ inputs.tear-version }}-
       - name: Ensure pinned tear binary
         env:
           TEAR_VERSION: ${{ inputs.tear-version }}
@@ -113,7 +161,7 @@ jobs:
               manifest="$manifest/Cargo.toml"
             fi
             export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$(pwd)/target}"
-            cargo fmt --manifest-path "$manifest" -- --check
+            cargo fmt --manifest-path "$manifest" --all -- --check
             cargo clippy --manifest-path "$manifest" --locked --all-targets -- -D warnings
             cargo build --manifest-path "$manifest" --locked
             "$TEAR_BIN" test "$TEAR_TARGET" --no-build --jobs 1 --seed "$SEED" --runs "$SMOKE_RUNS" --out target/tear/smoke.json
