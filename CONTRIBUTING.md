@@ -38,7 +38,7 @@ actionlint -config-file .github/actionlint.yaml
 
 ## Style
 
-- British English, no contractions, no em dash. Lowercase `jelly`, `toqan` and `metal`.
+- British English, no contractions, no em dash. Lowercase `metal`.
 - A sentence says what is true today. Do not write history, plans or decision numbers in a README, a page or a
   description; link the decision instead.
 - One term for one concept. Quote a command, a path and an identifier in code formatting.

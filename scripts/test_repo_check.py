@@ -240,12 +240,36 @@ class LocalCheckAndFixTests(unittest.TestCase):
             probs_ok = rc.check_local(root, repo="demo", kind="service", public=False, default_branch="master")
             self.assertEqual(probs_ok, [])
 
+    def test_missing_header_baseline_and_widened_brand_guard_fail(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            self._make_clean_repo(root, public=False, kind="service")
+            (root / "docs" / "index.md").write_text("# Demo\n\nDeployed on Normal OS at itsnormal.ai.\n", encoding="utf-8")
+            probs = rc.check_local(root, repo="demo", kind="service", public=False, default_branch="master")
+            joined = "\n".join(probs)
+            self.assertIn("missing managed FIGlet header", joined)
+            self.assertIn("missing `## Organisation baseline`", joined)
+            self.assertIn("names a retired product brand", joined)
+
+            # Lowercase technical prose ("normal OS process", "normal cloud deployment") must NOT falsely trip
+            rc.apply_fixes(
+                root, repo="demo", kind="service", public=False,
+                title="Demo", tagline_1="One.", tagline_2="Two.",
+                strip="A · B", licence="MIT", lang="Rust", has_release=True,
+            )
+            (root / "docs" / "index.md").write_text(
+                "# Demo\n\nRuns as a normal OS process in a normal cloud deployment with a normal ID token.\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(
+                rc.check_local(root, repo="demo", kind="service", public=False, default_branch="master"),
+                [],
+            )
+
     def test_dot_github_self_check_passes(self):
         root = pathlib.Path(__file__).resolve().parents[1]
         problems = rc.check_local(root, repo=".github", kind="docs", public=True, default_branch="master")
-        # Filter out README header check only if not yet generated; after --fix it will be []
-        non_header = [p for p in problems if "managed header" not in p]
-        self.assertEqual(non_header, [], problems)
+        self.assertEqual(problems, [], problems)
 
 
 if __name__ == "__main__":
