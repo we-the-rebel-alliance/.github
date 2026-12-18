@@ -44,6 +44,11 @@ on:
         required: false
         type: string
         default: ""
+      extra-build:
+        description: Optional shell command that writes extra release files into $EXTRA_DIR when vars.ENABLE_GITHUB_ARTIFACT_UPLOADS != 'true'. Empty when no extra files are built in-job.
+        required: false
+        type: string
+        default: ""
 
 # The `boxd` and `boxd-public` runners intercept TLS, and Node trusts only its bundled roots, so setup-node and every
 # Node action fail with SELF_SIGNED_CERT_IN_CHAIN. Ubuntu's CA bundle carries the intercepting CA. Only an Ubuntu runner
@@ -58,14 +63,14 @@ jobs:
   build:
     name: build the release files
     runs-on: ${{ inputs.runner }}
-    timeout-minutes: 20
+    timeout-minutes: 45
     permissions:
       contents: write
     steps:
-      - name: Reject extra-artifact when GitHub artefact uploads are disabled
-        if: ${{ inputs.extra-artifact != '' && vars.ENABLE_GITHUB_ARTIFACT_UPLOADS != 'true' }}
+      - name: Reject extra-artifact without extra-build when GitHub artefact uploads are disabled
+        if: ${{ inputs.extra-artifact != '' && inputs.extra-build == '' && vars.ENABLE_GITHUB_ARTIFACT_UPLOADS != 'true' }}
         run: |
-          echo "::error::extra-artifact requires vars.ENABLE_GITHUB_ARTIFACT_UPLOADS == 'true'."
+          echo "::error::extra-artifact requires vars.ENABLE_GITHUB_ARTIFACT_UPLOADS == 'true' or an extra-build command."
           exit 1
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -105,13 +110,24 @@ jobs:
           npm pack --ignore-scripts --pack-destination "$RUNNER_TEMP/pack"
           mv "$RUNNER_TEMP/pack"/*.tgz release/
       - name: The extra artifact's files join the release
-        if: ${{ inputs.extra-artifact != '' }}
+        if: ${{ inputs.extra-artifact != '' && vars.ENABLE_GITHUB_ARTIFACT_UPLOADS == 'true' }}
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: ${{ inputs.extra-artifact }}
           path: ${{ runner.temp }}/extra
+      - name: Build the extra release files in-job
+        if: ${{ inputs.extra-build != '' && vars.ENABLE_GITHUB_ARTIFACT_UPLOADS != 'true' }}
+        env:
+          EXTRA_DIR: ${{ runner.temp }}/extra
+          EXTRA_BUILD: ${{ inputs.extra-build }}
+        run: |
+          set -euo pipefail
+          rm -rf "$EXTRA_DIR"
+          mkdir -p "$EXTRA_DIR"
+          bash -euo pipefail -c "$EXTRA_BUILD"
+          git diff --exit-code
       - name: No extra file takes a name the release already has
-        if: ${{ inputs.extra-artifact != '' }}
+        if: ${{ inputs.extra-artifact != '' || inputs.extra-build != '' }}
         env:
           ARTIFACT: ${{ inputs.extra-artifact }}
           EXTRA: ${{ runner.temp }}/extra
