@@ -26,9 +26,11 @@ name: reusable plugin release
 # The caller must grant `contents: write`, or the called job's token cannot create the Release. The tag is not checked
 # against CI here: a tag goes on a commit whose `ci` passed, and the branch rule keeps master green.
 #
-# The build job runs repository code and holds no write token. The publish job runs no repository code, checks the files
-# against SHA256SUMS, and creates the Release with `contents: write`. A release is never signed here and never rewritten:
-# no `--clobber` appears.
+# When `vars.ENABLE_GITHUB_ARTIFACT_UPLOADS == 'true'`, the build job uploads `release/` and the separate publish job
+# downloads it, checks the files against SHA256SUMS, and creates the Release with `contents: write`. Otherwise the
+# build job publishes directly on the same self-hosted runner with zero Actions artefact uploads, after running the same
+# conformance, collision, and SHA256SUMS checks. A release is never signed here and never rewritten: no `--clobber`
+# appears.
 
 on:
   workflow_call:
@@ -58,8 +60,13 @@ jobs:
     runs-on: ${{ inputs.runner }}
     timeout-minutes: 20
     permissions:
-      contents: read
+      contents: write
     steps:
+      - name: Reject extra-artifact when GitHub artefact uploads are disabled
+        if: ${{ inputs.extra-artifact != '' && vars.ENABLE_GITHUB_ARTIFACT_UPLOADS != 'true' }}
+        run: |
+          echo "::error::extra-artifact requires vars.ENABLE_GITHUB_ARTIFACT_UPLOADS == 'true'."
+          exit 1
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
@@ -154,14 +161,31 @@ jobs:
           awk '{ print $2 }' release/SHA256SUMS | LC_ALL=C sort > "$RUNNER_TEMP/named"
           diff -u "$RUNNER_TEMP/assets" "$RUNNER_TEMP/named"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ vars.ENABLE_GITHUB_ARTIFACT_UPLOADS == 'true' }}
         with:
           name: release
           path: release/
           if-no-files-found: error
+      - name: Check the files against SHA256SUMS before direct publish
+        if: ${{ vars.ENABLE_GITHUB_ARTIFACT_UPLOADS != 'true' }}
+        working-directory: release
+        run: sha256sum --check --quiet SHA256SUMS
+      - name: Create the Release directly (boxd single-job)
+        if: ${{ vars.ENABLE_GITHUB_ARTIFACT_UPLOADS != 'true' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          prerelease=""
+          case "$TAG" in *-*) prerelease="--prerelease" ;; esac
+          gh release create "$TAG" release/* --repo "$REPO" --verify-tag --title "$TAG" --generate-notes $prerelease
 
   publish:
     name: publish the GitHub Release
     needs: build
+    if: ${{ vars.ENABLE_GITHUB_ARTIFACT_UPLOADS == 'true' }}
     runs-on: ${{ inputs.runner }}
     timeout-minutes: 10
     permissions:
