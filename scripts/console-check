@@ -17,7 +17,7 @@ Validates a service's default brick console against the organisation's console c
       * `GET /console/__console_check__/deep/link` returns 200 HTML (internal SPA fallback)
       * `GET /console/config.json` returns 200 JSON matching `config.schema.json` (`schema: 1`, `no-store`)
       * `GET /console/config.json?brand=attacker.invalid` matches `/console/config.json` (no `?brand=` override)
-      * optional `--check-theme`, `--check-dir-marker`, and `--check-disabled` proofs
+      * optional `--check-theme`, `--check-accent` (Node and Playwright), `--check-dir-marker`, and `--check-disabled` proofs
 
 Run:
   python3 scripts/console-check --dir apps/web/dist
@@ -392,11 +392,30 @@ def check_csp(csp: str) -> list[str]:
             if bad in lowered:
                 problems.append(f"CSP {directive_name} must not allow {bad}")
 
+    base_uri = directives.get("base-uri")
+    if base_uri is None or [v.lower() for v in base_uri] != ["'none'"]:
+        problems.append(f"CSP must include base-uri 'none' (got {base_uri!r})")
+
     frame_anc = directives.get("frame-ancestors")
     if frame_anc is None or [v.lower() for v in frame_anc] != ["'none'"]:
         problems.append(f"CSP must include frame-ancestors 'none' (got {frame_anc!r})")
 
     return problems
+
+
+def check_accent(base: str, expected: str) -> list[str]:
+    """Verify the computed token, including OS preference and forced modes."""
+    script = Path(__file__).with_name("console-contract") / "check-accent.cjs"
+    try:
+        result = subprocess.run(
+            ["node", str(script), f"{base}/console/", expected],
+            capture_output=True, text=True, timeout=60, check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return [f"Could not run Chromium accent check: {exc}"]
+    if result.returncode:
+        return [f"Chromium accent check failed: {result.stderr.strip()}"]
+    return []
 
 
 def check_live(
@@ -522,9 +541,16 @@ def main(argv: list[str] | None = None) -> int:
         help="Skip the tokens@1 --brand-* static check.",
     )
     parser.add_argument("--check-theme", help="Verify GET /console/theme.css contains this substring.")
+    parser.add_argument("--check-accent", help="Verify computed --brand-accent (#rrggbb) in Chromium with Playwright.")
     parser.add_argument("--check-dir-marker", help="Verify GET /console/ contains this --console-dir marker.")
     parser.add_argument("--check-disabled", action="store_true", help="Verify GET /console/ returns 404 (--console=off).")
     args = parser.parse_args(argv)
+
+    if args.check_accent is not None:
+        if not args.url or args.check_disabled:
+            parser.error("--check-accent requires --url and an enabled console")
+        if not re.fullmatch(r"#[a-fA-F0-9]{6}", args.check_accent):
+            parser.error("--check-accent expects #rrggbb")
 
     if not args.dir and not args.file and not args.url:
         parser.error("supply at least one of --dir, --file or --url")
@@ -573,6 +599,8 @@ def main(argv: list[str] | None = None) -> int:
             check_dir_marker=args.check_dir_marker,
             check_disabled=args.check_disabled,
         )
+        if args.check_accent is not None:
+            p.extend(check_accent(args.url.rstrip("/"), args.check_accent))
         problems.extend(p)
         summaries.append(f"live: {args.url}")
 

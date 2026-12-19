@@ -32,7 +32,7 @@ jobs:
   check:
     name: check
     runs-on: boxd-public
-    timeout-minutes: 5
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -41,8 +41,18 @@ jobs:
         run: |
           python3 -m venv .venv
           .venv/bin/pip install --disable-pip-version-check -r requirements.txt
-      - name: The checks' own tests
-        run: .venv/bin/python -m unittest discover -s scripts -p 'test_*.py'
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "24"
+      - name: The checks' own tests, including the computed console theme
+        env:
+          CHECK_CONSOLE_BROWSER: "1"
+        run: |
+          set -euo pipefail
+          npm install --prefix "$RUNNER_TEMP/browser" --ignore-scripts --no-audit --no-fund playwright@1.65.2
+          export NODE_PATH="$RUNNER_TEMP/browser/node_modules"
+          "$NODE_PATH/.bin/playwright" install chromium
+          .venv/bin/python -m unittest discover -s scripts -p 'test_*.py'
       - name: The forms, the templates, the policy, the workflows and the profile
         run: .venv/bin/python scripts/check.py
 
