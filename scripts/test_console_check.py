@@ -6,6 +6,7 @@ from __future__ import annotations
 import importlib.machinery
 import importlib.util
 import json
+import os
 import tempfile
 import threading
 import unittest
@@ -73,7 +74,7 @@ VALID_HTML = """<!doctype html>
 
 STRICT_CSP = (
     "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' https:; "
-    "font-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'"
+    "font-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'"
 )
 
 
@@ -117,7 +118,7 @@ class ConfigValidationTests(unittest.TestCase):
         self.assertTrue(any("auth.oidc.scopes" in e for e in errs))
 
     def test_csp_case_insensitivity_first_wins_and_script_src_elem(self) -> None:
-        self.assertEqual(cc.check_csp("default-src 'none'; script-src 'SELF'; frame-ancestors 'NONE'"), [])
+        self.assertEqual(cc.check_csp("default-src 'none'; script-src 'SELF'; frame-ancestors 'NONE'; base-uri 'NONE'"), [])
         self.assertTrue(
             any("'unsafe-inline'" in e for e in cc.check_csp("script-src 'self' 'UNSAFE-INLINE'; frame-ancestors 'none'"))
         )
@@ -133,6 +134,12 @@ class ConfigValidationTests(unittest.TestCase):
                 for e in cc.check_csp("script-src 'self'; script-src-elem 'UNSAFE-INLINE'; frame-ancestors 'none'")
             )
         )
+
+    def test_base_uri_must_be_explicit_and_exclusive(self) -> None:
+        for directive in ("", "base-uri 'self'", "base-uri 'none' 'self'", "base-uri 'self'; base-uri 'none'"):
+            with self.subTest(directive=directive):
+                policy = "script-src 'self'; frame-ancestors 'none'; " + directive
+                self.assertIn("base-uri", " ".join(cc.check_csp(policy)))
 
     def test_rejects_brand_leak_unless_allowed(self) -> None:
         leaked = json.loads(json.dumps(VALID_CONFIG))
@@ -207,6 +214,44 @@ class LiveServerTests(unittest.TestCase):
         thread.start()
         host, port = server.server_address
         return server, f"http://{host}:{port}"
+
+    @unittest.skipUnless(os.environ.get("CHECK_CONSOLE_BROWSER"), "requires Node, Playwright and Chromium")
+    def test_computed_accent_checks_the_cascade(self) -> None:
+        tokens = (ROOT / "scripts" / "console-contract" / "tokens.css").read_bytes()
+        defaults = tokens
+        override = b":root { --brand-accent: #d34671; }"
+
+        class ThemeHandler(BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args) -> None:
+                return
+
+            def do_GET(self) -> None:
+                assets = {
+                    "/console/": ("text/html", VALID_HTML.encode()),
+                    "/console/app.css": ("text/css", defaults),
+                    "/console/theme.css": ("text/css", override),
+                    "/console/app.js": ("text/javascript", b""),
+                }
+                if self.path not in assets:
+                    self.send_error(404)
+                    return
+                mime, body = assets[self.path]
+                self.send_response(200)
+                self.send_header("Content-Type", mime)
+                self.end_headers()
+                self.wfile.write(body)
+
+        server, url = self._serve(ThemeHandler)
+        try:
+            self.assertEqual(cc.check_accent(url, "#D34671"), [])
+            defaults = tokens + b':root[data-brand-mode="dark"] { --brand-accent: #7aa2ff; }'
+            self.assertIn("dark mode", " ".join(cc.check_accent(url, "#d34671")))
+            defaults = tokens
+            override = b"/* --brand-accent: #d34671; */"
+            self.assertIn("computed --brand-accent", " ".join(cc.check_accent(url, "#d34671")))
+        finally:
+            server.shutdown()
+            server.server_close()
 
     def test_compliant_live_server_passes_all_rungs(self) -> None:
         class GoodHandler(BaseHTTPRequestHandler):

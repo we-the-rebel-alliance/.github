@@ -104,7 +104,13 @@ with optional `build-command`): compressed asset budget (`<= 150 KiB` brotli), b
 font hosts, native HTML/DOM, canonical `tokens@1` (`--brand-*`) CSS custom properties and safe browser auth rules.
 Services also invoke `scripts/console-check --url http://127.0.0.1:<port>` (plus `--check-theme`, `--check-dir-marker`
 and `--check-disabled`) from their own live integration test job to prove `/` redirect, strict CSP, SPA fallback,
-`/console/config.json` schema compliance and `?brand=` immunity.
+`/console/config.json` schema compliance and `?brand=` immunity. Live responses must include `base-uri 'none'`.
+
+Use `--check-theme` to check the served CSS text. Add `--check-accent '#d34671'` to verify that a six-digit
+hex override actually wins. This optional live check requires Node, Playwright and Chromium. Install the pinned
+Playwright dependency in the service, run `npx playwright install chromium` and keep the checker and its
+`console-contract` directory together. Chromium reads the computed token in both system colour schemes and
+in forced light and dark modes. Use a colour distinct from both defaults.
 
 ```yaml
 jobs:

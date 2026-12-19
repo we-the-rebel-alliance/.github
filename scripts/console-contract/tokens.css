@@ -26,7 +26,7 @@
 }
 
 @media (prefers-color-scheme: dark) {
-  :root:not([data-brand-mode="light"]) {
+  :root:where(:not([data-brand-mode="light"])) {
     --brand-bg: #0f1116;
     --brand-surface: #171a22;
     --brand-surface-subtle: #1f2430;
@@ -44,7 +44,7 @@
   }
 }
 
-:root[data-brand-mode="dark"] {
+:root:where([data-brand-mode="dark"]) {
   --brand-bg: #0f1116;
   --brand-surface: #171a22;
   --brand-surface-subtle: #1f2430;
