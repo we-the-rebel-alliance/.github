@@ -182,12 +182,15 @@ jobs:
             echo "::error::private-git-repo and the private-git-ssh-key secret must be set together." >&2
             exit 1
           fi
-          if ! [[ "$PRIVATE_GIT_REPO" =~ ^we-the-rebel-alliance/[A-Za-z0-9._-]+$ ]]; then
-            echo "::error::private-git-repo must match ^we-the-rebel-alliance/[A-Za-z0-9._-]+\$." >&2
+          if ! [[ "$PRIVATE_GIT_REPO" =~ ^we-the-rebel-alliance/[A-Za-z0-9._-]+$ ]] || [[ "$PRIVATE_GIT_REPO" == *".."* ]]; then
+            echo "::error::private-git-repo must match ^we-the-rebel-alliance/[A-Za-z0-9._-]+\$ and must not contain \"..\"." >&2
             exit 1
           fi
           key_file="${RUNNER_TEMP}/private-git-ro.key"
           known_hosts="${RUNNER_TEMP}/private-git-known-hosts"
+          # The pattern above allows dot, so a literal `..` would pass it and climb out of the repository path.
+          # A restrictive umask also keeps the key unreadable between the redirect below and the chmod after it.
+          umask 077
           printf '%s\n' "$PRIVATE_GIT_SSH_KEY" > "$key_file"
           chmod 0600 "$key_file"
           printf '%s\n' "github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl" > "$known_hosts"
