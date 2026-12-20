@@ -2,6 +2,15 @@
 
 Every change to the organisation's defaults, newest first.
 
+## 2026-12-20
+
+- Adds an optional `private-git-repo` input and an optional `private-git-deploy-key` secret to `reusable-tear.yml` and
+  `reusable-tear-nightly.yml`, so a private repository whose `--locked` build needs one private Git dependency reaches it
+  over read-only SSH. The repository is validated against `we-the-rebel-alliance/<name>`, the deploy key and the pinned
+  GitHub ed25519 host key go to `${RUNNER_TEMP}`, and an `always()` step removes both and the Git mapping. Setting one
+  without the other fails the run before it builds; a repository that sets neither runs exactly as before. Permissions
+  stay `contents: read`, every Tear check stays, and `persist-credentials` stays `false`.
+
 ## 2026-12-14
 
 - Ships Decision 0062 Wave 1 trust-root and white-label updates: rewrites `profile/README.md` for Normal OS (replacing

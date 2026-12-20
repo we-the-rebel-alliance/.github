@@ -11,6 +11,11 @@ name: reusable tear
 #     uses: we-the-rebel-alliance/.github/.github/workflows/reusable-tear.yml@master
 #     with:
 #       runner: boxd
+#
+# A repository with one private Git dependency sets `private-git-repo` and the `private-git-deploy-key` secret together,
+# and the gate reaches that one repository over read-only SSH with a pinned host key, so `cargo build --locked` resolves
+# the dependency without the caller's own key ceremony. Setting one without the other fails the run before it builds, and
+# a repository that sets neither runs exactly as before.
 
 on:
   workflow_call:
@@ -59,6 +64,15 @@ on:
         required: false
         type: string
         default: "."
+      private-git-repo:
+        description: The one private Git dependency to reach over read-only SSH, as `we-the-rebel-alliance/name`, with the `private-git-deploy-key` secret; empty when there is none.
+        required: false
+        type: string
+        default: ""
+    secrets:
+      private-git-deploy-key:
+        description: A read-only deploy key for `private-git-repo`; set with it, or left unset with it.
+        required: false
 
 env:
   NODE_EXTRA_CA_CERTS: /etc/ssl/certs/ca-certificates.crt
@@ -149,6 +163,32 @@ jobs:
           echo "TEAR_BIN=$bin" >> "$GITHUB_ENV"
           dirname "$bin" >> "$GITHUB_PATH"
           "$bin" --version
+      - name: Configure read-only SSH for one private Git dependency
+        env:
+          PRIVATE_GIT_REPO: ${{ inputs.private-git-repo }}
+          PRIVATE_GIT_DEPLOY_KEY: ${{ secrets.private-git-deploy-key }}
+        run: |
+          set -euo pipefail
+          if [ -z "$PRIVATE_GIT_REPO" ] && [ -z "$PRIVATE_GIT_DEPLOY_KEY" ]; then
+            echo "No private Git dependency is configured, so the gate runs without one."
+            exit 0
+          fi
+          if [ -z "$PRIVATE_GIT_REPO" ] || [ -z "$PRIVATE_GIT_DEPLOY_KEY" ]; then
+            echo "::error::private-git-repo and the private-git-deploy-key secret are set together, or neither is set."
+            exit 1
+          fi
+          if [[ ! "$PRIVATE_GIT_REPO" =~ ^we-the-rebel-alliance/[A-Za-z0-9._-]+$ ]]; then
+            echo "::error::private-git-repo must name one repository as we-the-rebel-alliance/name, with letters, digits, dot, underscore or hyphen in the name."
+            exit 1
+          fi
+          key_file="${RUNNER_TEMP}/private-git-ro.key"
+          known_hosts="${RUNNER_TEMP}/private-git-known-hosts"
+          printf '%s\n' "$PRIVATE_GIT_DEPLOY_KEY" > "$key_file"
+          chmod 0600 "$key_file"
+          printf '%s\n' "github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl" > "$known_hosts"
+          chmod 0644 "$known_hosts"
+          git config --global url."ssh://git@github.com/${PRIVATE_GIT_REPO}".insteadOf "https://github.com/${PRIVATE_GIT_REPO}"
+          echo "GIT_SSH_COMMAND=ssh -i ${key_file} -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=${known_hosts}" >> "$GITHUB_ENV"
       - name: Run pull-request Tear gate
         env:
           TEAR_KIND: ${{ inputs.kind }}
@@ -184,3 +224,15 @@ jobs:
             bash -eo pipefail -c "$PROVE_COMMAND"
           fi
           git diff --exit-code
+      - name: Remove the private Git dependency key and its Git config
+        if: always()
+        env:
+          PRIVATE_GIT_REPO: ${{ inputs.private-git-repo }}
+        run: |
+          set -euo pipefail
+          rm -f "${RUNNER_TEMP}/private-git-ro.key" "${RUNNER_TEMP}/private-git-known-hosts"
+          if [[ "$PRIVATE_GIT_REPO" =~ ^we-the-rebel-alliance/[A-Za-z0-9._-]+$ ]]; then
+            if git config --global --get-all "url.ssh://git@github.com/${PRIVATE_GIT_REPO}.insteadof" >/dev/null 2>&1; then
+              git config --global --unset-all "url.ssh://git@github.com/${PRIVATE_GIT_REPO}.insteadof"
+            fi
+          fi

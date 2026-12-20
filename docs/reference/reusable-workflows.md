@@ -141,6 +141,22 @@ jobs:
 
 The calling job is `tear`; the caller's plain `ci` job adds it to its `needs`.
 
+A repository whose `--locked` build needs one private Git dependency sets `private-git-repo` and the
+`private-git-deploy-key` secret together. The gate writes the read-only deploy key to `${RUNNER_TEMP}`, pins the GitHub
+ed25519 host key, maps that one repository's HTTPS address to SSH, and removes the key and the mapping in an `always()`
+step. Setting one without the other fails the run before it builds; setting neither changes nothing.
+
+```yaml
+jobs:
+  tear:
+    uses: we-the-rebel-alliance/.github/.github/workflows/reusable-tear.yml@master
+    with:
+      runner: boxd
+      private-git-repo: we-the-rebel-alliance/speech
+    secrets:
+      private-git-deploy-key: ${{ secrets.SPEECH_READ_DEPLOY_KEY }}
+```
+
 ## `reusable-tear-nightly.yml`
 
 Runs non-gating nightly Tear exploration (Decision 0061): discovers every `testId`, runs each test independently via
@@ -168,6 +184,9 @@ jobs:
     with:
       runner: boxd
 ```
+
+`private-git-repo` and the `private-git-deploy-key` secret work exactly as they do for `reusable-tear.yml`, so the
+nightly explores the same harness that the gate builds.
 
 ## `reusable-plugin-ci.yml`
 
@@ -335,8 +354,8 @@ bare name. `build` is optional: leave it empty when the files are already in the
 | `reusable-actionlint.yml` | `boxd` or `boxd-public` | none | none |
 | `reusable-repository-check.yml` | `boxd` or `boxd-public` | none | none |
 | `reusable-console-check.yml` | `boxd` or `boxd-public` | none | none |
-| `reusable-tear.yml` | `boxd` or `boxd-public` | none | none |
-| `reusable-tear-nightly.yml` | `boxd` or `boxd-public` | `issues: write` | none |
+| `reusable-tear.yml` | `boxd` or `boxd-public` | none | `private-git-deploy-key`, optional |
+| `reusable-tear-nightly.yml` | `boxd` or `boxd-public` | `issues: write` | `private-git-deploy-key`, optional |
 | `reusable-plugin-ci.yml` | `boxd` or `boxd-public` | none | none |
 | `reusable-plugin-release.yml` | `boxd` or `boxd-public` | `contents: write` | none |
 | `reusable-service-release.yml` | `boxd` or `boxd-public` | `contents: write` | `RELEASE_MINISIGN_KEY`, optional |
