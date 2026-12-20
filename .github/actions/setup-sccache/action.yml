@@ -1,0 +1,235 @@
+# Brand-neutral regional GCS sccache setup for Rust CI jobs.
+#
+# Uses keyless GitHub OIDC Workload Identity Federation with zero static keys and zero hard-coded
+# deployment defaults. Pull requests and feature branches authenticate as the read-only service
+# account (READ_ONLY); only protected default branches (master, main, or GitHub Merge Queue)
+# authenticate as the read-write service account (READ_WRITE).
+#
+# Callers pin this action by 40-character commit SHA and supply targets via organisation Actions
+# variables (visibility: private):
+#
+#   - uses: we-the-rebel-alliance/.github/.github/actions/setup-sccache@<40-char commit sha>
+#     with:
+#       bucket: ${{ vars.CI_SCCACHE_BUCKET }}
+#       workload-identity-provider: ${{ vars.CI_SCCACHE_WIF_PROVIDER }}
+#       service-account-read: ${{ vars.CI_SCCACHE_SA_READ }}
+#       service-account-write: ${{ vars.CI_SCCACHE_SA_WRITE }}
+
+name: Set up regional sccache
+description: Configure keyless GCS-backed sccache with read-only PR isolation and read-write default-branch publishing
+
+inputs:
+  bucket:
+    description: Destination GCS bucket name (for example from vars.CI_SCCACHE_BUCKET).
+    required: false
+    default: ""
+  workload-identity-provider:
+    description: GCP Workload Identity Provider resource name (for example from vars.CI_SCCACHE_WIF_PROVIDER).
+    required: false
+    default: ""
+  service-account-read:
+    description: Read-only GCP service account email holding roles/storage.objectViewer on the cache bucket.
+    required: false
+    default: ""
+  service-account-write:
+    description: Read-write GCP service account email holding roles/storage.objectAdmin on the cache bucket (default branches only).
+    required: false
+    default: ""
+  key-prefix:
+    description: Key prefix inside the GCS bucket; defaults to repos/<owner>/<repo> for per-repository isolation.
+    required: false
+    default: ""
+  cache-mode:
+    description: Cache mode selection (auto, read-only, or read-write). Auto writes only on master, main, or merge queue refs.
+    required: false
+    default: "auto"
+  graceful:
+    description: When true, skip sccache cleanly if inputs or the sccache binary are unavailable rather than failing the job.
+    required: false
+    default: "true"
+
+outputs:
+  enabled:
+    description: Whether sccache was configured and verified (true or false).
+    value: ${{ steps.configure.outputs.enabled }}
+  mode:
+    description: Active cache mode (READ_WRITE, READ_ONLY, or disabled).
+    value: ${{ steps.configure.outputs.mode }}
+  binary:
+    description: Path to the sccache executable when enabled.
+    value: ${{ steps.plan.outputs.binary }}
+
+runs:
+  using: composite
+  steps:
+    - name: Plan regional sccache configuration
+      id: plan
+      shell: bash
+      env:
+        BUCKET: ${{ inputs.bucket }}
+        WIF_PROVIDER: ${{ inputs.workload-identity-provider }}
+        SA_READ: ${{ inputs.service-account-read }}
+        SA_WRITE: ${{ inputs.service-account-write }}
+        KEY_PREFIX_INPUT: ${{ inputs.key-prefix }}
+        CACHE_MODE_INPUT: ${{ inputs.cache-mode }}
+        GRACEFUL: ${{ inputs.graceful }}
+        GITHUB_REF_VAL: ${{ github.ref }}
+        GITHUB_REPO_VAL: ${{ github.repository }}
+      run: |
+        set -euo pipefail
+
+        skip_or_fail() {
+          if [ "$GRACEFUL" = "true" ]; then
+            echo "::notice::setup-sccache skipped: $1"
+            echo "run=false" >> "$GITHUB_OUTPUT"
+            echo "mode=disabled" >> "$GITHUB_OUTPUT"
+            echo "binary=" >> "$GITHUB_OUTPUT"
+            echo "service_account=" >> "$GITHUB_OUTPUT"
+            echo "key_prefix=" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "::error::setup-sccache failed: $1"
+          exit 1
+        }
+
+        if [ -z "$BUCKET" ] || [ -z "$WIF_PROVIDER" ]; then
+          skip_or_fail "bucket or workload-identity-provider is not configured"
+        fi
+
+        sccache_bin=""
+        if [ -n "${SCCACHE_BIN:-}" ] && [ -x "${SCCACHE_BIN}" ]; then
+          sccache_bin="${SCCACHE_BIN}"
+        elif [ -x "/opt/sccache/bin/sccache" ]; then
+          sccache_bin="/opt/sccache/bin/sccache"
+        elif command -v sccache >/dev/null 2>&1; then
+          sccache_bin="$(command -v sccache)"
+        fi
+        if [ -z "$sccache_bin" ]; then
+          skip_or_fail "sccache executable not found in /opt/sccache/bin or PATH"
+        fi
+
+        is_default_ref="false"
+        case "$GITHUB_REF_VAL" in
+          refs/heads/master | refs/heads/main | refs/heads/gh-readonly-queue/*)
+            is_default_ref="true"
+            ;;
+        esac
+
+        rw_mode="READ_ONLY"
+        case "$CACHE_MODE_INPUT" in
+          auto)
+            if [ "$is_default_ref" = "true" ] && [ -n "$SA_WRITE" ]; then
+              rw_mode="READ_WRITE"
+            fi
+            ;;
+          read-only)
+            rw_mode="READ_ONLY"
+            ;;
+          read-write)
+            if [ "$is_default_ref" != "true" ]; then
+              skip_or_fail "read-write mode is permitted only on master, main, or merge queue refs"
+            fi
+            rw_mode="READ_WRITE"
+            ;;
+          *)
+            echo "::error::setup-sccache: cache-mode must be auto, read-only, or read-write (got '$CACHE_MODE_INPUT')"
+            exit 1
+            ;;
+        esac
+
+        if [ "$rw_mode" = "READ_WRITE" ]; then
+          sa="$SA_WRITE"
+        else
+          sa="$SA_READ"
+        fi
+        if [ -z "$sa" ]; then
+          skip_or_fail "service account for $rw_mode mode is not configured"
+        fi
+
+        key_prefix="${KEY_PREFIX_INPUT:-repos/${GITHUB_REPO_VAL}}"
+        case "$key_prefix" in
+          *..* | /* | *[![:alnum:]._/-]*)
+            echo "::error::setup-sccache: invalid key-prefix '$key_prefix'"
+            exit 1
+            ;;
+        esac
+
+        {
+          echo "run=true"
+          echo "mode=${rw_mode}"
+          echo "binary=${sccache_bin}"
+          echo "service_account=${sa}"
+          echo "key_prefix=${key_prefix}"
+        } >> "$GITHUB_OUTPUT"
+
+    - name: Authenticate to GCS cache via Workload Identity Federation
+      if: steps.plan.outputs.run == 'true'
+      id: auth
+      uses: google-github-actions/auth@c200f3691d83b41bf9bbd8638997a462592937ed # v2.1.13
+      env:
+        NODE_EXTRA_CA_CERTS: /etc/ssl/certs/ca-certificates.crt
+      with:
+        workload_identity_provider: ${{ inputs.workload-identity-provider }}
+        service_account: ${{ steps.plan.outputs.service_account }}
+        create_credentials_file: true
+        export_environment_variables: true
+
+    - name: Start and verify sccache against GCS
+      id: configure
+      shell: bash
+      env:
+        RUN_ENABLED: ${{ steps.plan.outputs.run }}
+        BUCKET: ${{ inputs.bucket }}
+        RW_MODE: ${{ steps.plan.outputs.mode }}
+        SCCACHE_PATH: ${{ steps.plan.outputs.binary }}
+        KEY_PREFIX: ${{ steps.plan.outputs.key_prefix }}
+        CRED_PATH: ${{ steps.auth.outputs.credentials_file_path }}
+        GRACEFUL: ${{ inputs.graceful }}
+      run: |
+        set -euo pipefail
+        if [ "$RUN_ENABLED" != "true" ]; then
+          echo "enabled=false" >> "$GITHUB_OUTPUT"
+          echo "mode=disabled" >> "$GITHUB_OUTPUT"
+          exit 0
+        fi
+        if [ -z "$CRED_PATH" ] || [ ! -r "$CRED_PATH" ]; then
+          if [ "$GRACEFUL" = "true" ]; then
+            echo "::warning::setup-sccache: credentials file missing; continuing without sccache"
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            echo "mode=disabled" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "::error::setup-sccache: credentials file missing"
+          exit 1
+        fi
+
+        export SCCACHE_GCS_BUCKET="$BUCKET"
+        export SCCACHE_GCS_KEY_PREFIX="$KEY_PREFIX"
+        export SCCACHE_GCS_RW_MODE="$RW_MODE"
+        export SCCACHE_GCS_KEY_PATH="$CRED_PATH"
+        export SCCACHE_IDLE_TIMEOUT="0"
+
+        "$SCCACHE_PATH" --stop-server >/dev/null 2>&1 || true
+        if ! "$SCCACHE_PATH" --start-server || ! "$SCCACHE_PATH" --show-stats; then
+          "$SCCACHE_PATH" --stop-server >/dev/null 2>&1 || true
+          if [ "$GRACEFUL" = "true" ]; then
+            echo "::warning::setup-sccache: sccache server failed to connect to GCS; continuing without sccache"
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            echo "mode=disabled" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "::error::setup-sccache: sccache server failed to connect to GCS"
+          exit 1
+        fi
+
+        {
+          echo "RUSTC_WRAPPER=${SCCACHE_PATH}"
+          echo "SCCACHE_GCS_BUCKET=${BUCKET}"
+          echo "SCCACHE_GCS_KEY_PREFIX=${KEY_PREFIX}"
+          echo "SCCACHE_GCS_RW_MODE=${RW_MODE}"
+          echo "SCCACHE_GCS_KEY_PATH=${CRED_PATH}"
+          echo "SCCACHE_IDLE_TIMEOUT=0"
+          echo "CARGO_INCREMENTAL=0"
+        } >> "$GITHUB_ENV"
+        echo "enabled=true" >> "$GITHUB_OUTPUT"
+        echo "mode=${RW_MODE}" >> "$GITHUB_OUTPUT"
