@@ -85,7 +85,7 @@ on:
         default: ""
     secrets:
       private-git-ssh-key:
-        description: Optional read-only deploy key for `private-git-repo`. Required when `private-git-repo` is set, and ignored on its own.
+        description: Optional read-only deploy key for `private-git-repo`. Must be set together with `private-git-repo`; setting only one fails the run.
         required: false
 
 env:
