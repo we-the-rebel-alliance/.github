@@ -141,6 +141,28 @@ jobs:
 
 The calling job is `tear`; the caller's plain `ci` job adds it to its `needs`.
 
+A repository whose Cargo git dependency lives in a private repository, such as models depending on
+`we-the-rebel-alliance/speech`, also passes `private-git-repo` and the read-only deploy key `private-git-ssh-key`:
+
+```yaml
+jobs:
+  tear:
+    uses: we-the-rebel-alliance/.github/.github/workflows/reusable-tear.yml@master
+    secrets:
+      private-git-ssh-key: ${{ secrets.SPEECH_READ_DEPLOY_KEY }}
+    with:
+      runner: boxd
+      private-git-repo: we-the-rebel-alliance/speech
+```
+
+Both values are optional and both empty by default, so a caller that names neither runs exactly as before. The
+workflow stops before any gate when only one of the two is given, and refuses a `private-git-repo` that does not match
+`^we-the-rebel-alliance/[A-Za-z0-9._-]+$`. The key is written to `${RUNNER_TEMP}` with mode `0600`, offered through
+`GIT_SSH_COMMAND` against the pinned `github.com` ssh-ed25519 host key with `IdentitiesOnly=yes` and
+`StrictHostKeyChecking=yes`, and a global `insteadOf` entry sends that repository's `https` URL to `ssh`. A cleanup
+step runs with `if: always()` and removes the key and known-hosts files and reverts the entry. No gate step, input or
+permission changes, so every check above still runs in full.
+
 ## `reusable-tear-nightly.yml`
 
 Runs non-gating nightly Tear exploration (Decision 0061): discovers every `testId`, runs each test independently via
@@ -168,6 +190,10 @@ jobs:
     with:
       runner: boxd
 ```
+
+`private-git-repo` and the `private-git-ssh-key` secret work on this workflow exactly as on `reusable-tear.yml`, so a
+private Cargo git dependency builds in the nightly exploration too. A caller that names neither runs as before, and the
+nightly runs, budgets and issued reports are unchanged.
 
 ## `reusable-plugin-ci.yml`
 
@@ -335,8 +361,8 @@ bare name. `build` is optional: leave it empty when the files are already in the
 | `reusable-actionlint.yml` | `boxd` or `boxd-public` | none | none |
 | `reusable-repository-check.yml` | `boxd` or `boxd-public` | none | none |
 | `reusable-console-check.yml` | `boxd` or `boxd-public` | none | none |
-| `reusable-tear.yml` | `boxd` or `boxd-public` | none | none |
-| `reusable-tear-nightly.yml` | `boxd` or `boxd-public` | `issues: write` | none |
+| `reusable-tear.yml` | `boxd` or `boxd-public` | none | `private-git-ssh-key`, optional |
+| `reusable-tear-nightly.yml` | `boxd` or `boxd-public` | `issues: write` | `private-git-ssh-key`, optional |
 | `reusable-plugin-ci.yml` | `boxd` or `boxd-public` | none | none |
 | `reusable-plugin-release.yml` | `boxd` or `boxd-public` | `contents: write` | none |
 | `reusable-service-release.yml` | `boxd` or `boxd-public` | `contents: write` | `RELEASE_MINISIGN_KEY`, optional |

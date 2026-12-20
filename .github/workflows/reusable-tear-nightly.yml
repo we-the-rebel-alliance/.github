@@ -5,6 +5,13 @@ name: reusable tear nightly
 # loudly on 0-run starvation, always uploads `target/tear/` artefacts, and on scheduled failure files or comments on
 # a deduplicated GitHub Issue without ever auto-closing issues on green runs.
 #
+# A repository whose Cargo git dependency lives in a private repository, such as models depending on
+# `we-the-rebel-alliance/speech`, passes `private-git-repo` and the read-only deploy key
+# `private-git-ssh-key`. Both are optional and both empty by default, so every other caller runs exactly as
+# before. The key is written to `${RUNNER_TEMP}`, used against the pinned `github.com` host key with nothing
+# else offered, and removed by a cleanup step that also reverts the global `insteadOf` entry. No nightly test,
+# budget, input or permission changes.
+#
 # Call from `tear-nightly.yml` at `@master` (CI-class workflow, protected by `.github`'s required `ci` check):
 #
 #   jobs:
@@ -13,8 +20,11 @@ name: reusable tear nightly
 #         contents: read
 #         issues: write
 #       uses: we-the-rebel-alliance/.github/.github/workflows/reusable-tear-nightly.yml@master
+#       secrets:
+#         private-git-ssh-key: ${{ secrets.SPEECH_READ_DEPLOY_KEY }}
 #       with:
 #         runner: boxd
+#         private-git-repo: we-the-rebel-alliance/speech
 
 on:
   workflow_call:
@@ -68,6 +78,15 @@ on:
         required: false
         type: string
         default: "."
+      private-git-repo:
+        description: Optional private Cargo git dependency, `owner/name`, that Cargo fetches over SSH with `private-git-ssh-key`.
+        required: false
+        type: string
+        default: ""
+    secrets:
+      private-git-ssh-key:
+        description: Optional read-only deploy key for `private-git-repo`. Required when `private-git-repo` is set, and ignored on its own.
+        required: false
 
 env:
   NODE_EXTRA_CA_CERTS: /etc/ssl/certs/ca-certificates.crt
@@ -159,6 +178,36 @@ jobs:
           echo "TEAR_BIN=$bin" >> "$GITHUB_ENV"
           dirname "$bin" >> "$GITHUB_PATH"
           "$bin" --version
+      - name: Configure read-only SSH for a private Cargo git dependency
+        env:
+          PRIVATE_GIT_REPO: ${{ inputs.private-git-repo }}
+          PRIVATE_GIT_SSH_KEY: ${{ secrets.private-git-ssh-key }}
+        run: |
+          set -euo pipefail
+          if [ -z "$PRIVATE_GIT_REPO" ] && [ -z "$PRIVATE_GIT_SSH_KEY" ]; then
+            echo "No private Cargo git dependency: no SSH setup."
+            exit 0
+          fi
+          if [ -z "$PRIVATE_GIT_REPO" ] || [ -z "$PRIVATE_GIT_SSH_KEY" ]; then
+            echo "::error::private-git-repo and the private-git-ssh-key secret must be set together." >&2
+            exit 1
+          fi
+          if ! [[ "$PRIVATE_GIT_REPO" =~ ^we-the-rebel-alliance/[A-Za-z0-9._-]+$ ]]; then
+            echo "::error::private-git-repo must match ^we-the-rebel-alliance/[A-Za-z0-9._-]+\$." >&2
+            exit 1
+          fi
+          key_file="${RUNNER_TEMP}/private-git-ro.key"
+          known_hosts="${RUNNER_TEMP}/private-git-known-hosts"
+          printf '%s\n' "$PRIVATE_GIT_SSH_KEY" > "$key_file"
+          chmod 0600 "$key_file"
+          printf '%s\n' "github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl" > "$known_hosts"
+          chmod 0644 "$known_hosts"
+          echo "PRIVATE_GIT_REPO_NAME=${PRIVATE_GIT_REPO}" >> "$GITHUB_ENV"
+          git config --global url."ssh://git@github.com/${PRIVATE_GIT_REPO}".insteadOf "https://github.com/${PRIVATE_GIT_REPO}"
+          echo "GIT_SSH_COMMAND=ssh -i ${key_file} -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=${known_hosts}" >> "$GITHUB_ENV"
+          # Cargo reaches the private repository through the git CLI, which honours GIT_SSH_COMMAND, rather than
+          # through libgit2, which does not. Only this opt-in path sets it; every other caller is unchanged.
+          echo "CARGO_NET_GIT_FETCH_WITH_CLI=true" >> "$GITHUB_ENV"
       - name: Build harness
         env:
           TEAR_KIND: ${{ inputs.kind }}
@@ -228,3 +277,11 @@ jobs:
             --report "$report" \
             --repo "$REPO" \
             --run-url "$RUN_URL"
+      - name: Remove temporary private git deploy key
+        if: always()
+        run: |
+          set -euo pipefail
+          rm -f "${RUNNER_TEMP}/private-git-ro.key" "${RUNNER_TEMP}/private-git-known-hosts"
+          if [ -n "${PRIVATE_GIT_REPO_NAME:-}" ]; then
+            git config --global --remove-section "url.ssh://git@github.com/${PRIVATE_GIT_REPO_NAME}" || true
+          fi
