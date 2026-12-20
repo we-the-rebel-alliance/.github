@@ -366,3 +366,25 @@ bare name. `build` is optional: leave it empty when the files are already in the
 | `reusable-plugin-ci.yml` | `boxd` or `boxd-public` | none | none |
 | `reusable-plugin-release.yml` | `boxd` or `boxd-public` | `contents: write` | none |
 | `reusable-service-release.yml` | `boxd` or `boxd-public` | `contents: write` | `RELEASE_MINISIGN_KEY`, optional |
+
+## Composite actions
+
+### `setup-sccache`
+
+Configures keyless GCS-backed `sccache` for Rust jobs on `boxd` runners (which pre-bake `/opt/sccache/bin/sccache` in `ci-base` v7+). Pull requests and feature branches authenticate as the read-only service account (`READ_ONLY`); only `master`, `main`, and GitHub Merge Queue refs authenticate as the read-write service account (`READ_WRITE`). Callers must grant `id-token: write` on the job and supply organisation variables (`CI_SCCACHE_BUCKET`, `CI_SCCACHE_WIF_PROVIDER`, `CI_SCCACHE_SA_READ`, `CI_SCCACHE_SA_WRITE`):
+
+```yaml
+jobs:
+  rust:
+    runs-on: boxd
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: we-the-rebel-alliance/.github/.github/actions/setup-sccache@<40-character commit sha>
+        with:
+          bucket: ${{ vars.CI_SCCACHE_BUCKET }}
+          workload-identity-provider: ${{ vars.CI_SCCACHE_WIF_PROVIDER }}
+          service-account-read: ${{ vars.CI_SCCACHE_SA_READ }}
+          service-account-write: ${{ vars.CI_SCCACHE_SA_WRITE }}
+```
