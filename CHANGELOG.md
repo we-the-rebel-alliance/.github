@@ -2,6 +2,19 @@
 
 Every change to the organisation's defaults, newest first.
 
+## 2026-12-20
+
+- Adds optional, least-privilege read-only SSH passthrough to `reusable-tear.yml` and `reusable-tear-nightly.yml`, so a
+  repository with a private Cargo git dependency (models depends on `we-the-rebel-alliance/speech` through
+  `SPEECH_READ_DEPLOY_KEY`, models#1158) builds under Tear without a fork of the gate. A caller passes
+  `private-git-repo` (`owner/name`, validated in bash against `^we-the-rebel-alliance/[A-Za-z0-9._-]+$`) and the
+  `private-git-ssh-key` secret; both default to empty, a caller that names neither is unchanged, and a run that sets
+  only one fails closed. The key is written to `${RUNNER_TEMP}` with mode `0600`, offered through `GIT_SSH_COMMAND`
+  against the pinned `github.com` ssh-ed25519 host key with `IdentitiesOnly=yes` and `StrictHostKeyChecking=yes`, and a
+  global `insteadOf` entry sends that repository's `https` URL to `ssh`. A cleanup step runs with `if: always()` and
+  removes the key and reverts the entry. No gate, permission or `persist-credentials: false` changes.
+  `scripts/check.py` gains `tear_private_git_failures` with tests in `scripts/test_check.py`.
+
 ## 2026-12-14
 
 - Ships Decision 0062 Wave 1 trust-root and white-label updates: rewrites `profile/README.md` for Normal OS (replacing

@@ -446,6 +446,12 @@ def workflow_call_inputs(workflow) -> dict:
     return inputs if isinstance(inputs, dict) else {}
 
 
+def workflow_call_secrets(workflow) -> dict:
+    call = trigger(workflow, "workflow_call")
+    secrets = call.get("secrets") if isinstance(call, dict) else None
+    return secrets if isinstance(secrets, dict) else {}
+
+
 def without_comments(text: str) -> str:
     """The script's lines that run, without a whole-line comment: prose never runs."""
     return "\n".join(line for line in text.splitlines() if not line.lstrip().startswith("#"))
@@ -555,6 +561,156 @@ def plugin_release_failures(workflow) -> list[str]:
     if written != 1:
         found.append(f"SHA256SUMS is written {written} times, not once")
     return found
+
+
+def tear_private_git_failures(workflow) -> list[str]:
+    """The Tear workflows take an optional private Cargo git dependency, and grant nothing beyond it.
+
+    A repository whose Cargo git dependency is private passes `private-git-repo` (`owner/name`) and the read-only
+    deploy key `private-git-ssh-key`. Both are optional and both empty by default, so a caller that names neither
+    runs exactly as before. The key is written to `${RUNNER_TEMP}` with `chmod 0600`, used against the pinned
+    `github.com` host key with nothing else offered, and removed by a step that runs `always()` and also reverts
+    the global `insteadOf` entry. The input reaches a script only through `env:`, never as an expression in a
+    `run:` script, so a value can neither break out of the shell nor name another repository. Nothing here weakens
+    a gate: the checks below also prove that every gate step survives.
+    """
+    found: list[str] = []
+    inputs = workflow_call_inputs(workflow)
+    secrets = workflow_call_secrets(workflow)
+    pr_gate = "prove-command" in inputs or any(
+        "PROVE_COMMAND" in str(step.get("env") or "") for step in steps(workflow)
+    )
+
+    repo = inputs.get("private-git-repo")
+    if not isinstance(repo, dict):
+        found.append("no private-git-repo input")
+    else:
+        if repo.get("required") is not False:
+            found.append("the private-git-repo input is not optional")
+        if repo.get("type") != "string":
+            found.append("the private-git-repo input is not a string")
+        if repo.get("default") != "":
+            found.append("the private-git-repo input does not default to empty")
+        if not str(repo.get("description") or "").strip():
+            found.append("the private-git-repo input has no description")
+
+    key = secrets.get("private-git-ssh-key")
+    if not isinstance(key, dict):
+        found.append("no private-git-ssh-key secret")
+    else:
+        if key.get("required") is not False:
+            found.append("the private-git-ssh-key secret is not optional")
+        if not str(key.get("description") or "").strip():
+            found.append("the private-git-ssh-key secret has no description")
+
+    scripts = run_blocks(workflow)
+
+    # The setup step is the one that writes the key, and it must fail closed when only one of the two is given.
+    setup = [script for script in scripts if "PRIVATE_GIT_SSH_KEY" in script and "private-git-ro.key" in script]
+    if not setup:
+        found.append("no step configures the private git deploy key")
+        return found
+    script = setup[0]
+    if not re.search(r'if \[ -z "\$PRIVATE_GIT_REPO" \] && \[ -z "\$PRIVATE_GIT_SSH_KEY" \]', script):
+        found.append("the setup step does not skip when both private git values are empty")
+    if not re.search(r'if \[ -z "\$PRIVATE_GIT_REPO" \] \|\| \[ -z "\$PRIVATE_GIT_SSH_KEY" \]', script):
+        found.append("the setup step does not fail when only one private git value is set")
+    if "exit 1" not in script:
+        found.append("the setup step does not stop the run")
+    if "^we-the-rebel-alliance/[A-Za-z0-9._-]+$" not in script:
+        found.append("the setup step does not validate private-git-repo against its pinned owner pattern")
+    if 'chmod 0600 "$key_file"' not in script:
+        found.append("the setup step does not restrict the key file to 0600")
+    if "github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl" not in script:
+        found.append("the setup step does not pin the github.com ssh-ed25519 host key")
+    for option in ("IdentitiesOnly=yes", "StrictHostKeyChecking=yes", "UserKnownHostsFile="):
+        if option not in script:
+            found.append(f"the setup step's GIT_SSH_COMMAND omits {option}")
+    if not re.search(r'echo "GIT_SSH_COMMAND=.*" >> "\$GITHUB_ENV"', script):
+        found.append("the setup step does not export GIT_SSH_COMMAND to GITHUB_ENV")
+    if not re.search(r'echo "CARGO_NET_GIT_FETCH_WITH_CLI=true" >> "\$GITHUB_ENV"', script):
+        found.append("the setup step does not make Cargo fetch the private repository with the git CLI")
+    if "insteadOf" not in script or "${PRIVATE_GIT_REPO}" not in script.split("insteadOf", 1)[0]:
+        found.append("the setup step does not map the repository's https URL to ssh")
+
+    # The cleanup removes the key and reverts the mapping whatever the gate's result.
+    cleanup = [
+        step
+        for step in steps(workflow)
+        if isinstance(step.get("run"), str) and "private-git-ro.key" in step["run"] and "rm -f" in step["run"]
+    ]
+    if not cleanup:
+        found.append("no step removes the private git deploy key")
+    else:
+        step = cleanup[0]
+        if str(step.get("if") or "").strip() != "always()":
+            found.append("the cleanup step does not run with if: always()")
+        body = without_comments(step["run"])
+        if "private-git-known-hosts" not in body:
+            found.append("the cleanup step does not remove the known hosts file")
+        if 'git config --global --remove-section "url.ssh://git@github.com/${PRIVATE_GIT_REPO_NAME}"' not in body:
+            found.append("the cleanup step does not revert the global insteadOf entry")
+
+    # The input and the key reach a script through env only, so a value can neither be shell nor another URL.
+    for step in steps(workflow):
+        if not isinstance(step.get("run"), str):
+            continue
+        if re.search(r"\$\{\{\s*(?:inputs\.private-git-repo|secrets\.private-git-ssh-key)\s*\}\}", step["run"]):
+            found.append(f"step {step.get('name')!r} interpolates a private git value into a run script")
+        env = step.get("env") if isinstance(step.get("env"), dict) else {}
+        reads_input = env.get("PRIVATE_GIT_REPO") == "${{ inputs.private-git-repo }}"
+        reads_secret = env.get("PRIVATE_GIT_SSH_KEY") == "${{ secrets.private-git-ssh-key }}"
+        if reads_input != reads_secret:
+            found.append("a step reads the private git input or secret without the other")
+
+    # Every gate survives: the fix adds an optional key, and removes no check. The nightly workflow is
+    # exploration and runs no fmt, clippy or diff check, so its gates are the build and the per-test runs.
+    if pr_gate:
+        for required in (
+            "cargo fmt --manifest-path",
+            "cargo clippy --manifest-path",
+            "cargo build --manifest-path",
+        ):
+            if not any(required in script for script in scripts):
+                found.append(f"no step runs {required}")
+        if not any("clippy" in script and "-- -D warnings" in script for script in scripts):
+            found.append("no step runs clippy with -D warnings")
+        if not any(re.search(r"cargo build\b[^\n]*--locked", script) for script in scripts):
+            found.append("the build step does not run with --locked")
+        if not any(re.search(r"cargo clippy\b[^\n]*--locked", script) for script in scripts):
+            found.append("the clippy step does not run with --locked")
+        if not any("git diff --exit-code" in script for script in scripts):
+            found.append("no step checks git diff --exit-code")
+    else:
+        if not any("cargo build --manifest-path" in script for script in scripts):
+            found.append("no step builds the harness with --locked")
+        if not any("args=(nightly" in script and "--runs" in script for script in scripts):
+            found.append("no step runs the per-test nightly exploration")
+    if not any("--locked" in script for script in scripts):
+        found.append("no step builds with --locked")
+    if not any("--runs" in script for script in scripts):
+        found.append("no step runs a Tear pass with --runs")
+    if not any(str(step.get("if") or "") == "always()" for step in steps(workflow)):
+        found.append("no step runs with if: always()")
+
+    # Least privilege is unchanged.
+    if (workflow.get("permissions") or {}).get("contents") != "read":
+        found.append("the workflow no longer holds contents: read alone")
+    for step in steps(workflow):
+        uses = str(step.get("uses") or "")
+        if uses.startswith("actions/checkout") and (step.get("with") or {}).get("persist-credentials") is not False:
+            found.append(f"a checkout step {uses} persists credentials")
+    return found
+
+
+def check_tear_private_git() -> None:
+    for filename in ("reusable-tear.yml", "reusable-tear-nightly.yml"):
+        where = (WORKFLOWS / filename).relative_to(ROOT)
+        workflow = load_yaml(WORKFLOWS / filename)
+        if not isinstance(workflow, dict):
+            continue
+        for problem in tear_private_git_failures(workflow):
+            fail(f"{where}: {problem}")
 
 
 def check_plugin_release() -> None:
@@ -716,6 +872,7 @@ def main() -> int:
     for filename in REUSABLE_WORKFLOWS:
         check_reusable(filename)
     check_plugin_release()
+    check_tear_private_git()
     check_ca_certificate()
     check_calling_ci()
     check_actionlint_config()

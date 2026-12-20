@@ -175,6 +175,220 @@ class CaCertificate(unittest.TestCase):
         self.assertEqual(check.ca_certificate_failures(workflow), [])
 
 
+class TearPrivateGit(unittest.TestCase):
+    """`private-git-repo` and `private-git-ssh-key` are optional, pinned and cleaned up, and no gate weakens.
+
+    The fixture mirrors `reusable-tear.yml`: the two optional call values, the checkout, the setup step that writes
+    the key and maps the repository's https URL to ssh, the gate, and the cleanup that always runs.
+    """
+
+    INPUT = (
+        "  workflow_call:\n"
+        "    inputs:\n"
+        "      runner:\n"
+        "        required: true\n"
+        "        type: string\n"
+        "      private-git-repo:\n"
+        "        description: A private Cargo git dependency, owner/name.\n"
+        "        required: false\n"
+        "        type: string\n"
+        '        default: ""\n'
+        "    secrets:\n"
+        "      private-git-ssh-key:\n"
+        "        description: A read-only deploy key for private-git-repo.\n"
+        "        required: false\n"
+    )
+
+    SETUP = (
+        "      - name: Configure read-only SSH for a private Cargo git dependency\n"
+        "        env:\n"
+        "          PRIVATE_GIT_REPO: ${{ inputs.private-git-repo }}\n"
+        "          PRIVATE_GIT_SSH_KEY: ${{ secrets.private-git-ssh-key }}\n"
+        "        run: |\n"
+        "          set -euo pipefail\n"
+        '          if [ -z "$PRIVATE_GIT_REPO" ] && [ -z "$PRIVATE_GIT_SSH_KEY" ]; then\n'
+        "            exit 0\n"
+        "          fi\n"
+        '          if [ -z "$PRIVATE_GIT_REPO" ] || [ -z "$PRIVATE_GIT_SSH_KEY" ]; then\n'
+        "            exit 1\n"
+        "          fi\n"
+        '          if ! [[ "$PRIVATE_GIT_REPO" =~ ^we-the-rebel-alliance/[A-Za-z0-9._-]+$ ]]; then\n'
+        "            exit 1\n"
+        "          fi\n"
+        '          key_file="${RUNNER_TEMP}/private-git-ro.key"\n'
+        '          known_hosts="${RUNNER_TEMP}/private-git-known-hosts"\n'
+        "          printf '%s\\n' \"$PRIVATE_GIT_SSH_KEY\" > \"$key_file\"\n"
+        '          chmod 0600 "$key_file"\n'
+        "          printf '%s\\n' \"github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl\" > \"$known_hosts\"\n"
+        '          chmod 0644 "$known_hosts"\n'
+        '          echo "PRIVATE_GIT_REPO_NAME=${PRIVATE_GIT_REPO}" >> "$GITHUB_ENV"\n'
+        '          git config --global url."ssh://git@github.com/${PRIVATE_GIT_REPO}".insteadOf '
+        '"https://github.com/${PRIVATE_GIT_REPO}"\n'
+        '          echo "GIT_SSH_COMMAND=ssh -i ${key_file} -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes '
+        '-o UserKnownHostsFile=${known_hosts}" >> "$GITHUB_ENV"\n'
+        '          echo "CARGO_NET_GIT_FETCH_WITH_CLI=true" >> "$GITHUB_ENV"\n'
+    )
+
+    STEPS = (
+        "      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1\n"
+        "        with:\n"
+        "          persist-credentials: false\n"
+        + SETUP +
+        "      - name: Run pull-request Tear gate\n"
+        "        env:\n"
+        "          PROVE_COMMAND: ./tear/prove.sh\n"
+        "        run: |\n"
+        "          set -euo pipefail\n"
+        '          cargo fmt --manifest-path "$manifest" -- --check\n'
+        '          cargo clippy --manifest-path "$manifest" --locked --all-targets -- -D warnings\n'
+        '          cargo build --manifest-path "$manifest" --locked\n'
+        '          "$TEAR_BIN" test "$TEAR_TARGET" --runs "$SMOKE_RUNS"\n'
+        '          bash -eo pipefail -c "$PROVE_COMMAND"\n'
+        "          git diff --exit-code\n"
+        "      - name: Remove temporary private git deploy key\n"
+        "        if: always()\n"
+        "        run: |\n"
+        "          set -euo pipefail\n"
+        '          rm -f "${RUNNER_TEMP}/private-git-ro.key" "${RUNNER_TEMP}/private-git-known-hosts"\n'
+        '          if [ -n "${PRIVATE_GIT_REPO_NAME:-}" ]; then\n'
+        '            git config --global --remove-section '
+        '"url.ssh://git@github.com/${PRIVATE_GIT_REPO_NAME}" || true\n'
+        "          fi\n"
+    )
+
+    def workflow(self, call: str = None, steps: str = None):
+        return yaml.safe_load(
+            f"on:\n{self.INPUT if call is None else call}"
+            "permissions:\n  contents: read\n"
+            f"jobs:\n  tear:\n    runs-on: ${{{{ inputs.runner }}}}\n    steps:\n"
+            f"{self.STEPS if steps is None else steps}"
+        )
+
+    def problems(self, call: str = None, steps: str = None) -> list[str]:
+        return check.tear_private_git_failures(self.workflow(call, steps))
+
+    def test_the_optional_inputs_with_cleanup_pass(self):
+        self.assertEqual(self.problems(), [])
+
+    def test_a_missing_input_fails(self):
+        call = self.INPUT.split("      private-git-repo:")[0] + "    secrets:" + self.INPUT.split("    secrets:")[1]
+        self.assertNotIn("private-git-repo:", call)
+        self.assertTrue(any("no private-git-repo input" in problem for problem in self.problems(call=call)))
+
+    def test_a_missing_secret_fails(self):
+        call = self.INPUT.split("    secrets:")[0]
+        self.assertTrue(any("no private-git-ssh-key secret" in problem for problem in self.problems(call=call)))
+
+    def test_a_required_input_fails(self):
+        call = self.INPUT.replace(
+            "      private-git-repo:\n"
+            "        description: A private Cargo git dependency, owner/name.\n"
+            "        required: false\n",
+            "      private-git-repo:\n"
+            "        description: A private Cargo git dependency, owner/name.\n"
+            "        required: true\n",
+        )
+        self.assertNotEqual(call, self.INPUT)
+        self.assertTrue(any("not optional" in problem for problem in self.problems(call=call)))
+
+    def test_a_default_that_is_not_empty_fails(self):
+        call = self.INPUT.replace('default: ""', 'default: "we-the-rebel-alliance/speech"')
+        self.assertTrue(any("does not default to empty" in problem for problem in self.problems(call=call)))
+
+    def test_dropping_the_pattern_fails(self):
+        steps = self.STEPS.replace("^we-the-rebel-alliance/[A-Za-z0-9._-]+$", ".*")
+        self.assertTrue(any("pinned owner pattern" in problem for problem in self.problems(steps=steps)))
+
+    def test_dropping_the_fail_closed_branch_fails(self):
+        steps = self.STEPS.replace(
+            '          if [ -z "$PRIVATE_GIT_REPO" ] || [ -z "$PRIVATE_GIT_SSH_KEY" ]; then\n'
+            "            exit 1\n"
+            "          fi\n",
+            "",
+        )
+        self.assertTrue(any("fail when only one" in problem for problem in self.problems(steps=steps)))
+
+    def test_dropping_the_pinned_host_key_fails(self):
+        steps = self.STEPS.replace("AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl", "AAAA")
+        self.assertTrue(any("host key" in problem for problem in self.problems(steps=steps)))
+
+    def test_dropping_a_strict_ssh_option_fails(self):
+        for option in ("IdentitiesOnly=yes", "StrictHostKeyChecking=yes", "UserKnownHostsFile="):
+            steps = self.STEPS.replace(f" -o {option}", "")
+            self.assertTrue(
+                any(option in problem for problem in self.problems(steps=steps)),
+                f"dropping {option} was not caught",
+            )
+
+    def test_dropping_the_cargo_git_cli_switch_fails(self):
+        steps = self.STEPS.replace(
+            '          echo "CARGO_NET_GIT_FETCH_WITH_CLI=true" >> "$GITHUB_ENV"\n',
+            "",
+        )
+        self.assertTrue(any("git CLI" in problem for problem in self.problems(steps=steps)))
+
+    def test_dropping_the_key_mode_fails(self):
+        steps = self.STEPS.replace('          chmod 0600 "$key_file"\n', "")
+        self.assertTrue(any("0600" in problem for problem in self.problems(steps=steps)))
+
+    def test_a_cleanup_that_does_not_always_run_fails(self):
+        steps = self.STEPS.replace(
+            "      - name: Remove temporary private git deploy key\n        if: always()\n",
+            "      - name: Remove temporary private git deploy key\n",
+        )
+        self.assertTrue(any("if: always()" in problem for problem in self.problems(steps=steps)))
+
+    def test_a_cleanup_that_keeps_the_mapping_fails(self):
+        steps = self.STEPS.replace(
+            '            git config --global --remove-section "url.ssh://git@github.com/${PRIVATE_GIT_REPO_NAME}" || true\n',
+            "",
+        )
+        self.assertTrue(any("insteadOf" in problem for problem in self.problems(steps=steps)))
+
+    def test_a_removed_fmt_gate_fails(self):
+        steps = self.STEPS.replace('          cargo fmt --manifest-path "$manifest" -- --check\n', "")
+        self.assertTrue(any("cargo fmt" in problem for problem in self.problems(steps=steps)))
+
+    def test_a_removed_clippy_warnings_gate_fails(self):
+        steps = self.STEPS.replace(" -- -D warnings", "")
+        self.assertTrue(any("-D warnings" in problem for problem in self.problems(steps=steps)))
+
+    def test_a_removed_locked_build_fails(self):
+        steps = self.STEPS.replace('          cargo build --manifest-path "$manifest" --locked\n', "")
+        self.assertTrue(any("--locked" in problem for problem in self.problems(steps=steps)))
+
+    def test_a_removed_diff_gate_fails(self):
+        steps = self.STEPS.replace("          git diff --exit-code\n", "")
+        self.assertTrue(any("git diff --exit-code" in problem for problem in self.problems(steps=steps)))
+
+    def test_an_interpolated_input_fails(self):
+        steps = self.STEPS.replace(
+            '          key_file="${RUNNER_TEMP}/private-git-ro.key"\n',
+            '          echo ${{ inputs.private-git-repo }} > /dev/null\n'
+            '          key_file="${RUNNER_TEMP}/private-git-ro.key"\n',
+        )
+        self.assertTrue(any("interpolates" in problem for problem in self.problems(steps=steps)))
+
+    def test_a_write_permission_fails(self):
+        text = (
+            "on:\n" + self.INPUT +
+            "permissions:\n  contents: write\n"
+            "jobs:\n  tear:\n    runs-on: boxd\n    steps:\n" + self.STEPS
+        )
+        workflow = yaml.safe_load(text)
+        self.assertTrue(any("contents: read" in problem for problem in check.tear_private_git_failures(workflow)))
+
+    def test_a_checkout_that_persists_credentials_fails(self):
+        steps = self.STEPS.replace("          persist-credentials: false\n", "")
+        self.assertTrue(any("persists credentials" in problem for problem in self.problems(steps=steps)))
+
+    def test_the_two_real_workflows_pass(self):
+        for filename in ("reusable-tear.yml", "reusable-tear-nightly.yml"):
+            with self.subTest(workflow=filename):
+                workflow = check.load_yaml(check.WORKFLOWS / filename)
+                self.assertEqual(check.tear_private_git_failures(workflow), [])
+
+
 class Triggers(unittest.TestCase):
     def test_workflow_call_is_found_under_the_boolean_on_key(self):
         workflow = yaml.safe_load(
