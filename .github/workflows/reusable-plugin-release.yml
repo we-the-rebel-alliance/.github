@@ -96,7 +96,12 @@ jobs:
           fi
       - name: Fetch the contract over HTTPS
         run: git config --local url."https://github.com/".insteadOf "ssh://git@github.com/"
-      - run: npm ci --ignore-scripts
+      - name: Prepare repository release inputs
+        if: ${{ hashFiles('scripts/ci-release.mjs') != '' }}
+        env:
+          MESSAGING_MIRROR: ${{ vars.MESSAGING_CI_MIRROR }}
+        run: node scripts/ci-release.mjs
+      - run: npm ci --prefer-offline --ignore-scripts
       - name: The conformance report, from the committed dist/
         run: |
           set -euo pipefail
