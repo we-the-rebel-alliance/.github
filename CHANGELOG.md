@@ -2,6 +2,14 @@
 
 Every change to the organisation's defaults, newest first.
 
+## 2026-12-22
+
+- Adds the shared release control plane `reusable-release.yml` and `scripts/release_protocol.py` for every non-legacy
+  repository: the `beta-v0.0.<patch>` annotated tag and `0.0.<patch>-beta` manifest rule, exact-commit `ci` check,
+  build and publish separation, `release.json`, bare-name `SHA256SUMS`, optional minisign signing in the publish job,
+  and staged draft prerelease publication without `--clobber`. `scripts/check.py` guards the protocol with new tests;
+  the older plugin and service release workflows remain as migration wrappers.
+
 ## 2026-12-20
 
 - Adds optional, least-privilege read-only SSH passthrough to `reusable-tear.yml` and `reusable-tear-nightly.yml`, so a

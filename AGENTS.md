@@ -13,7 +13,7 @@ and where this file is silent, [principles](https://github.com/we-the-rebel-alli
 | `.github/ISSUE_TEMPLATE/` | The three forms, Feature, Bug and Task, and the contact link to the security policy |
 | `.github/workflows/ci.yml` | This repository's own check: the defaults, the docs site, actionlint and the required `ci` aggregate |
 | `.github/workflows/docs.yml` | The Pages build and deploy, held to a push to `master` |
-| `.github/workflows/reusable-*.yml` | The seven reusable `workflow_call` workflows other repositories call |
+| `.github/workflows/reusable-*.yml` | The eleven reusable `workflow_call` workflows other repositories call |
 | `.github/actionlint.yaml` | The four runner labels actionlint knows: `boxd`, `boxd-public`, `boxd-windows` and `boxd-deploy` |
 | `.github/CODEOWNERS` | The reviewer of every file: the `maintainers` team |
 | `profile/README.md` | The organisation's profile page |

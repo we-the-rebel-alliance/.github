@@ -1,6 +1,6 @@
 # The reusable workflows
 
-Ten `workflow_call` workflows in `.github/workflows/`. A repository calls one from its own workflow and names its
+Eleven `workflow_call` workflows in `.github/workflows/`. A repository calls one from its own workflow and names its
 runner. Each workflow pins every external action by 40-character commit SHA, so a caller inherits one reviewed set of
 actions rather than keeping its own copy.
 
@@ -10,7 +10,7 @@ actions rather than keeping its own copy.
   (`reusable-docs.yml`, `reusable-docs-publish.yml`, `reusable-actionlint.yml`, `reusable-plugin-ci.yml`,
   `reusable-repository-check.yml`, `reusable-console-check.yml`, `reusable-tear.yml`, `reusable-tear-nightly.yml`) may be called at `@master` so standards fixes inherit cleanly (`.github` is gated by
   its required `ci` check before merge), or pinned by full 40-character commit SHA. Release-class workflows
-  (`reusable-plugin-release.yml`, `reusable-service-release.yml`) always pin a full 40-character commit SHA.
+  (`reusable-release.yml`, `reusable-plugin-release.yml`, `reusable-service-release.yml`) always pin a full 40-character commit SHA.
 - **Name the runner.** Every workflow takes `runner`, which is `boxd` in a private repository and `boxd-public` in a
   public one. It has no default, so the caller states which one it is.
 - **Grant what the job needs.** A called workflow cannot hold more permission than its caller grants. The docs and CI
@@ -240,6 +240,58 @@ included, and `scripts/check.py` fails one that does not. A caller's `env` never
 workflow that calls one of these needs the setting for the actions of its own jobs, and none for the call itself.
 `reusable-actionlint.yml` and `reusable-docs.yml` carry it too, so a caller inherits it with the job.
 
+## `reusable-release.yml`
+
+The shared release control plane for every non-legacy repository: plugins, services, the platform, apps, tools and
+contracts. A `beta-v0.0.<patch>` annotated tag on a `master` ancestor whose exact commit passed `ci` starts the release.
+The manifest version (`package.json`, `Cargo.toml` or `VERSION`) must be `0.0.<patch>-beta`. The first release is
+`beta-v0.0.0` and every next release is exactly one patch above the highest beta tag; legacy `v*` tags are ignored.
+
+The build job holds `contents: read` and `checks: read`, runs the kind profile's build and gates, writes `release.json`
+and bare-name `SHA256SUMS`, and writes a CycloneDX SBOM for the service, platform, app and tool kinds. The publish job
+runs no repository code, holds `contents: write`, verifies every file and any minisign signature, stages a draft
+prerelease and publishes it once with `--draft=false`. It never uses `--clobber`, and signing happens only in the
+publish job.
+
+```yaml
+name: release
+on:
+  push:
+    tags: ["beta-v0.0.*"]
+
+permissions:
+  contents: read
+
+jobs:
+  release:
+    permissions:
+      contents: write
+      checks: read
+    uses: we-the-rebel-alliance/.github/.github/workflows/reusable-release.yml@<40-character commit sha>
+    with:
+      runner: boxd-public
+      kind: plugin
+    secrets: inherit
+```
+
+A service, platform or app passes its build command, artefact globs and image digests:
+
+```yaml
+      with:
+        runner: boxd
+        kind: service
+        build: npm ci --ignore-scripts && npm run build
+        artifacts: |
+          dist/*.tgz
+          dist/*.json
+        image-digests: |
+          ghcr.io/we-the-rebel-alliance/messaging@sha256:0000000000000000000000000000000000000000000000000000000000000000
+```
+
+The kind is `plugin`, `service`, `platform`, `app`, `tool` or `contract`. `manifest-file` overrides the detected
+version source. `extra-artifact` and `extra-build` add files before `release.json` and the sums are written, and fail on
+a duplicate or reserved bare name. `secrets: inherit` passes the optional `RELEASE_MINISIGN_KEY`.
+
 ## `reusable-plugin-release.yml`
 
 A `v*` tag on a commit of the default branch makes a non-draft GitHub Release from the committed `dist/`: the packed
@@ -364,6 +416,7 @@ bare name. `build` is optional: leave it empty when the files are already in the
 | `reusable-tear.yml` | `boxd` or `boxd-public` | none | `private-git-ssh-key`, optional |
 | `reusable-tear-nightly.yml` | `boxd` or `boxd-public` | `issues: write` | `private-git-ssh-key`, optional |
 | `reusable-plugin-ci.yml` | `boxd` or `boxd-public` | none | none |
+| `reusable-release.yml` | `boxd` or `boxd-public` | `contents: write`, `checks: read` | `RELEASE_MINISIGN_KEY`, optional |
 | `reusable-plugin-release.yml` | `boxd` or `boxd-public` | `contents: write` | none |
 | `reusable-service-release.yml` | `boxd` or `boxd-public` | `contents: write` | `RELEASE_MINISIGN_KEY`, optional |
 

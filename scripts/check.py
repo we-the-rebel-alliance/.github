@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Check the organisation's defaults.
 
-The issue forms, the pull request template, the security policy, the profile, the documentation site and the ten
+The issue forms, the pull request template, the security policy, the profile, the documentation site and the eleven
 reusable workflows that every repository of the organisation uses when it has none of its own.
 Run: python3 scripts/check.py
 """
@@ -18,7 +18,7 @@ ROOT = Path(__file__).resolve().parents[1]
 TEMPLATES = ROOT / ".github" / "ISSUE_TEMPLATE"
 WORKFLOWS = ROOT / ".github" / "workflows"
 
-# The ten reusable workflows, by file name. Each takes the caller's runner and pins every action by commit.
+# The eleven reusable workflows, by file name. Each takes the caller's runner and pins every action by commit.
 REUSABLE_WORKFLOWS = [
     "reusable-actionlint.yml",
     "reusable-console-check.yml",
@@ -26,6 +26,7 @@ REUSABLE_WORKFLOWS = [
     "reusable-docs.yml",
     "reusable-plugin-ci.yml",
     "reusable-plugin-release.yml",
+    "reusable-release.yml",
     "reusable-repository-check.yml",
     "reusable-service-release.yml",
     "reusable-tear-nightly.yml",
@@ -563,6 +564,89 @@ def plugin_release_failures(workflow) -> list[str]:
     return found
 
 
+def release_workflow_failures(workflow) -> list[str]:
+    """The shared release control plane enforces the beta protocol and separates build from publication.
+
+    The protocol gate script validates the annotated tag, the manifest version, the next patch and the default-branch
+    ancestor. The build job checks the exact commit's ci and writes release.json and bare-name SHA256SUMS without
+    holding a signing key or write token. The publish job runs no repository code, verifies the files and publishes
+    one non-draft prerelease from a temporary draft. No --clobber appears.
+    """
+    found: list[str] = []
+    inputs = workflow_call_inputs(workflow)
+    kind = inputs.get("kind")
+    if not isinstance(kind, dict):
+        found.append("no kind input")
+    else:
+        if kind.get("required") is not True:
+            found.append("the kind input is not required")
+        if kind.get("type") != "string":
+            found.append("the kind input is not a string")
+        if not str(kind.get("description") or "").strip():
+            found.append("the kind input has no description")
+    for name in ("manifest-file", "build", "artifacts", "sbom-command", "image-digests", "extra-artifact", "extra-build"):
+        value = inputs.get(name)
+        if not isinstance(value, dict):
+            found.append(f"no {name} input")
+        elif value.get("type") != "string":
+            found.append(f"the {name} input is not a string")
+    key = workflow_call_secrets(workflow).get("RELEASE_MINISIGN_KEY")
+    if not isinstance(key, dict) or key.get("required") is not False:
+        found.append("the RELEASE_MINISIGN_KEY secret is not optional")
+
+    scripts = "\n".join(run_blocks(workflow))
+    if "release_protocol.py" not in scripts or "release_protocol.py\" gate" not in scripts:
+        found.append("no step runs the shared release_protocol.py gate")
+    inline = ""
+    for step in steps(workflow):
+        if isinstance(step.get("run"), str) and "<<'RELEASE_PROTOCOL'" in step["run"]:
+            match = re.search(r"<<'RELEASE_PROTOCOL'\n(.*?)\nRELEASE_PROTOCOL\n", step["run"], flags=re.S)
+            if match:
+                inline = match.group(1)
+            break
+    source = read(ROOT / "scripts" / "release_protocol.py")
+    if not inline:
+        found.append("no inline RELEASE_PROTOCOL script")
+    elif source.strip() and inline.strip() != source.strip():
+        found.append("the inline RELEASE_PROTOCOL script differs from scripts/release_protocol.py")
+    if "commits/$COMMIT/check-runs" not in scripts or 'select(.name == "ci")' not in scripts:
+        found.append("no step checks the exact commit's ci check-run")
+    if "gh release create" not in scripts or "--draft" not in scripts or "--prerelease" not in scripts:
+        found.append("the publish job does not stage a draft prerelease")
+    if "gh release edit" not in scripts or "--draft=false" not in scripts:
+        found.append("the publish job does not publish the staged draft")
+    if "--clobber" in scripts:
+        found.append("a release is rewritten with --clobber")
+
+    jobs = workflow.get("jobs") if isinstance(workflow, dict) else None
+    if not isinstance(jobs, dict):
+        found.append("no jobs")
+        return found
+    build = jobs.get("build")
+    publish = jobs.get("publish")
+    if not isinstance(build, dict) or not isinstance(publish, dict):
+        found.append("no build and publish jobs")
+        return found
+    build_permissions = build.get("permissions") if isinstance(build.get("permissions"), dict) else {}
+    publish_permissions = publish.get("permissions") if isinstance(publish.get("permissions"), dict) else {}
+    if build_permissions.get("contents") != "read":
+        found.append("the build job does not hold contents: read")
+    if build_permissions.get("checks") != "read":
+        found.append("the build job does not hold checks: read")
+    if publish_permissions.get("contents") != "write":
+        found.append("the publish job does not hold contents: write")
+    build_steps = str(build.get("env") or "") + "\n" + "\n".join(str(step.get("run") or "") + str(step.get("env") or "") for step in build.get("steps") or [] if isinstance(step, dict))
+    if "RELEASE_MINISIGN_KEY" in build_steps:
+        found.append("the build job receives the signing key")
+    publish_steps = "\n".join(str(step.get("env") or "") for step in publish.get("steps") or [] if isinstance(step, dict))
+    if "RELEASE_MINISIGN_KEY" not in publish_steps:
+        found.append("the publish job does not handle the optional signing key")
+    concurrency = workflow.get("concurrency") if isinstance(workflow, dict) else None
+    if not isinstance(concurrency, dict) or concurrency.get("group") != "release-${{ github.repository }}" or concurrency.get("cancel-in-progress") is not False:
+        found.append("the workflow does not hold one non-cancelling release lock per repository")
+    return found
+
+
 def tear_private_git_failures(workflow) -> list[str]:
     """The Tear workflows take an optional private Cargo git dependency, and grant nothing beyond it.
 
@@ -872,6 +956,10 @@ def main() -> int:
     for filename in REUSABLE_WORKFLOWS:
         check_reusable(filename)
     check_plugin_release()
+    release = load_yaml(WORKFLOWS / "reusable-release.yml")
+    if isinstance(release, dict):
+        for problem in release_workflow_failures(release):
+            fail(f".github/workflows/reusable-release.yml: {problem}")
     check_tear_private_git()
     check_ca_certificate()
     check_calling_ci()

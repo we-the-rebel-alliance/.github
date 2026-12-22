@@ -6,6 +6,7 @@ Run: python3 -m unittest discover -s scripts -p 'test_*.py'
 
 from __future__ import annotations
 
+import copy
 import sys
 import unittest
 from pathlib import Path
@@ -542,6 +543,41 @@ class PluginRelease(unittest.TestCase):
     def test_the_real_workflow_passes(self):
         workflow = check.load_yaml(check.WORKFLOWS / "reusable-plugin-release.yml")
         self.assertEqual(check.plugin_release_failures(workflow), [])
+
+
+class ReleaseControlPlane(unittest.TestCase):
+    """The shared release control plane enforces the beta line and separates build from publication."""
+
+    def workflow(self):
+        return check.load_yaml(check.WORKFLOWS / "reusable-release.yml")
+
+    def test_the_real_workflow_passes(self):
+        self.assertEqual(check.release_workflow_failures(self.workflow()), [])
+
+    def test_a_workflow_with_clobber_fails(self):
+        workflow = copy.deepcopy(self.workflow())
+        workflow["jobs"]["publish"]["steps"].append({"run": "gh release upload beta-v0.0.0 release/* --clobber"})
+        self.assertTrue(any("--clobber" in problem for problem in check.release_workflow_failures(workflow)))
+
+    def test_a_workflow_without_the_protocol_gate_fails(self):
+        workflow = copy.deepcopy(self.workflow())
+        for step in workflow["jobs"]["build"]["steps"]:
+            if isinstance(step.get("run"), str):
+                step["run"] = step["run"].replace("release_protocol.py", "other.py")
+        self.assertTrue(any("release_protocol.py" in problem for problem in check.release_workflow_failures(workflow)))
+
+    def test_a_build_job_with_write_permission_or_the_signing_key_fails(self):
+        workflow = copy.deepcopy(self.workflow())
+        workflow["jobs"]["build"]["permissions"]["contents"] = "write"
+        self.assertTrue(any("contents: read" in problem for problem in check.release_workflow_failures(workflow)))
+        workflow = copy.deepcopy(self.workflow())
+        workflow["jobs"]["build"]["env"] = {"RELEASE_MINISIGN_KEY": "${{ secrets.RELEASE_MINISIGN_KEY }}"}
+        self.assertTrue(any("signing key" in problem for problem in check.release_workflow_failures(workflow)))
+
+    def test_a_workflow_without_the_repository_lock_fails(self):
+        workflow = copy.deepcopy(self.workflow())
+        workflow["concurrency"]["cancel-in-progress"] = True
+        self.assertTrue(any("non-cancelling" in problem for problem in check.release_workflow_failures(workflow)))
 
 
 if __name__ == "__main__":
