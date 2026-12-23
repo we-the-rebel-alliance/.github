@@ -1,0 +1,143 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/we-the-rebel-alliance/.github/blob/master/scripts/release-contract/receipt.schema.json",
+  "title": "Publication receipt v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "repository",
+    "tag",
+    "version",
+    "commit",
+    "profile",
+    "tag_object",
+    "release",
+    "manifest_sha256",
+    "bundle_digest",
+    "assets",
+    "state",
+    "verified_at",
+    "verifier"
+  ],
+  "properties": {
+    "schema": {
+      "const": "publication-receipt.v1"
+    },
+    "repository": {
+      "type": "string",
+      "pattern": "^(?:[a-z0-9](?:[a-z0-9]|-[a-z0-9])*/(?!\\.+(?![\\s\\S]))[a-z0-9._-]+)(?![\\s\\S])"
+    },
+    "tag": {
+      "type": "string",
+      "pattern": "^(?:beta-v0\\.0\\.(0|[1-9][0-9]*))(?![\\s\\S])"
+    },
+    "version": {
+      "type": "string",
+      "pattern": "^(?:0\\.0\\.(0|[1-9][0-9]*)-beta)(?![\\s\\S])"
+    },
+    "commit": {
+      "type": "string",
+      "pattern": "^(?:[0-9a-f]{40})(?![\\s\\S])"
+    },
+    "profile": {
+      "enum": [
+        "contract",
+        "plugin",
+        "service",
+        "platform",
+        "app",
+        "tool"
+      ]
+    },
+    "tag_object": {
+      "type": "string",
+      "pattern": "^(?:[0-9a-f]{40})(?![\\s\\S])"
+    },
+    "release": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "tag",
+        "draft",
+        "prerelease",
+        "latest"
+      ],
+      "properties": {
+        "id": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "tag": {
+          "type": "string",
+          "pattern": "^(?:beta-v0\\.0\\.(0|[1-9][0-9]*))(?![\\s\\S])"
+        },
+        "draft": {
+          "const": false
+        },
+        "prerelease": {
+          "const": true
+        },
+        "latest": {
+          "const": false
+        }
+      }
+    },
+    "manifest_sha256": {
+      "type": "string",
+      "pattern": "^(?:[0-9a-f]{64})(?![\\s\\S])"
+    },
+    "bundle_digest": {
+      "type": "string",
+      "pattern": "^(?:[0-9a-f]{64})(?![\\s\\S])"
+    },
+    "assets": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "name",
+          "id",
+          "bytes",
+          "sha256"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "pattern": "^(?:[A-Za-z0-9][A-Za-z0-9._+-]*)(?![\\s\\S])"
+          },
+          "id": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "bytes": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "sha256": {
+            "type": "string",
+            "pattern": "^(?:[0-9a-f]{64})(?![\\s\\S])"
+          }
+        }
+      },
+      "minItems": 2
+    },
+    "state": {
+      "enum": [
+        "verified",
+        "quarantined",
+        "retracted"
+      ]
+    },
+    "verified_at": {
+      "type": "string",
+      "pattern": "^(?:[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z)(?![\\s\\S])"
+    },
+    "verifier": {
+      "type": "string",
+      "minLength": 1
+    }
+  }
+}

@@ -546,38 +546,161 @@ class PluginRelease(unittest.TestCase):
 
 
 class ReleaseControlPlane(unittest.TestCase):
-    """The shared release control plane enforces the beta line and separates build from publication."""
+    """The disabled beta workflow is a read-only fail-closed guard with no publishing code or authority."""
 
     def workflow(self):
         return check.load_yaml(check.WORKFLOWS / "reusable-release.yml")
 
+    def call(self, workflow):
+        return workflow.get("on", workflow.get(True))["workflow_call"]
+
     def test_the_real_workflow_passes(self):
         self.assertEqual(check.release_workflow_failures(self.workflow()), [])
 
-    def test_a_workflow_with_clobber_fails(self):
+    def test_the_workflow_has_no_publish_job_and_only_a_guard(self):
+        workflow = self.workflow()
+        self.assertEqual(set(workflow["jobs"]), {"guard"})
+        self.assertNotIn("secrets", self.call(workflow))
+        self.assertEqual(workflow["permissions"], {"contents": "read"})
+        self.assertEqual(workflow["jobs"]["guard"]["permissions"], {"contents": "read"})
+
+    def test_adding_a_publish_job_fails(self):
         workflow = copy.deepcopy(self.workflow())
-        workflow["jobs"]["publish"]["steps"].append({"run": "gh release upload beta-v0.0.0 release/* --clobber"})
-        self.assertTrue(any("--clobber" in problem for problem in check.release_workflow_failures(workflow)))
+        workflow["jobs"]["publish"] = {
+            "runs-on": "${{ inputs.runner }}",
+            "permissions": {"contents": "write"},
+            "steps": [{"run": "gh release create beta-v0.0.0 --draft"}],
+        }
+        problems = check.release_workflow_failures(workflow)
+        self.assertTrue(any("only the read-only guard job" in problem for problem in problems), problems)
+
+    def test_write_permission_or_secret_access_fails(self):
+        workflow = copy.deepcopy(self.workflow())
+        workflow["jobs"]["guard"]["permissions"]["contents"] = "write"
+        self.assertTrue(any("contents: read only" in problem for problem in check.release_workflow_failures(workflow)))
+        workflow = copy.deepcopy(self.workflow())
+        workflow["permissions"]["contents"] = "write"
+        self.assertTrue(any("contents: read only" in problem for problem in check.release_workflow_failures(workflow)))
+        workflow = copy.deepcopy(self.workflow())
+        self.call(workflow)["secrets"] = {"RELEASE_MINISIGN_KEY": {"required": False}}
+        self.assertTrue(any("secrets block" in problem for problem in check.release_workflow_failures(workflow)))
+        workflow = copy.deepcopy(self.workflow())
+        workflow["jobs"]["guard"]["steps"].append(
+            {"run": "echo ${{ secrets.RELEASE_MINISIGN_KEY }}"}
+        )
+        self.assertTrue(any("secret expression" in problem for problem in check.release_workflow_failures(workflow)))
+
+    def test_publishing_cleanup_signing_and_upload_code_is_forbidden(self):
+        for snippet, expected in (
+            ("gh release delete beta-v0.0.0 --yes", "gh release"),
+            ("gh release upload beta-v0.0.0 release/* --clobber", "--clobber"),
+            ("minisign -S -m SHA256SUMS", "minisign"),
+            ("npm ci --ignore-scripts", "npm ci"),
+            ("sha256sum release/* > SHA256SUMS", "sha256sum"),
+        ):
+            with self.subTest(snippet=snippet):
+                workflow = copy.deepcopy(self.workflow())
+                workflow["jobs"]["guard"]["steps"][-1]["run"] += f"\n{snippet}\n"
+                problems = check.release_workflow_failures(workflow)
+                self.assertTrue(any(expected in problem for problem in problems), problems)
+        workflow = copy.deepcopy(self.workflow())
+        workflow["jobs"]["guard"]["steps"].append(
+            {"uses": "actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2"}
+        )
+        problems = check.release_workflow_failures(workflow)
+        self.assertTrue(any("unexpected action" in problem or "upload or download" in problem for problem in problems), problems)
+
+    def test_steps_must_not_follow_the_disabled_publication_gate(self):
+        workflow = copy.deepcopy(self.workflow())
+        workflow["jobs"]["guard"]["steps"].append({"run": "echo after"})
+        problems = check.release_workflow_failures(workflow)
+        self.assertTrue(any("not the last step" in problem for problem in problems), problems)
+        workflow = copy.deepcopy(self.workflow())
+        workflow["jobs"]["guard"]["steps"].insert(-1, {"run": "npm pack"})
+        problems = check.release_workflow_failures(workflow)
+        self.assertTrue(any("unexpected run step" in problem for problem in problems), problems)
+
+    def test_publication_gate_must_be_explicit_and_unconditional(self):
+        workflow = copy.deepcopy(self.workflow())
+        workflow["jobs"]["guard"]["steps"][-1]["if"] = "false"
+        self.assertTrue(any("skipped condition" in problem for problem in check.release_workflow_failures(workflow)))
+        workflow = copy.deepcopy(self.workflow())
+        workflow["jobs"]["guard"]["steps"][-1]["run"] = 'python3 "$RUNNER_TEMP/release_protocol.py" publication || true\n'
+        self.assertTrue(any("bypass" in problem or "publication gate" in problem for problem in check.release_workflow_failures(workflow)))
+        workflow = copy.deepcopy(self.workflow())
+        workflow["jobs"]["guard"]["steps"][-1]["run"] = "true\n"
+        self.assertTrue(any("publication gate" in problem for problem in check.release_workflow_failures(workflow)))
 
     def test_a_workflow_without_the_protocol_gate_fails(self):
         workflow = copy.deepcopy(self.workflow())
-        for step in workflow["jobs"]["build"]["steps"]:
+        for step in workflow["jobs"]["guard"]["steps"]:
             if isinstance(step.get("run"), str):
                 step["run"] = step["run"].replace("release_protocol.py", "other.py")
         self.assertTrue(any("release_protocol.py" in problem for problem in check.release_workflow_failures(workflow)))
-
-    def test_a_build_job_with_write_permission_or_the_signing_key_fails(self):
-        workflow = copy.deepcopy(self.workflow())
-        workflow["jobs"]["build"]["permissions"]["contents"] = "write"
-        self.assertTrue(any("contents: read" in problem for problem in check.release_workflow_failures(workflow)))
-        workflow = copy.deepcopy(self.workflow())
-        workflow["jobs"]["build"]["env"] = {"RELEASE_MINISIGN_KEY": "${{ secrets.RELEASE_MINISIGN_KEY }}"}
-        self.assertTrue(any("signing key" in problem for problem in check.release_workflow_failures(workflow)))
 
     def test_a_workflow_without_the_repository_lock_fails(self):
         workflow = copy.deepcopy(self.workflow())
         workflow["concurrency"]["cancel-in-progress"] = True
         self.assertTrue(any("non-cancelling" in problem for problem in check.release_workflow_failures(workflow)))
+
+    def test_the_inline_validator_must_match_the_shared_script(self):
+        workflow = copy.deepcopy(self.workflow())
+        changed = False
+        for step in workflow["jobs"]["guard"]["steps"]:
+            if isinstance(step.get("run"), str) and "RELEASE_PROTOCOL_CHUNK_" in step["run"]:
+                updated = step["run"].replace("def beta_patch(tag: str) -> int:", "def beta_patch(tag: str) -> int:  # changed")
+                if updated != step["run"]:
+                    step["run"] = updated
+                    changed = True
+                    break
+        self.assertTrue(changed)
+        self.assertTrue(any("differs from scripts/release_protocol.py" in problem for problem in check.release_workflow_failures(workflow)))
+
+    def test_chunks_must_be_ordered_and_reassemble_exactly(self):
+        workflow = copy.deepcopy(self.workflow())
+        steps = workflow["jobs"]["guard"]["steps"]
+        chunk_indices = [
+            index
+            for index, step in enumerate(steps)
+            if isinstance(step.get("run"), str) and "RELEASE_PROTOCOL_CHUNK_" in step["run"]
+        ]
+        steps[chunk_indices[0]], steps[chunk_indices[1]] = steps[chunk_indices[1]], steps[chunk_indices[0]]
+        self.assertTrue(any("out of execution order" in problem for problem in check.release_workflow_failures(workflow)))
+
+    def test_a_missing_truncate_step_fails(self):
+        workflow = copy.deepcopy(self.workflow())
+        steps = workflow["jobs"]["guard"]["steps"]
+        workflow["jobs"]["guard"]["steps"] = [
+            step for step in steps if not (isinstance(step.get("run"), str) and ': > "$RUNNER_TEMP/release_protocol.py"' in step["run"])
+        ]
+        self.assertTrue(any("truncates the release protocol gate file" in problem for problem in check.release_workflow_failures(workflow)))
+
+    def test_an_oversized_validator_chunk_fails(self):
+        workflow = copy.deepcopy(self.workflow())
+        for step in workflow["jobs"]["guard"]["steps"]:
+            if isinstance(step.get("run"), str) and "RELEASE_PROTOCOL_CHUNK_01" in step["run"]:
+                step["run"] = step["run"].replace("\nRELEASE_PROTOCOL_CHUNK_01\n", "\n" + ("#" * 7000) + "\nRELEASE_PROTOCOL_CHUNK_01\n")
+                break
+        problems = check.release_workflow_failures(workflow)
+        self.assertTrue(any("bounded step size" in problem for problem in problems), problems)
+
+    def test_every_validator_chunk_step_is_small(self):
+        workflow = self.workflow()
+        for step in workflow["jobs"]["guard"]["steps"]:
+            if isinstance(step.get("run"), str) and "RELEASE_PROTOCOL_CHUNK_" in step["run"]:
+                self.assertLessEqual(len(step["run"].encode("utf-8")), check.MAX_VALIDATOR_STEP_BYTES)
+                self.assertLessEqual(len(step["run"].encode("utf-8")), 7000)
+
+    def test_the_validator_is_split_into_multiple_chunks(self):
+        workflow = self.workflow()
+        chunks = [
+            step
+            for step in workflow["jobs"]["guard"]["steps"]
+            if isinstance(step.get("run"), str) and "RELEASE_PROTOCOL_CHUNK_" in step["run"]
+        ]
+        self.assertGreater(len(chunks), 1)
+        source = (Path(__file__).resolve().parent / "release_protocol.py").read_text(encoding="utf-8")
+        self.assertEqual(check.release_protocol_embedding(workflow, source), [])
 
 
 if __name__ == "__main__":

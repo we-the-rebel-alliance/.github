@@ -8,6 +8,7 @@ Run: python3 scripts/check.py
 
 from __future__ import annotations
 
+import json
 import re
 import sys
 from pathlib import Path
@@ -564,16 +565,101 @@ def plugin_release_failures(workflow) -> list[str]:
     return found
 
 
-def release_workflow_failures(workflow) -> list[str]:
-    """The shared release control plane enforces the beta protocol and separates build from publication.
+MAX_VALIDATOR_STEP_BYTES = 6500
 
-    The protocol gate script validates the annotated tag, the manifest version, the next patch and the default-branch
-    ancestor. The build job checks the exact commit's ci and writes release.json and bare-name SHA256SUMS without
-    holding a signing key or write token. The publish job runs no repository code, verifies the files and publishes
-    one non-draft prerelease from a temporary draft. No --clobber appears.
+
+def release_protocol_embedding(workflow, source: str) -> list[str]:
+    """The validator is split into bounded, ordered append steps with exact reassembly and no oversize heredoc.
+
+    actionlint's shellcheck path hangs when one run step holds a very large heredoc, and GitHub caps a run step at
+    21,000 characters. Each chunk step is a short quoted heredoc appended to a trusted RUNNER_TEMP file after one
+    truncate step. The chunks must reassemble byte for byte into scripts/release_protocol.py and every chunk run block
+    must remain below MAX_VALIDATOR_STEP_BYTES.
+    """
+    found: list[str] = []
+    jobs = workflow.get("jobs") if isinstance(workflow, dict) else None
+    if not isinstance(jobs, dict):
+        return ["no jobs for the release protocol embedding"]
+    guard = jobs.get("guard")
+    if not isinstance(guard, dict):
+        return ["no guard job for the release protocol embedding"]
+    step_list = [step for step in guard.get("steps") or [] if isinstance(step, dict)]
+    truncate_index: int | None = None
+    chunks: list[tuple[int, int, str]] = []
+    for index, step in enumerate(step_list):
+        run = step.get("run")
+        if not isinstance(run, str):
+            continue
+        if ': > "$RUNNER_TEMP/release_protocol.py"' in run:
+            if truncate_index is not None:
+                found.append("the release protocol gate file is truncated more than once")
+            truncate_index = index
+            if len(run.encode("utf-8")) > MAX_VALIDATOR_STEP_BYTES:
+                found.append("the release protocol truncate step exceeds the bounded step size")
+        if 'cat >> "$RUNNER_TEMP/release_protocol.py"' in run:
+            if not run.startswith("set -euo pipefail\n"):
+                found.append("a release protocol chunk step does not start with set -euo pipefail")
+            body = run[len("set -euo pipefail\n") :] if run.startswith("set -euo pipefail\n") else run
+            match = re.fullmatch(
+                r"cat >> \"\$RUNNER_TEMP/release_protocol\.py\" <<'RELEASE_PROTOCOL_CHUNK_([0-9]{2})'\n"
+                r"(.*?)\nRELEASE_PROTOCOL_CHUNK_\1\n?",
+                body,
+                flags=re.S,
+            )
+            if match is None:
+                found.append("a release protocol chunk step is not a bounded append heredoc")
+                continue
+            number = int(match.group(1))
+            if len(run.encode("utf-8")) > MAX_VALIDATOR_STEP_BYTES:
+                found.append(f"release protocol chunk {number} exceeds the bounded step size")
+            chunks.append((index, number, match.group(2)))
+    if truncate_index is None:
+        found.append("no step truncates the release protocol gate file")
+    if not chunks:
+        found.append("no RELEASE_PROTOCOL chunks")
+        return found
+    if len(chunks) < 2:
+        found.append("the release protocol validator is not split into bounded chunks")
+    if truncate_index is not None and chunks[0][0] <= truncate_index:
+        found.append("release protocol truncation does not run before the chunks")
+    indexes = [index for index, _, _ in chunks]
+    if indexes != sorted(indexes):
+        found.append("release protocol chunks are out of execution order")
+    numbers = [number for _, number, _ in chunks]
+    if any(later <= earlier for earlier, later in zip(numbers, numbers[1:])):
+        found.append("release protocol chunks are out of execution order")
+    if numbers != list(range(1, len(chunks) + 1)):
+        found.append("release protocol chunks are not contiguous and ordered from 1")
+    gate_index = next(
+        (
+            index
+            for index, step in enumerate(step_list)
+            if isinstance(step.get("run"), str) and 'release_protocol.py" gate' in step["run"]
+        ),
+        None,
+    )
+    if gate_index is not None and any(index >= gate_index for index in indexes):
+        found.append("a release protocol chunk runs after the gate consumes it")
+    if numbers == list(range(1, len(chunks) + 1)) and source:
+        reassembled = "\n".join(content for _, _, content in chunks) + "\n"
+        if reassembled != source:
+            found.append("the embedded RELEASE_PROTOCOL script differs from scripts/release_protocol.py")
+    return found
+
+
+def release_workflow_failures(workflow) -> list[str]:
+    """The beta publication workflow is a read-only, fail-closed guard with no publishing code.
+
+    The single guard job embeds the shared validator, checks the beta protocol and then explicitly fails at the
+    publication gate. There is no publish job, write scope, secret access, signing, draft creation, cleanup, deletion
+    or artifact upload/download. Nothing may run after the publication gate or hold elevated authority.
     """
     found: list[str] = []
     inputs = workflow_call_inputs(workflow)
+    expected_inputs = {"runner", "kind", "manifest-file"}
+    unexpected_inputs = sorted(set(inputs) - expected_inputs)
+    if unexpected_inputs:
+        found.append(f"unexpected workflow inputs {unexpected_inputs!r}")
     kind = inputs.get("kind")
     if not isinstance(kind, dict):
         found.append("no kind input")
@@ -584,63 +670,130 @@ def release_workflow_failures(workflow) -> list[str]:
             found.append("the kind input is not a string")
         if not str(kind.get("description") or "").strip():
             found.append("the kind input has no description")
-    for name in ("manifest-file", "build", "artifacts", "sbom-command", "image-digests", "extra-artifact", "extra-build"):
-        value = inputs.get(name)
-        if not isinstance(value, dict):
-            found.append(f"no {name} input")
-        elif value.get("type") != "string":
-            found.append(f"the {name} input is not a string")
-    key = workflow_call_secrets(workflow).get("RELEASE_MINISIGN_KEY")
-    if not isinstance(key, dict) or key.get("required") is not False:
-        found.append("the RELEASE_MINISIGN_KEY secret is not optional")
+    manifest_file = inputs.get("manifest-file")
+    if not isinstance(manifest_file, dict):
+        found.append("no manifest-file input")
+    else:
+        if manifest_file.get("required") is not False:
+            found.append("the manifest-file input is not optional")
+        if manifest_file.get("type") != "string":
+            found.append("the manifest-file input is not a string")
+    call = trigger(workflow, "workflow_call")
+    if isinstance(call, dict) and "secrets" in call:
+        found.append("the workflow_call declares a secrets block")
+    if workflow_call_secrets(workflow):
+        found.append("the workflow declares secrets")
+    if "${{ secrets." in yaml.safe_dump(workflow, sort_keys=True):
+        found.append("the workflow references a secret expression")
 
-    scripts = "\n".join(run_blocks(workflow))
-    if "release_protocol.py" not in scripts or "release_protocol.py\" gate" not in scripts:
-        found.append("no step runs the shared release_protocol.py gate")
-    inline = ""
-    for step in steps(workflow):
-        if isinstance(step.get("run"), str) and "<<'RELEASE_PROTOCOL'" in step["run"]:
-            match = re.search(r"<<'RELEASE_PROTOCOL'\n(.*?)\nRELEASE_PROTOCOL\n", step["run"], flags=re.S)
-            if match:
-                inline = match.group(1)
-            break
-    source = read(ROOT / "scripts" / "release_protocol.py")
-    if not inline:
-        found.append("no inline RELEASE_PROTOCOL script")
-    elif source.strip() and inline.strip() != source.strip():
-        found.append("the inline RELEASE_PROTOCOL script differs from scripts/release_protocol.py")
-    if "commits/$COMMIT/check-runs" not in scripts or 'select(.name == "ci")' not in scripts:
-        found.append("no step checks the exact commit's ci check-run")
-    if "gh release create" not in scripts or "--draft" not in scripts or "--prerelease" not in scripts:
-        found.append("the publish job does not stage a draft prerelease")
-    if "gh release edit" not in scripts or "--draft=false" not in scripts:
-        found.append("the publish job does not publish the staged draft")
-    if "--clobber" in scripts:
-        found.append("a release is rewritten with --clobber")
-
+    permissions = workflow.get("permissions") if isinstance(workflow, dict) else None
+    if not isinstance(permissions, dict) or permissions.get("contents") != "read" or any(
+        value != "read" for value in permissions.values()
+    ):
+        found.append("the workflow permissions are not contents: read only")
     jobs = workflow.get("jobs") if isinstance(workflow, dict) else None
     if not isinstance(jobs, dict):
         found.append("no jobs")
         return found
-    build = jobs.get("build")
-    publish = jobs.get("publish")
-    if not isinstance(build, dict) or not isinstance(publish, dict):
-        found.append("no build and publish jobs")
+    if set(jobs) != {"guard"}:
+        found.append("the workflow must contain only the read-only guard job and no publish job")
+    guard = jobs.get("guard")
+    if not isinstance(guard, dict):
+        found.append("no guard job")
         return found
-    build_permissions = build.get("permissions") if isinstance(build.get("permissions"), dict) else {}
-    publish_permissions = publish.get("permissions") if isinstance(publish.get("permissions"), dict) else {}
-    if build_permissions.get("contents") != "read":
-        found.append("the build job does not hold contents: read")
-    if build_permissions.get("checks") != "read":
-        found.append("the build job does not hold checks: read")
-    if publish_permissions.get("contents") != "write":
-        found.append("the publish job does not hold contents: write")
-    build_steps = str(build.get("env") or "") + "\n" + "\n".join(str(step.get("run") or "") + str(step.get("env") or "") for step in build.get("steps") or [] if isinstance(step, dict))
-    if "RELEASE_MINISIGN_KEY" in build_steps:
-        found.append("the build job receives the signing key")
-    publish_steps = "\n".join(str(step.get("env") or "") for step in publish.get("steps") or [] if isinstance(step, dict))
-    if "RELEASE_MINISIGN_KEY" not in publish_steps:
-        found.append("the publish job does not handle the optional signing key")
+    if guard.get("runs-on") != "${{ inputs.runner }}":
+        found.append("the guard job does not run on the declared runner input")
+    guard_permissions = guard.get("permissions") if isinstance(guard.get("permissions"), dict) else None
+    if not isinstance(guard_permissions, dict) or guard_permissions.get("contents") != "read" or any(
+        value != "read" for value in guard_permissions.values()
+    ):
+        found.append("the guard job permissions are not contents: read only")
+
+    found.extend(release_protocol_embedding(workflow, read(ROOT / "scripts" / "release_protocol.py")))
+    step_list = [step for step in guard.get("steps") or [] if isinstance(step, dict)]
+    gate_index = next(
+        (
+            index
+            for index, step in enumerate(step_list)
+            if isinstance(step.get("run"), str) and 'release_protocol.py" gate' in step["run"]
+        ),
+        None,
+    )
+    publication_index = next(
+        (
+            index
+            for index, step in enumerate(step_list)
+            if isinstance(step.get("run"), str) and 'release_protocol.py" publication' in step["run"]
+        ),
+        None,
+    )
+    if gate_index is None:
+        found.append("no step runs the shared release_protocol.py gate")
+    if publication_index is None:
+        found.append("no step runs the shared release_protocol.py publication gate")
+    elif publication_index != len(step_list) - 1:
+        found.append("the disabled publication gate is not the last step")
+    if gate_index is not None and publication_index is not None and gate_index >= publication_index:
+        found.append("the release protocol gate does not run before the disabled publication gate")
+
+    non_validator_scripts: list[str] = []
+    for index, step in enumerate(step_list):
+        run = step.get("run")
+        uses = str(step.get("uses") or "")
+        if uses and not uses.startswith("actions/checkout@"):
+            found.append(f"step {index} uses unexpected action {uses!r}")
+        condition = str(step.get("if") or "").strip().lower()
+        if condition in ("false", "${{ false }}"):
+            found.append(f"step {index} relies on a skipped condition instead of failing closed")
+        if step.get("continue-on-error") is True:
+            found.append(f"step {index} continues on error")
+        if not isinstance(run, str):
+            if index != publication_index and not uses:
+                found.append(f"unexpected step {index} in the disabled guard")
+            continue
+        if isinstance(run, str) and (
+            'RELEASE_PROTOCOL_CHUNK_' in run or ': > "$RUNNER_TEMP/release_protocol.py"' in run
+        ):
+            continue
+        non_validator_scripts.append(without_comments(run))
+        if index == publication_index:
+            if 'release_protocol.py" publication' not in run:
+                found.append("the disabled publication step does not call the shared publication gate")
+            if "|| true" in run or "|| :" in run:
+                found.append("the disabled publication step can be bypassed")
+        elif isinstance(run, str) and 'release_protocol.py" gate' in run:
+            if gate_index != index:
+                found.append("unexpected duplicate release protocol gate step")
+        else:
+            found.append(f"unexpected run step {index} before the disabled publication gate")
+    scripts = "\n".join(non_validator_scripts)
+    if "release_protocol.py\" publication" not in scripts:
+        found.append("no step runs the shared release_protocol.py publication gate")
+    forbidden = (
+        "gh release",
+        "release delete",
+        "release upload",
+        "--clobber",
+        "minisign",
+        "RELEASE_MINISIGN",
+        "--draft",
+        "--prerelease",
+        "upload-artifact",
+        "download-artifact",
+        "gh api",
+        "npm ci",
+        "npm pack",
+        "plugin-kit",
+        "sha256sum",
+    )
+    for token in forbidden:
+        if token in scripts:
+            found.append(f"the disabled workflow retains publishing code token {token!r}")
+    if any(
+        str(step.get("uses", "")).startswith(("actions/upload-artifact", "actions/download-artifact"))
+        for step in step_list
+    ):
+        found.append("the disabled workflow retains artifact upload or download")
     concurrency = workflow.get("concurrency") if isinstance(workflow, dict) else None
     if not isinstance(concurrency, dict) or concurrency.get("group") != "release-${{ github.repository }}" or concurrency.get("cancel-in-progress") is not False:
         found.append("the workflow does not hold one non-cancelling release lock per repository")
@@ -890,6 +1043,50 @@ def check_docs() -> None:
             fail(f"docs/reference/reusable-workflows.md: no caller example for {filename}")
 
 
+def check_release_contract() -> None:
+    """The closed schemas and positive/negative vectors are present, public and syntactically valid."""
+    contract = ROOT / "scripts" / "release-contract"
+    schemas = (
+        "release.schema.json",
+        "profile.schema.json",
+        "inventory.schema.json",
+        "staged-dependency.schema.json",
+        "bundle.schema.json",
+        "receipt.schema.json",
+        "ledger.schema.json",
+    )
+    for filename in schemas:
+        path = contract / filename
+        text = read(path)
+        if not text:
+            continue
+        try:
+            document = json.loads(text)
+        except json.JSONDecodeError as error:
+            fail(f"{path.relative_to(ROOT)} is not valid JSON: {error}")
+            continue
+        if not isinstance(document, dict):
+            fail(f"{path.relative_to(ROOT)} is not a JSON object")
+        elif document.get("additionalProperties") is not False:
+            fail(f"{path.relative_to(ROOT)} is not closed with additionalProperties false")
+    for filename in ("positive.json", "negative.json"):
+        path = contract / "vectors" / filename
+        text = read(path)
+        if not text:
+            continue
+        try:
+            document = json.loads(text)
+        except json.JSONDecodeError as error:
+            fail(f"{path.relative_to(ROOT)} is not valid JSON: {error}")
+            continue
+        if not isinstance(document, dict) or document.get("schema") != "release-vectors.v1":
+            fail(f"{path.relative_to(ROOT)} is not a release-vectors.v1 corpus")
+            continue
+        cases = document.get("cases")
+        if not isinstance(cases, list) or not cases:
+            fail(f"{path.relative_to(ROOT)} has no cases")
+
+
 def check_repository_files() -> None:
     """The public repository's own files, and the licence the README links."""
     readme = read(ROOT / "README.md")
@@ -965,6 +1162,7 @@ def main() -> int:
     check_calling_ci()
     check_actionlint_config()
     check_docs()
+    check_release_contract()
     check_repository_files()
 
     security = read(ROOT / "SECURITY.md")

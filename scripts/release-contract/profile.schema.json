@@ -1,0 +1,161 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/we-the-rebel-alliance/.github/blob/master/scripts/release-contract/profile.schema.json",
+  "title": "Release profile policy v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "profile",
+    "required_roles",
+    "per_target_required",
+    "per_target_any",
+    "requires_sbom",
+    "requires_conformance",
+    "allows_images",
+    "conformance_name",
+    "required_checks"
+  ],
+  "properties": {
+    "schema": {
+      "const": "release-profile.v1"
+    },
+    "profile": {
+      "enum": [
+        "contract",
+        "plugin",
+        "service",
+        "platform",
+        "app",
+        "tool"
+      ]
+    },
+    "required_roles": {
+      "type": "array",
+      "items": {
+        "enum": [
+          "payload",
+          "schema",
+          "vectors",
+          "acceptance",
+          "rejection",
+          "tarball",
+          "module",
+          "conformance",
+          "coverage",
+          "evaluation",
+          "native",
+          "provenance",
+          "sbom",
+          "binary",
+          "installer",
+          "signature",
+          "package",
+          "compatibility",
+          "generator"
+        ]
+      }
+    },
+    "per_target_required": {
+      "type": "array",
+      "items": {
+        "enum": [
+          "payload",
+          "schema",
+          "vectors",
+          "acceptance",
+          "rejection",
+          "tarball",
+          "module",
+          "conformance",
+          "coverage",
+          "evaluation",
+          "native",
+          "provenance",
+          "sbom",
+          "binary",
+          "installer",
+          "signature",
+          "package",
+          "compatibility",
+          "generator"
+        ]
+      }
+    },
+    "per_target_any": {
+      "type": "array",
+      "items": {
+        "type": "array",
+        "items": {
+          "enum": [
+            "payload",
+            "schema",
+            "vectors",
+            "acceptance",
+            "rejection",
+            "tarball",
+            "module",
+            "conformance",
+            "coverage",
+            "evaluation",
+            "native",
+            "provenance",
+            "sbom",
+            "binary",
+            "installer",
+            "signature",
+            "package",
+            "compatibility",
+            "generator",
+            "image"
+          ]
+        }
+      }
+    },
+    "requires_sbom": {
+      "type": "boolean"
+    },
+    "requires_conformance": {
+      "type": "boolean"
+    },
+    "allows_images": {
+      "type": "boolean"
+    },
+    "conformance_name": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "required_checks": {
+      "type": "array",
+      "items": {
+        "enum": [
+          "ci",
+          "consumer-acceptance",
+          "consumer-rejection",
+          "packed-exports",
+          "plugin-conformance",
+          "plugin-install",
+          "template-generator",
+          "api-wire",
+          "migration",
+          "config",
+          "health",
+          "upgrade",
+          "rollback",
+          "compatibility-matrix",
+          "host-engine-sdk-pins",
+          "install",
+          "optional-service-degradation",
+          "host-matrix",
+          "install-smoke",
+          "update-smoke",
+          "usage",
+          "clean-install-run"
+        ]
+      },
+      "minItems": 1
+    }
+  }
+}

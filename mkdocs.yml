@@ -98,6 +98,7 @@ nav:
   - Home: index.md
   - Reference:
       - Contract: reference/contract.md
+      - Release contract: reference/release-contract.md
       - Reusable workflows: reference/reusable-workflows.md
   - Development:
       - CI: development/ci.md

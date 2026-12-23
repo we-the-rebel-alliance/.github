@@ -1,0 +1,151 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/we-the-rebel-alliance/.github/blob/master/scripts/release-contract/ledger.schema.json",
+  "title": "Durable beta release ledger v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "repository",
+    "entries",
+    "discarded_attempts"
+  ],
+  "properties": {
+    "schema": {
+      "const": "release-ledger.v1"
+    },
+    "repository": {
+      "type": "string",
+      "pattern": "^(?:[a-z0-9](?:[a-z0-9]|-[a-z0-9])*/(?!\\.+(?![\\s\\S]))[a-z0-9._-]+)(?![\\s\\S])"
+    },
+    "entries": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "patch",
+          "tag",
+          "version",
+          "commit",
+          "tag_object",
+          "bundle_digest",
+          "state",
+          "release_id",
+          "evidence"
+        ],
+        "properties": {
+          "patch": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "tag": {
+            "type": "string",
+            "pattern": "^(?:beta-v0\\.0\\.(0|[1-9][0-9]*))(?![\\s\\S])"
+          },
+          "version": {
+            "type": "string",
+            "pattern": "^(?:0\\.0\\.(0|[1-9][0-9]*)-beta)(?![\\s\\S])"
+          },
+          "commit": {
+            "type": "string",
+            "pattern": "^(?:[0-9a-f]{40})(?![\\s\\S])"
+          },
+          "tag_object": {
+            "type": "string",
+            "pattern": "^(?:[0-9a-f]{40})(?![\\s\\S])"
+          },
+          "bundle_digest": {
+            "type": "string",
+            "pattern": "^(?:[0-9a-f]{64})(?![\\s\\S])"
+          },
+          "state": {
+            "enum": [
+              "tagged",
+              "staged",
+              "published",
+              "verified",
+              "quarantined",
+              "abandoned"
+            ]
+          },
+          "release_id": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 1
+          },
+          "evidence": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "approval_digest",
+              "publication_receipt_digest",
+              "verification_digest"
+            ],
+            "properties": {
+              "approval_digest": {
+                "type": "string",
+                "pattern": "^(?:[0-9a-f]{64})(?![\\s\\S])"
+              },
+              "publication_receipt_digest": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "pattern": "^(?:[0-9a-f]{64})(?![\\s\\S])"
+              },
+              "verification_digest": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "pattern": "^(?:[0-9a-f]{64})(?![\\s\\S])"
+              }
+            }
+          }
+        }
+      }
+    },
+    "discarded_attempts": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "commit",
+          "stage",
+          "outcome",
+          "reason"
+        ],
+        "properties": {
+          "commit": {
+            "type": "string",
+            "pattern": "^(?:[0-9a-f]{40})(?![\\s\\S])"
+          },
+          "stage": {
+            "enum": [
+              "prepared",
+              "built",
+              "evaluated",
+              "sealed",
+              "approved"
+            ]
+          },
+          "outcome": {
+            "enum": [
+              "failed",
+              "cancelled",
+              "rejected"
+            ]
+          },
+          "reason": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      }
+    }
+  }
+}
