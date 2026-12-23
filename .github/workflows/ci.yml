@@ -44,6 +44,20 @@ jobs:
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: "24"
+      - name: Install the pinned minisign requirement for the seal tests
+        env:
+          MINISIGN_DEB_SHA256: 854c5f9dddaa99a02915f8cacd41e03442cb6cda25f7bbc53c0a3d297bcd064f
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/minisign-install"
+          mkdir -p "$work"
+          curl -fsSL --retry 5 --retry-delay 5 --retry-all-errors --connect-timeout 20 \
+            -o "$work/minisign.deb" \
+            "https://archive.ubuntu.com/ubuntu/pool/universe/m/minisign/minisign_0.11-1_amd64.deb"
+          echo "${MINISIGN_DEB_SHA256}  ${work}/minisign.deb" | sha256sum --check --quiet
+          dpkg-deb -x "$work/minisign.deb" "$work/root"
+          "$work/root/usr/bin/minisign" -v | head -n 1 | grep -qx 'minisign 0.11'
+          echo "$work/root/usr/bin" >> "$GITHUB_PATH"
       - name: The checks' own tests, including the computed console theme
         env:
           CHECK_CONSOLE_BROWSER: "1"

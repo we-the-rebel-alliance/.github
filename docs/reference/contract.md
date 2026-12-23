@@ -12,8 +12,7 @@ What `we-the-rebel-alliance/.github` is for, and where its concerns end, so two 
 - **Publishes:** no release and no package. GitHub serves the issue forms, the pull request template and the security
   policy as the defaults for every repository of the organisation that has none of its own. The eleven reusable workflows
   in `.github/workflows/` cover docs, docs publish, actionlint, repository standards, brick console conformance, Tear PR
-  and nightly verification, plugin CI, plugin release and service release, alongside the canonical console schema and
-  `tokens@1` stylesheet under `scripts/console-contract/`.
+  and nightly verification, plugin CI, plugin release and service release, alongside the canonical console schema and `tokens@1` stylesheet under `scripts/console-contract/`.
 - **Consumes:** nothing. The check reads the files here with Python and PyYAML, pinned in
   [`requirements.txt`](https://github.com/we-the-rebel-alliance/.github/blob/master/requirements.txt). The reusable
   workflows use the actions they pin by commit and the organisation's runners, named by the caller.
@@ -37,8 +36,9 @@ The runner is `boxd` in a private repository and `boxd-public` in a public one. 
 is pinned by a 40-character commit SHA with a version comment, and `actionlint` checks that in this repository's own
 `ci`. The caller examples are [on the reusable workflows page](../reference/reusable-workflows.md). The closed
 schemas, beta grammar, profile requirements, inventory interface and immutable ledger rules for the shared release
-workflow are on [the release contract page](../reference/release-contract.md). Publication stays disabled until the
-separate `#31` to `#34` gates are complete.
+workflow are on [the release contract page](../reference/release-contract.md), and the pre-tag staging adapter is on
+[sealing a beta candidate](../reference/release-sealing.md). Publication stays disabled until the separate `#31` to
+`#34` gates are complete.
 
 ## What this repository never holds
 

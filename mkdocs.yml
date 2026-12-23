@@ -99,6 +99,7 @@ nav:
   - Reference:
       - Contract: reference/contract.md
       - Release contract: reference/release-contract.md
+      - Sealing a beta candidate: reference/release-sealing.md
       - Reusable workflows: reference/reusable-workflows.md
   - Development:
       - CI: development/ci.md

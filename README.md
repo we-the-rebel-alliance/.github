@@ -103,7 +103,7 @@ python3 -m venv .venv
 - [The repository style](https://github.com/we-the-rebel-alliance/principles/blob/master/how-we-work/repository-style.md)
   says how a repository reads, and [CI](https://github.com/we-the-rebel-alliance/principles/blob/master/how-we-work/ci.md)
   says where every check runs.
-- [The reusable workflows](docs/reference/reusable-workflows.md) has a caller example for each of the ten, and
+- [The reusable workflows](docs/reference/reusable-workflows.md) has a caller example for each of the eleven, and
   [the contract](docs/reference/contract.md) says what this repository is for.
 - [The security policy](SECURITY.md) and [the pull request template](pull_request_template.md) live here.
 
