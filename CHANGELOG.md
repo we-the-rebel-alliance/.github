@@ -2,6 +2,17 @@
 
 Every change to the organisation's defaults, newest first.
 
+## 2026-12-23
+
+- Adds `scripts/release_authority.py` to check the operator, approval window, annotated tag, workflow identities
+  and required checks on the approved commit. It verifies the current candidate seal, family attestation and upstream
+  receipts at approval and promotion. The read-only evidence command distinguishes the reusable workflow from its
+  caller. The gate captures each branch job's identity while its token is fresh, then checks the signed record
+  against the completed attempt. A separate policy identifies the build workflow and the active publishing job.
+  The latter needs fresh OIDC proof for the current attempt, runner, actor, environment and pinned callee.
+  Resume checks the original approval against the ledger before accepting a new decision.
+  The shared workflow still refuses publication while protected storage and operator checks are pending.
+
 ## 2026-12-22
 
 - Adds `scripts/release_seal.py`, `scripts/test_release_seal.py`, an uninstalled safe example at

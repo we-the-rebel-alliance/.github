@@ -100,6 +100,7 @@ nav:
       - Contract: reference/contract.md
       - Release contract: reference/release-contract.md
       - Sealing a beta candidate: reference/release-sealing.md
+      - Release authority: reference/release-authority.md
       - Reusable workflows: reference/reusable-workflows.md
   - Development:
       - CI: development/ci.md

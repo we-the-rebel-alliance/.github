@@ -19,6 +19,7 @@ and where this file is silent, [principles](https://github.com/we-the-rebel-alli
 | `profile/README.md` | The organisation's profile page |
 | `scripts/check.py` | The check CI runs: the forms, the templates, the policy, the workflows and the profile |
 | `scripts/release_protocol.py` | The shared release protocol, closed schema, profile, inventory, staged dependency, bundle, receipt and ledger validator embedded in `reusable-release.yml` |
+| `scripts/release_authority.py` | The GitHub evidence reader and checks for operator approval, workflow identity, tags, seals and upstream receipts |
 | `scripts/release-contract/` | Closed release schemas and shared positive and negative vectors |
 | `scripts/repo-check` | The organisation repository standards checker, FIGlet `standard` banner renderer and `--fix` tool |
 | `scripts/fonts/standard.flf` | SHA-256-pinned FIGlet `standard` font (BSD 3-Clause) used by `scripts/repo-check` |

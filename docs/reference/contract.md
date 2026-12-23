@@ -13,7 +13,7 @@ What `we-the-rebel-alliance/.github` is for, and where its concerns end, so two 
   policy as the defaults for every repository of the organisation that has none of its own. The eleven reusable workflows
   in `.github/workflows/` cover docs, docs publish, actionlint, repository standards, brick console conformance, Tear PR
   and nightly verification, plugin CI, plugin release and service release, alongside the canonical console schema and `tokens@1` stylesheet under `scripts/console-contract/`.
-- **Consumes:** nothing. The check reads the files here with Python and PyYAML, pinned in
+- **Consumes:** the release authority check reads GitHub metadata and verifies workflow identities using the dependencies in
   [`requirements.txt`](https://github.com/we-the-rebel-alliance/.github/blob/master/requirements.txt). The reusable
   workflows use the actions they pin by commit and the organisation's runners, named by the caller.
 - **Run by:** GitHub, which applies the defaults, and the repositories that call the reusable workflows from their own
@@ -37,8 +37,8 @@ is pinned by a 40-character commit SHA with a version comment, and `actionlint` 
 `ci`. The caller examples are [on the reusable workflows page](../reference/reusable-workflows.md). The closed
 schemas, beta grammar, profile requirements, inventory interface and immutable ledger rules for the shared release
 workflow are on [the release contract page](../reference/release-contract.md), and the pre-tag staging adapter is on
-[sealing a beta candidate](../reference/release-sealing.md). Publication stays disabled until the separate `#31` to
-`#34` gates are complete.
+[sealing a beta candidate](../reference/release-sealing.md). [Release authority](release-authority.md) describes the
+evidence required before tagging and promotion. Publication stays disabled until the remaining gates are complete.
 
 ## What this repository never holds
 
