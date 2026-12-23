@@ -77,6 +77,12 @@ SCENARIOS = {
         "fail-tampered-signature": {"outcome": "rejected", "kind": "fail"},
         "fail-partial-key-config": {"outcome": "rejected", "kind": "fail"},
     },
+    "seal": {
+        "pass-current-seal": {"outcome": "accepted", "kind": "pass"},
+        "fail-missing-seal": {"outcome": "rejected", "kind": "fail"},
+        "fail-changed-seal": {"outcome": "rejected", "kind": "fail"},
+        "fail-duplicate-seal-digest": {"outcome": "rejected", "kind": "fail"},
+    },
     "exception": {
         "pass-bounded-exception": {"outcome": "accepted", "kind": "pass"},
         "fail-expired-exception": {"outcome": "rejected", "kind": "fail"},
@@ -97,6 +103,10 @@ SCENARIOS = {
     "approval": {
         "pass-current-approval": {"outcome": "accepted", "kind": "pass"},
         "fail-lost-approval": {"outcome": "rejected", "kind": "fail"},
+        "fail-cross-repository-approval": {"outcome": "rejected", "kind": "fail"},
+        "fail-cross-tag-approval": {"outcome": "rejected", "kind": "fail"},
+        "fail-absent-approval-every-state": {"outcome": "rejected", "kind": "fail"},
+        "fail-changed-approval-every-state": {"outcome": "rejected", "kind": "fail"},
     },
     "evidence": {
         "pass-complete-evidence": {"outcome": "accepted", "kind": "pass"},
@@ -108,6 +118,11 @@ SCENARIOS = {
         "pass-resume-owned-draft": {"outcome": "accepted", "kind": "pass"},
         "fail-foreign-draft": {"outcome": "rejected", "kind": "fail"},
         "fail-changed-bytes-on-resume": {"outcome": "rejected", "kind": "fail"},
+    },
+    "resume-authorisation": {
+        "pass-fresh-resume-authorisation": {"outcome": "accepted", "kind": "pass"},
+        "fail-missing-fresh-resume-authorisation": {"outcome": "rejected", "kind": "fail"},
+        "fail-reused-approval-as-resume-authorisation": {"outcome": "rejected", "kind": "fail"},
     },
     "mirror": {
         "pass-create-only-mirror": {"outcome": "accepted", "kind": "pass"},
@@ -132,6 +147,16 @@ SCENARIOS = {
         "pass-lost-response-single-release": {"outcome": "accepted", "kind": "pass"},
         "fail-bad-download-quarantine": {"outcome": "quarantined", "kind": "fail"},
     },
+    "prepublication-quarantine": {
+        "pass-prepublication-draft-quarantine": {"outcome": "accepted", "kind": "pass"},
+        "fail-duplicate-draft-id": {"outcome": "rejected", "kind": "fail"},
+        "fail-absent-draft-id": {"outcome": "rejected", "kind": "fail"},
+        "fail-fabricated-quarantine-evidence": {"outcome": "rejected", "kind": "fail"},
+    },
+    "disabled-workflow": {
+        "pass-disabled-workflow-fails-closed": {"outcome": "accepted", "kind": "pass"},
+        "fail-live-effect-path": {"outcome": "rejected", "kind": "fail"},
+    },
     "legacy-retirement": {
         "pass-retire-after-qualification": {"outcome": "accepted", "kind": "pass"},
         "fail-retire-before-qualification": {"outcome": "rejected", "kind": "fail"},
@@ -140,7 +165,7 @@ SCENARIOS = {
 
 LIMITATIONS = [
     "Synthetic local stores only: no GitHub job, check, ref, Release, provider or credential was used.",
-    "The real seal (#31), trusted platform authority (#32) and remote promotion (#33) joins are not integrated.",
+    "Offline-versus-live canary gap: live disposable public and private canary runs need GitHub and publisher credentials that are unavailable offline; only synthetic local evidence is produced here.",
     "The protected workflow publication step remains disabled until the separate gates are complete.",
     "Signed stores are checked with the local minisign 0.11 executable and an ephemeral synthetic key.",
     "Local simulation evidence is never a production qualification receipt.",
@@ -172,6 +197,10 @@ EXPECTED_GATES = {
     "signing/pass-valid-signature": "minisign",
     "signing/fail-tampered-signature": "minisign",
     "signing/fail-partial-key-config": "request-gate",
+    "seal/pass-current-seal": "seal-gate",
+    "seal/fail-missing-seal": "seal-gate",
+    "seal/fail-changed-seal": "seal-gate",
+    "seal/fail-duplicate-seal-digest": "duplicate-seal-digest-gate",
     "exception/pass-bounded-exception": "validate-release",
     "exception/fail-expired-exception": "validate-release",
     "exception/fail-missing-exception": "validate-release",
@@ -185,6 +214,10 @@ EXPECTED_GATES = {
     "workflow-identity/fail-untrusted-check-issuer": "validate-release",
     "approval/pass-current-approval": "approval-gate",
     "approval/fail-lost-approval": "approval-gate",
+    "approval/fail-cross-repository-approval": "approval-gate",
+    "approval/fail-cross-tag-approval": "approval-gate",
+    "approval/fail-absent-approval-every-state": "approval-state-gate",
+    "approval/fail-changed-approval-every-state": "approval-state-gate",
     "evidence/pass-complete-evidence": "validate-release",
     "evidence/fail-incomplete-evidence": "validate-release",
     "evidence/fail-duplicate-file": "validate-release",
@@ -192,6 +225,9 @@ EXPECTED_GATES = {
     "interrupted-upload/pass-resume-owned-draft": "resume-gate",
     "interrupted-upload/fail-foreign-draft": "resume-gate",
     "interrupted-upload/fail-changed-bytes-on-resume": "resume-gate",
+    "resume-authorisation/pass-fresh-resume-authorisation": "resume-authorisation-gate",
+    "resume-authorisation/fail-missing-fresh-resume-authorisation": "resume-authorisation-gate",
+    "resume-authorisation/fail-reused-approval-as-resume-authorisation": "resume-authorisation-gate",
     "mirror/pass-create-only-mirror": "create-only-mirror",
     "mirror/fail-mirror-collision": "create-only-mirror",
     "upstream-receipt/pass-matching-receipt": "dependency-receipts",
@@ -205,6 +241,12 @@ EXPECTED_GATES = {
     "final-root-check/fail-last-root-check-fails": "final-root-check",
     "publish-recovery/pass-lost-response-single-release": "recovery-gate",
     "publish-recovery/fail-bad-download-quarantine": "download-verify",
+    "prepublication-quarantine/pass-prepublication-draft-quarantine": "prepublication-quarantine-gate",
+    "prepublication-quarantine/fail-duplicate-draft-id": "prepublication-quarantine-gate",
+    "prepublication-quarantine/fail-absent-draft-id": "prepublication-quarantine-gate",
+    "prepublication-quarantine/fail-fabricated-quarantine-evidence": "prepublication-quarantine-gate",
+    "disabled-workflow/pass-disabled-workflow-fails-closed": "disabled-workflow-gate",
+    "disabled-workflow/fail-live-effect-path": "disabled-workflow-gate",
     "legacy-retirement/pass-retire-after-qualification": "legacy-retirement",
     "legacy-retirement/fail-retire-before-qualification": "legacy-retirement",
 }
@@ -2008,6 +2050,234 @@ def verify_release_download(
     return "verified"
 
 
+def check_seal_gate(tag: str, manifest: dict, seal: object | None, ledger: dict, at: str) -> str:
+    """The executable seal gate: a current seal must validate and match the ledger bundle digest."""
+    if not isinstance(seal, dict):
+        raise CanaryProblem("seal is missing")
+    try:
+        protocol.validate_bundle(seal, as_of=date_of(at))
+        protocol.validate_release_against_bundle(manifest, seal, as_of=date_of(at))
+        document = protocol.validate_ledger(ledger)
+    except protocol.Problem as error:
+        raise CanaryProblem(str(error)) from error
+    entry = next((item for item in document["entries"] if item["tag"] == tag), None)
+    if entry is None:
+        raise CanaryProblem(f"sealed tag {tag} is absent from the ledger")
+    if entry["bundle_digest"] != seal["bundle_digest"]:
+        raise CanaryProblem("changed seal refused: ledger bundle_digest differs from the stored seal")
+    return "stored seal matches the manifest and ledger bundle_digest"
+
+
+def check_duplicate_seal_digest_gate(candidate_ledger: object) -> None:
+    """Reject a ledger that binds the same sealed bundle digest to more than one entry."""
+    try:
+        protocol.validate_ledger(candidate_ledger)
+    except protocol.Problem as error:
+        detail = str(error)
+        if "duplicate bundle digest" not in detail:
+            raise CanaryProblem(f"duplicate seal digest gate failed for another reason: {detail}") from error
+        raise CanaryProblem(detail) from error
+    raise CanaryProblem("duplicate seal digest was accepted")
+
+
+def check_approval_state_faults(states_doc: object, approvals: dict, mode: str) -> None:
+    """Prove absent or changed approvals are refused for every ledger state."""
+    if mode not in ("absent", "changed"):
+        raise CanaryProblem(f"unknown approval state fault mode {mode!r}")
+    if not isinstance(states_doc, dict) or set(states_doc) != {"schema", "tag", "states"}:
+        raise CanaryProblem("approval state fixture does not match the closed schema")
+    if states_doc.get("schema") != "canary-approval-states.v1" or not isinstance(states_doc.get("tag"), str):
+        raise CanaryProblem("approval state fixture has an unknown schema or tag")
+    states = states_doc.get("states")
+    if not isinstance(states, dict) or set(states) != set(protocol.LEDGER_STATES):
+        raise CanaryProblem("approval state fixture does not cover every ledger state")
+    refused = []
+    for state in protocol.LEDGER_STATES:
+        snapshot = states.get(state)
+        if not isinstance(snapshot, dict):
+            raise CanaryProblem(f"approval state fixture is missing state {state}")
+        try:
+            ledger = protocol.validate_ledger(snapshot)
+        except protocol.Problem as error:
+            raise CanaryProblem(f"approval state fixture for {state} is invalid: {error}") from error
+        entries = ledger.get("entries", [])
+        if len(entries) != 1 or entries[0].get("state") != state:
+            raise CanaryProblem(f"approval state fixture for {state} does not hold one entry in that state")
+        entry = entries[0]
+        approval = approvals.get(entry["tag"])
+        if not isinstance(approval, dict):
+            raise CanaryProblem("stored approval record is missing")
+        faulted = None if mode == "absent" else copy.deepcopy(approval)
+        if faulted is not None:
+            faulted["operator"] = f"{faulted.get('operator')}:changed"
+            if canonical_digest(faulted) == entry["evidence"]["approval_digest"]:
+                raise CanaryProblem(f"changed approval fixture did not alter approval digest for {state}")
+            problem = "approval digest differs from the immutable ledger approval"
+        else:
+            problem = "approval record is missing"
+        if canonical_digest(approval) != entry["evidence"]["approval_digest"]:
+            raise CanaryProblem(f"stored approval digest differs from the ledger approval for {state}")
+        refused.append(f"{state}: {problem}")
+    raise CanaryProblem(f"approval {mode} refused in every ledger state: " + "; ".join(refused))
+
+
+def check_resume_authorisation(
+    path: Path,
+    plan: dict,
+    tag: str,
+    repository: str,
+    commit: str,
+    approval: dict,
+    at: str,
+) -> dict:
+    """The executable fresh resume authorisation gate: separate, current and bound to the original approval."""
+    if not path.is_file():
+        raise CanaryProblem("fresh resume authorisation is missing")
+    try:
+        document = read_json(path)
+    except (OSError, json.JSONDecodeError) as error:
+        raise CanaryProblem(f"fresh resume authorisation is unreadable: {error}") from error
+    if document == approval:
+        raise CanaryProblem("reused original approval is not a separate fresh resume authorisation")
+    required = {
+        "schema", "purpose", "tag", "repository", "commit", "operator", "approver",
+        "original_approval_digest", "approved_at", "expires_at",
+    }
+    if not isinstance(document, dict) or set(document) != required:
+        raise CanaryProblem("fresh resume authorisation does not match the closed schema")
+    if document.get("schema") != "canary-resume-authorisation.v1":
+        raise CanaryProblem("fresh resume authorisation has an unknown schema")
+    if document.get("purpose") != "resume":
+        raise CanaryProblem("fresh resume authorisation purpose is not resume")
+    if (
+        document.get("tag") != tag
+        or document.get("repository") != repository
+        or document.get("commit") != commit
+    ):
+        raise CanaryProblem("fresh resume authorisation does not bind the exact tag, repository and commit")
+    if document.get("operator") != plan["policy"]["operator"] or document.get("operator") != plan["authority"]["grantee"]:
+        raise CanaryProblem("fresh resume authorisation does not bind the exact operator")
+    if (
+        document.get("approver") not in plan["policy"]["approved_owners"]
+        or document.get("approver") == document.get("operator")
+    ):
+        raise CanaryProblem("fresh resume authorisation approver is not separate and approved")
+    if document.get("original_approval_digest") != canonical_digest(approval):
+        raise CanaryProblem("fresh resume authorisation does not reference the immutable original approval")
+    try:
+        approved_at = parse_timestamp(document.get("approved_at"), "resume authorisation approved_at")
+        expires_at = parse_timestamp(document.get("expires_at"), "resume authorisation expires_at")
+        original_at = parse_timestamp(approval.get("approved_at"), "approval approved_at")
+        case_at = parse_timestamp(at, "case.at")
+    except CanaryProblem:
+        raise
+    if approved_at <= original_at:
+        raise CanaryProblem("fresh resume authorisation is not newer than the original approval")
+    if expires_at <= approved_at or not (approved_at <= case_at <= expires_at):
+        raise CanaryProblem("fresh resume authorisation is not current at the resume time")
+    if canonical_digest(document) == canonical_digest(approval):
+        raise CanaryProblem("reused original approval is not a separate fresh resume authorisation")
+    return document
+
+
+def check_prepublication_quarantine(
+    previous: dict,
+    current: dict,
+    observed_draft_ids: object,
+    tag: str,
+) -> dict:
+    """The executable prepublication quarantine gate: one observed draft id and approval alone preserved."""
+    if (
+        not isinstance(observed_draft_ids, list)
+        or any(not isinstance(item, int) or isinstance(item, bool) or item < 1 for item in observed_draft_ids)
+    ):
+        raise CanaryProblem("observed draft release ids are malformed")
+    if len(set(observed_draft_ids)) != len(observed_draft_ids):
+        raise CanaryProblem("duplicate draft release id refused for prepublication quarantine")
+    if len(observed_draft_ids) != 1:
+        raise CanaryProblem("prepublication quarantine requires an observed unique draft release_id")
+    if not isinstance(current, dict) or not isinstance(current.get("entries"), list):
+        raise CanaryProblem("current quarantine ledger is malformed")
+    target_entry = next(
+        (item for item in current["entries"] if isinstance(item, dict) and item.get("tag") == tag),
+        None,
+    )
+    if target_entry is None:
+        raise CanaryProblem(f"current ledger has no quarantine entry for {tag}")
+    evidence = target_entry.get("evidence")
+    if not isinstance(evidence, dict):
+        raise CanaryProblem("quarantine evidence is malformed")
+    if evidence.get("publication_receipt_digest") is not None or evidence.get("verification_digest") is not None:
+        raise CanaryProblem("fabricated quarantine evidence refused: prepublication quarantine must preserve approval alone")
+    try:
+        before = protocol.validate_ledger(previous)
+        after = protocol.validate_ledger_transition(previous, current)
+    except protocol.Problem as error:
+        raise CanaryProblem(str(error)) from error
+    old_entry = next((item for item in before["entries"] if item["tag"] == tag), None)
+    new_entry = next((item for item in after["entries"] if item["tag"] == tag), None)
+    if old_entry is None or old_entry["state"] not in ("tagged", "staged"):
+        raise CanaryProblem("prepublication quarantine requires a tagged or staged prior state")
+    if new_entry is None or new_entry["state"] != "quarantined":
+        raise CanaryProblem("prepublication quarantine did not reach the quarantined state")
+    if new_entry["release_id"] != observed_draft_ids[0]:
+        raise CanaryProblem("prepublication quarantine does not bind the observed draft release id")
+    if new_entry["evidence"]["approval_digest"] != old_entry["evidence"]["approval_digest"]:
+        raise CanaryProblem("prepublication quarantine did not preserve the original approval")
+    if (
+        new_entry["evidence"]["publication_receipt_digest"] is not None
+        or new_entry["evidence"]["verification_digest"] is not None
+    ):
+        raise CanaryProblem("fabricated quarantine evidence refused: prepublication quarantine must preserve approval alone")
+    return new_entry
+
+
+def check_disabled_workflow(text: object) -> str:
+    """Prove the disabled workflow has no Release or artifact effect path."""
+    if not isinstance(text, str) or not text.strip():
+        raise CanaryProblem("disabled workflow document is missing")
+    required = (
+        "Publication is disabled",
+        "Refuse publication until the remaining release gates are complete",
+        "python3 \"$RUNNER_TEMP/release_protocol.py\" publication",
+        "permissions:\n  contents: read",
+    )
+    for marker in required:
+        if marker not in text:
+            raise CanaryProblem(f"disabled workflow is missing required fail-closed marker: {marker}")
+    forbidden = (
+        "gh" + " release",
+        "upload-artifact",
+        "download-artifact",
+        "actions/upload",
+        "actions/download",
+        "contents: write",
+        "pull-requests: write",
+        "packages: write",
+        "id-token: write",
+        "secrets:",
+        "secrets.",
+    )
+    for token in forbidden:
+        if token in text:
+            raise CanaryProblem(f"disabled workflow exposes live effect path: {token}")
+    if "release_canary" in text:
+        raise CanaryProblem("disabled workflow invokes the offline canary")
+    lines = text.splitlines()
+    try:
+        jobs_index = lines.index("jobs:")
+    except ValueError as error:
+        raise CanaryProblem("disabled workflow has no jobs section") from error
+    job_names = []
+    for line in lines[jobs_index + 1:]:
+        match = re.match(r"^  ([A-Za-z0-9_-]+):\s*$", line)
+        if match:
+            job_names.append(match.group(1))
+    if job_names != ["guard"]:
+        raise CanaryProblem(f"disabled workflow jobs are not the single read-only guard: {job_names!r}")
+    return "disabled workflow guard fails closed with no Release or artifact effect path"
+
+
 class LedgerBook:
     """Append-only ledger snapshots for the canary case, validated by the #30 transition API."""
 
@@ -2046,14 +2316,10 @@ class LedgerBook:
         patch = protocol.beta_patch(tag)
         if patch != len(self.document["entries"]):
             raise CanaryProblem(f"tag {tag!r} patch {patch} is not the next ledger patch")
-        if bundle_digest is None:
-            bundle_digest = hashlib.sha256(
-                f"canary-bundle\0{self.repository}\0{tag}\0{commit}\0{patch}".encode("utf-8")
-            ).hexdigest()
-        if approval_digest is None:
-            approval_digest = hashlib.sha256(
-                f"canary-approval\0{self.repository}\0{tag}\0{commit}\0{patch}".encode("utf-8")
-            ).hexdigest()
+        if not isinstance(bundle_digest, str) or protocol.HEX64.fullmatch(bundle_digest) is None:
+            raise CanaryProblem("ledger entry requires the exact stored bundle_digest")
+        if not isinstance(approval_digest, str) or protocol.HEX64.fullmatch(approval_digest) is None:
+            raise CanaryProblem("ledger entry requires the exact stored approval_digest")
         self.document["entries"].append(
             {
                 "patch": patch,
@@ -2085,17 +2351,16 @@ class LedgerBook:
     ) -> None:
         for entry in self.document["entries"]:
             if entry["patch"] == patch:
+                if state == "verified":
+                    if not isinstance(publication_receipt_digest, str) or protocol.HEX64.fullmatch(publication_receipt_digest) is None:
+                        raise CanaryProblem("verified ledger entry requires the exact stored publication receipt digest")
+                    if not isinstance(verification_digest, str) or protocol.HEX64.fullmatch(verification_digest) is None:
+                        raise CanaryProblem("verified ledger entry requires the exact stored verification digest")
+                elif publication_receipt_digest is not None or verification_digest is not None:
+                    raise CanaryProblem("publication and verification digests attach only to a verified transition")
                 entry["state"] = state
                 entry["release_id"] = release_id
                 if state == "verified":
-                    if publication_receipt_digest is None:
-                        publication_receipt_digest = hashlib.sha256(
-                            f"canary-receipt\0{self.repository}\0{entry['tag']}\0{entry['commit']}\0{release_id}".encode("utf-8")
-                        ).hexdigest()
-                    if verification_digest is None:
-                        verification_digest = hashlib.sha256(
-                            f"canary-verification\0{self.repository}\0{entry['tag']}\0{entry['commit']}\0{release_id}\0{publication_receipt_digest}".encode("utf-8")
-                        ).hexdigest()
                     entry["evidence"]["publication_receipt_digest"] = publication_receipt_digest
                     entry["evidence"]["verification_digest"] = verification_digest
                 self._snapshot()
@@ -2109,7 +2374,7 @@ class LedgerBook:
 
 
 # ----------------------------------------------------------------------------------------------------------------
-# Synthesizing one case using real local stores
+# Synthesising one case using real local stores
 # ----------------------------------------------------------------------------------------------------------------
 
 
@@ -2400,7 +2665,7 @@ def complete_published_tag(
         approval_digest=canonical_digest(approval),
     )
     book.set_state(patch, "staged", None)
-    write_remote_release(
+    release_record = write_remote_release(
         case_dir,
         release_id,
         tag,
@@ -2414,9 +2679,22 @@ def complete_published_tag(
     )
     book.set_state(patch, "published", release_id)
     receipt_digest = canonical_digest(receipt)
-    verification_digest = canonical_digest(
-        {"schema": "canary-verification.v1", "tag": tag, "release_id": release_id, "receipt": receipt_digest}
-    )
+    verification = {
+        "schema": "canary-verification.v1",
+        "tag": tag,
+        "repository": repository,
+        "commit": commit,
+        "tag_object": tag_object,
+        "release_id": release_id,
+        "release_state": release_record["state"],
+        "bundle_digest": built["seal"]["bundle_digest"],
+        "manifest_sha256": built["seal"]["release_manifest_sha256"],
+        "publication_receipt_digest": receipt_digest,
+        "verified_at": at,
+        "verifier": IDENTITIES["verify"],
+    }
+    write_json(case_dir / "store" / "tags" / tag / "verification.json", verification)
+    verification_digest = canonical_digest(verification)
     book.set_state(
         patch,
         "verified",
@@ -2584,11 +2862,184 @@ def _empty_case(case_dir: Path, plan: dict, target: dict, version: str, tag: str
     return repo_info, tag_info, book, {"inventory": inventory, "request": request}
 
 
+def build_staged_resume_case(
+    case_dir: Path,
+    plan: dict,
+    target: dict,
+    signer: dict,
+    *,
+    at: str,
+) -> dict:
+    """Build a genuine staged draft release with an original approval for resume-authorisation controls."""
+    repo_info = init_product_repo(case_dir, target["repository"], "0.0.0-beta", plan["central_workflow"]["commit"])
+    inventory = make_inventory(target["repository"])
+    write_json(case_dir / "store" / "inventory.json", inventory)
+    book = LedgerBook(target["repository"])
+    tag_info = add_tag(repo_info, "beta-v0.0.0")
+    built = build_release_bundle(
+        plan, target["repository"], "beta-v0.0.0", "0.0.0-beta", tag_info["commit"], inventory,
+        "minisign", None, signer, at=at, validate=True,
+    )
+    approval = make_approval(
+        plan, inventory, built["manifest"], target["repository"], "beta-v0.0.0",
+        "0.0.0-beta", tag_info["commit"], built["seal"]["bundle_digest"], plus_seconds(at, -120),
+    )
+    write_tag_docs(case_dir, "beta-v0.0.0", built, approval=approval)
+    write_public_key(case_dir, signer)
+    patch = book.add_entry(
+        "beta-v0.0.0", "0.0.0-beta", tag_info["commit"], tag_info["tag_object"], state="tagged",
+        bundle_digest=built["seal"]["bundle_digest"], approval_digest=canonical_digest(approval),
+    )
+    book.set_state(patch, "staged", None)
+    write_remote_release(
+        case_dir, 101, "beta-v0.0.0", state="draft", draft=True, prerelease=True, latest=False,
+        owner_run="run:canary-owned",
+        owner_workflow=f"{target['repository']}/{plan['policy']['caller_path']}",
+        assets=built["assets"],
+    )
+    write_deployment(case_dir, None, [])
+    book.write(case_dir)
+    request = make_request(plan, target, tag_info["commit"], "beta-v0.0.0", "0.0.0-beta", "minisign")
+    return {
+        "repo_info": repo_info, "tag_info": tag_info, "inventory": inventory, "book": book,
+        "built": built, "approval": approval, "request": request,
+    }
+
+
+def build_quarantine_case(
+    case_dir: Path,
+    plan: dict,
+    target: dict,
+    signer: dict,
+    *,
+    at: str,
+) -> dict:
+    """Build a genuine observed draft and prepublication quarantine preserving approval alone."""
+    repo_info = init_product_repo(case_dir, target["repository"], "0.0.0-beta", plan["central_workflow"]["commit"])
+    inventory = make_inventory(target["repository"])
+    write_json(case_dir / "store" / "inventory.json", inventory)
+    book = LedgerBook(target["repository"])
+    tag_info = add_tag(repo_info, "beta-v0.0.0")
+    built = build_release_bundle(
+        plan, target["repository"], "beta-v0.0.0", "0.0.0-beta", tag_info["commit"], inventory,
+        "minisign", None, signer, at=at, validate=True,
+    )
+    approval = make_approval(
+        plan, inventory, built["manifest"], target["repository"], "beta-v0.0.0",
+        "0.0.0-beta", tag_info["commit"], built["seal"]["bundle_digest"], at,
+    )
+    write_tag_docs(case_dir, "beta-v0.0.0", built, approval=approval)
+    write_public_key(case_dir, signer)
+    patch = book.add_entry(
+        "beta-v0.0.0", "0.0.0-beta", tag_info["commit"], tag_info["tag_object"], state="tagged",
+        bundle_digest=built["seal"]["bundle_digest"], approval_digest=canonical_digest(approval),
+    )
+    book.set_state(patch, "staged", None)
+    write_remote_release(
+        case_dir, 101, "beta-v0.0.0", state="draft", draft=True, prerelease=True, latest=False,
+        owner_run="run:canary-owned",
+        owner_workflow=f"{target['repository']}/{plan['policy']['caller_path']}",
+        assets=built["assets"],
+    )
+    book.set_state(patch, "quarantined", 101)
+    write_deployment(case_dir, None, [])
+    book.write(case_dir)
+    request = make_request(plan, target, tag_info["commit"], "beta-v0.0.0", "0.0.0-beta", "minisign")
+    return {
+        "repo_info": repo_info, "tag_info": tag_info, "inventory": inventory, "book": book,
+        "built": built, "approval": approval, "request": request,
+    }
+
+
+def approval_states_document(book: LedgerBook, repository: str, tag: str) -> dict:
+    """Derive one valid ledger snapshot per state from the genuine verified entry."""
+    verified_entry = next(
+        (entry for entry in book.document["entries"] if entry["tag"] == tag and entry["state"] == "verified"),
+        None,
+    )
+    if verified_entry is None:
+        raise CanaryProblem("verified entry is missing for the approval state fixture")
+    states = {}
+    for state in protocol.LEDGER_STATES:
+        entry = copy.deepcopy(verified_entry)
+        entry["state"] = state
+        if state in ("tagged", "staged", "abandoned"):
+            entry["release_id"] = None
+        else:
+            entry["release_id"] = verified_entry["release_id"]
+        if state != "verified":
+            entry["evidence"]["publication_receipt_digest"] = None
+            entry["evidence"]["verification_digest"] = None
+        snapshot = {
+            "schema": "release-ledger.v1",
+            "repository": repository,
+            "entries": [entry],
+            "discarded_attempts": [],
+        }
+        protocol.validate_ledger(snapshot)
+        states[state] = snapshot
+    return {"schema": "canary-approval-states.v1", "tag": tag, "states": states}
+
+
+def record_abandoned_tag(
+    case_dir: Path,
+    plan: dict,
+    target: dict,
+    repo_info: dict,
+    tag_info: dict,
+    inventory: dict,
+    signer: dict,
+    book: LedgerBook,
+    *,
+    at: str,
+) -> tuple[int, dict, dict]:
+    """Build and store real seal and approval evidence for a spent tag before abandoning its ledger entry."""
+    tag = tag_info["tag"]
+    version = protocol.format_version(protocol.beta_patch(tag))
+    built = build_release_bundle(
+        plan,
+        target["repository"],
+        tag,
+        version,
+        tag_info["commit"],
+        inventory,
+        "minisign",
+        None,
+        signer,
+        at=at,
+        validate=True,
+    )
+    approval = make_approval(
+        plan,
+        inventory,
+        built["manifest"],
+        target["repository"],
+        tag,
+        version,
+        tag_info["commit"],
+        built["seal"]["bundle_digest"],
+        at,
+    )
+    write_tag_docs(case_dir, tag, built, approval=approval)
+    write_public_key(case_dir, signer)
+    patch = book.add_entry(
+        tag,
+        version,
+        tag_info["commit"],
+        tag_info["tag_object"],
+        state="tagged",
+        bundle_digest=built["seal"]["bundle_digest"],
+        approval_digest=canonical_digest(approval),
+    )
+    book.set_state(patch, "abandoned", None)
+    return patch, built, approval
+
+
 def _stored_bundle(case_dir: Path, tag: str) -> dict:
     """Load the sealed bundle stored for a tag or a refused attempt."""
     for path in (
-        case_dir / "store" / "tags" / tag / "seal.json",
         case_dir / "store" / "attempts" / tag / "seal.json",
+        case_dir / "store" / "tags" / tag / "seal.json",
     ):
         if path.is_file():
             try:
@@ -2898,6 +3349,88 @@ def build_case(
             return
         raise CanaryProblem(f"unhandled control {scenario}/{control}")
 
+    if scenario == "seal":
+        if control == "pass-current-seal":
+            info = prepare_verified_release(case_dir, plan, target, signer, at=at)
+            tag_dir = case_dir / "store" / "tags" / "beta-v0.0.0"
+            manifest = read_json(tag_dir / "manifest.json")
+            seal = read_json(tag_dir / "seal.json")
+            reason = expect_gate_acceptance(
+                "seal gate",
+                lambda: check_seal_gate("beta-v0.0.0", manifest, seal, info["book"].document, at),
+            )
+            _request_accepted(plan, info["request"], at)
+            finalize_case(case_dir, plan, scenario, control, info["request"], "accepted", reason, at, "seal-gate")
+            return
+        if control in ("fail-missing-seal", "fail-changed-seal"):
+            repo_info = init_product_repo(case_dir, target["repository"], "0.0.0-beta", plan["central_workflow"]["commit"])
+            inventory = make_inventory(target["repository"])
+            write_json(case_dir / "store" / "inventory.json", inventory)
+            book = LedgerBook(target["repository"])
+            built = build_release_bundle(
+                plan, target["repository"], "beta-v0.0.0", "0.0.0-beta", repo_info["commit"], inventory,
+                "minisign", None, signer, at=at, validate=True,
+            )
+            attempt_dir = write_attempt_docs(case_dir, "beta-v0.0.0", built)
+            if control == "fail-missing-seal":
+                seal_path = attempt_dir / "seal.json"
+                if seal_path.exists():
+                    seal_path.unlink()
+                seal = None
+            else:
+                changed = copy.deepcopy(built["seal"])
+                changed["bundle_digest"] = "f" * 64
+                write_json(attempt_dir / "seal.json", changed)
+                seal = read_json(attempt_dir / "seal.json")
+            manifest = read_json(attempt_dir / "manifest.json")
+            reason = expect_gate_rejection(
+                "seal",
+                lambda: check_seal_gate("beta-v0.0.0", manifest, seal, book.document, at),
+            )
+            book.discard(repo_info["commit"], "sealed", "rejected", reason)
+            book.write(case_dir)
+            write_deployment(case_dir, None, [])
+            request = make_request(plan, target, repo_info["commit"], "beta-v0.0.0", "0.0.0-beta", "minisign")
+            _request_accepted(plan, request, at)
+            finalize_case(case_dir, plan, scenario, control, request, "rejected", reason, at, "seal-gate")
+            return
+        if control == "fail-duplicate-seal-digest":
+            repo_info = init_product_repo(case_dir, target["repository"], "0.0.0-beta", plan["central_workflow"]["commit"])
+            inventory = make_inventory(target["repository"])
+            write_json(case_dir / "store" / "inventory.json", inventory)
+            book = LedgerBook(target["repository"])
+            tag0_info = add_tag(repo_info, "beta-v0.0.0")
+            built = build_release_bundle(
+                plan, target["repository"], "beta-v0.0.0", "0.0.0-beta", tag0_info["commit"], inventory,
+                "minisign", None, signer, at=at, validate=True,
+            )
+            approval = make_approval(
+                plan, inventory, built["manifest"], target["repository"], "beta-v0.0.0",
+                "0.0.0-beta", tag0_info["commit"], built["seal"]["bundle_digest"], at,
+            )
+            write_tag_docs(case_dir, "beta-v0.0.0", built, approval=approval)
+            write_public_key(case_dir, signer)
+            book.add_entry(
+                "beta-v0.0.0", "0.0.0-beta", tag0_info["commit"], tag0_info["tag_object"], state="tagged",
+                bundle_digest=built["seal"]["bundle_digest"], approval_digest=canonical_digest(approval),
+            )
+            candidate = copy.deepcopy(book.document)
+            duplicate = copy.deepcopy(candidate["entries"][0])
+            duplicate.update({"patch": 1, "tag": "beta-v0.0.1", "version": "0.0.1-beta"})
+            candidate["entries"].append(duplicate)
+            write_json(case_dir / "store" / "attempts" / "duplicate-seal-ledger.json", candidate)
+            reason = expect_gate_rejection(
+                "duplicate seal digest",
+                lambda: check_duplicate_seal_digest_gate(candidate),
+            )
+            book.write(case_dir)
+            write_deployment(case_dir, None, [])
+            request = make_request(plan, target, repo_info["commit"], "beta-v0.0.0", "0.0.0-beta", "minisign")
+            _request_accepted(plan, request, at)
+            finalize_case(case_dir, plan, scenario, control, request, "rejected", reason, at, "duplicate-seal-digest-gate")
+            return
+        raise CanaryProblem(f"unhandled control {scenario}/{control}")
+
     if scenario == "exception":
         if control == "pass-bounded-exception":
             info = prepare_verified_release(
@@ -2990,11 +3523,9 @@ def build_case(
                 if patch:
                     commit_version(repo_info, f"0.0.{patch}-beta")
                 tag_info = add_tag(repo_info, f"beta-v0.0.{patch}")
-                patch_number = book.add_entry(
-                    tag_info["tag"], f"0.0.{patch}-beta", tag_info["commit"], tag_info["tag_object"],
-                    state="tagged",
+                record_abandoned_tag(
+                    case_dir, plan, target, repo_info, tag_info, inventory, signer, book, at=at
                 )
-                book.set_state(patch_number, "abandoned", None)
             commit_version(repo_info, "0.0.9-beta")
             tag9_info = add_tag(repo_info, "beta-v0.0.9")
             complete_published_tag(
@@ -3187,6 +3718,54 @@ def build_case(
             _request_accepted(plan, context["request"], at)
             finalize_case(case_dir, plan, scenario, control, context["request"], "rejected", reason, at, "approval-gate")
             return
+        if control in ("fail-cross-repository-approval", "fail-cross-tag-approval"):
+            repo_info = init_product_repo(case_dir, target["repository"], "0.0.0-beta", plan["central_workflow"]["commit"])
+            inventory = make_inventory(target["repository"])
+            write_json(case_dir / "store" / "inventory.json", inventory)
+            book = LedgerBook(target["repository"])
+            built = build_release_bundle(
+                plan, target["repository"], "beta-v0.0.0", "0.0.0-beta", repo_info["commit"], inventory,
+                "minisign", None, signer, at=at, validate=True,
+            )
+            approval = make_approval(
+                plan, inventory, built["manifest"], target["repository"], "beta-v0.0.0",
+                "0.0.0-beta", repo_info["commit"], built["seal"]["bundle_digest"], at,
+            )
+            if control == "fail-cross-repository-approval":
+                approval["repository"] = private_target["repository"]
+                label = "cross-repository approval"
+            else:
+                approval["tag"] = "beta-v0.0.1"
+                label = "cross-tag approval"
+            attempt_dir = write_attempt_docs(case_dir, "approval-binding", built)
+            write_json(attempt_dir / "approval.json", approval)
+            manifest = read_json(attempt_dir / "manifest.json")
+            seal = read_json(attempt_dir / "seal.json")
+            reason = expect_gate_rejection(
+                label,
+                lambda: check_approval_current(plan, inventory, attempt_dir, manifest, seal, at),
+            )
+            book.discard(repo_info["commit"], "approved", "rejected", reason)
+            book.write(case_dir)
+            write_deployment(case_dir, None, [])
+            request = make_request(plan, target, repo_info["commit"], "beta-v0.0.0", "0.0.0-beta", "minisign")
+            _request_accepted(plan, request, at)
+            finalize_case(case_dir, plan, scenario, control, request, "rejected", reason, at, "approval-gate")
+            return
+        if control in ("fail-absent-approval-every-state", "fail-changed-approval-every-state"):
+            info = prepare_verified_release(case_dir, plan, target, signer, at=at)
+            tag = "beta-v0.0.0"
+            states_doc = approval_states_document(info["book"], target["repository"], tag)
+            write_json(case_dir / "store" / "attempts" / "approval-states.json", states_doc)
+            mode = "absent" if control == "fail-absent-approval-every-state" else "changed"
+            approval = read_json(case_dir / "store" / "tags" / tag / "approval.json")
+            reason = expect_gate_rejection(
+                "approval state fault",
+                lambda: check_approval_state_faults(states_doc, {tag: approval}, mode),
+            )
+            _request_accepted(plan, info["request"], at)
+            finalize_case(case_dir, plan, scenario, control, info["request"], "rejected", reason, at, "approval-state-gate")
+            return
         raise CanaryProblem(f"unhandled control {scenario}/{control}")
 
     if scenario == "evidence":
@@ -3223,8 +3802,13 @@ def build_case(
                     extra_assets={"unexpected.txt": b"unexpected synthetic file\n"},
                     validate=False,
                 )
-            write_attempt_docs(case_dir, "beta-v0.0.0", built)
-            attempt_assets = case_dir / "store" / "attempts" / "beta-v0.0.0" / "assets"
+            attempt_dir = write_attempt_docs(case_dir, "beta-v0.0.0", built)
+            attempt_assets = attempt_dir / "assets"
+            approval = make_approval(
+                plan, context["inventory"], built["manifest"], target["repository"], "beta-v0.0.0",
+                "0.0.0-beta", repo_info["commit"], built["seal"]["bundle_digest"], at,
+            )
+            write_json(attempt_dir / "approval.json", approval)
             if control == "fail-incomplete-evidence":
                 reason = expect_gate_rejection(
                     "missing evidence file",
@@ -3259,6 +3843,7 @@ def build_case(
             book.add_entry(
                 "beta-v0.0.0", "0.0.0-beta", repo_info["commit"], tag_info["tag_object"],
                 bundle_digest=built["seal"]["bundle_digest"],
+                approval_digest=canonical_digest(approval),
             )
             book.write(case_dir)
             _request_accepted(plan, context["request"], at)
@@ -3348,6 +3933,55 @@ def build_case(
             finalize_case(case_dir, plan, scenario, control, context["request"], "rejected", reason, at, "resume-gate")
             return
         raise CanaryProblem(f"unhandled control {scenario}/{control}")
+
+    if scenario == "resume-authorisation":
+        fixture = build_staged_resume_case(case_dir, plan, target, signer, at=at)
+        tag = "beta-v0.0.0"
+        tag_info = fixture["tag_info"]
+        approval = fixture["approval"]
+        request = fixture["request"]
+        auth_path = case_dir / "store" / "tags" / tag / "resume-authorisation.json"
+        if control == "pass-fresh-resume-authorisation":
+            document = {
+                "schema": "canary-resume-authorisation.v1",
+                "purpose": "resume",
+                "tag": tag,
+                "repository": target["repository"],
+                "commit": tag_info["commit"],
+                "operator": plan["policy"]["operator"],
+                "approver": POLICY_OWNER,
+                "original_approval_digest": canonical_digest(approval),
+                "approved_at": at,
+                "expires_at": plus_seconds(at, 600),
+            }
+            write_json(auth_path, document)
+            expect_gate_acceptance(
+                "resume authorisation",
+                lambda: check_resume_authorisation(
+                    auth_path, plan, tag, target["repository"], tag_info["commit"], approval, at
+                ),
+            )
+            _request_accepted(plan, request, at)
+            finalize_case(case_dir, plan, scenario, control, request, "accepted", "fresh resume authorisation verified", at, "resume-authorisation-gate")
+            return
+        if control == "fail-missing-fresh-resume-authorisation":
+            if auth_path.exists():
+                auth_path.unlink()
+            label = "missing fresh resume authorisation"
+        elif control == "fail-reused-approval-as-resume-authorisation":
+            write_json(auth_path, copy.deepcopy(approval))
+            label = "reused original approval as resume authorisation"
+        else:
+            raise CanaryProblem(f"unhandled control {scenario}/{control}")
+        reason = expect_gate_rejection(
+            label,
+            lambda: check_resume_authorisation(
+                auth_path, plan, tag, target["repository"], tag_info["commit"], approval, at
+            ),
+        )
+        _request_accepted(plan, request, at)
+        finalize_case(case_dir, plan, scenario, control, request, "rejected", reason, at, "resume-authorisation-gate")
+        return
 
     if scenario == "mirror":
         if control == "pass-create-only-mirror":
@@ -3474,8 +4108,9 @@ def build_case(
             write_json(case_dir / "store" / "inventory.json", inventory)
             book = LedgerBook(target["repository"])
             tag0_info = add_tag(repo_info, "beta-v0.0.0")
-            patch0 = book.add_entry("beta-v0.0.0", "0.0.0-beta", tag0_info["commit"], tag0_info["tag_object"])
-            book.set_state(patch0, "abandoned", None)
+            record_abandoned_tag(
+                case_dir, plan, target, repo_info, tag0_info, inventory, signer, book, at=at
+            )
             commit1 = commit_version(repo_info, "0.0.1-beta")
             planned1 = build_release_bundle(
                 plan, target["repository"], "beta-v0.0.1", "0.0.1-beta", commit1, inventory,
@@ -3511,8 +4146,9 @@ def build_case(
             write_json(case_dir / "store" / "inventory.json", inventory)
             book = LedgerBook(target["repository"])
             tag0_info = add_tag(repo_info, "beta-v0.0.0")
-            patch0 = book.add_entry("beta-v0.0.0", "0.0.0-beta", tag0_info["commit"], tag0_info["tag_object"], state="tagged")
-            book.set_state(patch0, "abandoned", None)
+            record_abandoned_tag(
+                case_dir, plan, target, repo_info, tag0_info, inventory, signer, book, at=at
+            )
             new_commit = commit_version(repo_info, "0.0.0-beta", extra={"unrelated.txt": b"new candidate after spent tag\n"})
             reuse_built = build_release_bundle(
                 plan, target["repository"], "beta-v0.0.0", "0.0.0-beta", new_commit, inventory,
@@ -3550,8 +4186,9 @@ def build_case(
             write_json(case_dir / "store" / "inventory.json", inventory)
             book = LedgerBook(target["repository"])
             tag0_info = add_tag(repo_info, "beta-v0.0.0")
-            patch0 = book.add_entry("beta-v0.0.0", "0.0.0-beta", tag0_info["commit"], tag0_info["tag_object"], state="tagged")
-            book.set_state(patch0, "abandoned", None)
+            record_abandoned_tag(
+                case_dir, plan, target, repo_info, tag0_info, inventory, signer, book, at=at
+            )
             new_commit = commit_version(repo_info, "0.0.1-beta")
             reason = check_move_or_delete_refused(
                 book.document, protocol.git_remote_refs(repo_info["remote"]), "beta-v0.0.0"
@@ -3672,6 +4309,105 @@ def build_case(
             request = make_request(plan, target, commit1, "beta-v0.0.1", "0.0.1-beta", "minisign")
             _request_accepted(plan, request, at)
             finalize_case(case_dir, plan, scenario, control, request, "quarantined", "bad download quarantined and deployment held", at, "download-verify")
+            return
+        raise CanaryProblem(f"unhandled control {scenario}/{control}")
+
+    if scenario == "prepublication-quarantine":
+        fixture = build_quarantine_case(case_dir, plan, target, signer, at=at)
+        tag = "beta-v0.0.0"
+        book = fixture["book"]
+        request = fixture["request"]
+        previous = copy.deepcopy(book.history[-2])
+        current = copy.deepcopy(book.document)
+        observed = [101]
+        if control == "pass-prepublication-draft-quarantine":
+            expect_gate_acceptance(
+                "prepublication quarantine",
+                lambda: check_prepublication_quarantine(previous, current, observed, tag),
+            )
+            _request_accepted(plan, request, at)
+            finalize_case(
+                case_dir, plan, scenario, control, request, "accepted",
+                "prepublication draft quarantine preserves approval alone", at,
+                "prepublication-quarantine-gate",
+            )
+            return
+        attempt_previous = copy.deepcopy(previous)
+        attempt_current = copy.deepcopy(current)
+        attempt_observed = list(observed)
+        if control == "fail-duplicate-draft-id":
+            attempt_observed = [101, 101]
+        elif control == "fail-absent-draft-id":
+            attempt_observed = []
+        elif control == "fail-fabricated-quarantine-evidence":
+            entry = attempt_current["entries"][0]
+            entry["evidence"]["publication_receipt_digest"] = "a" * 64
+            entry["evidence"]["verification_digest"] = "b" * 64
+        else:
+            raise CanaryProblem(f"unhandled control {scenario}/{control}")
+        attempt = {
+            "schema": "canary-quarantine-attempt.v1",
+            "tag": tag,
+            "previous": attempt_previous,
+            "current": attempt_current,
+            "observed_draft_ids": attempt_observed,
+        }
+        write_json(case_dir / "store" / "attempts" / "quarantine-attempt.json", attempt)
+        reason = expect_gate_rejection(
+            "prepublication quarantine",
+            lambda: check_prepublication_quarantine(
+                attempt_previous, attempt_current, attempt_observed, tag
+            ),
+        )
+        _request_accepted(plan, request, at)
+        finalize_case(
+            case_dir, plan, scenario, control, request, "rejected", reason, at,
+            "prepublication-quarantine-gate",
+        )
+        return
+
+    if scenario == "disabled-workflow":
+        repo_info = init_product_repo(case_dir, target["repository"], "0.0.0-beta", plan["central_workflow"]["commit"])
+        inventory = make_inventory(target["repository"])
+        write_json(case_dir / "store" / "inventory.json", inventory)
+        book = LedgerBook(target["repository"])
+        book.write(case_dir)
+        write_deployment(case_dir, None, [])
+        request = make_request(plan, target, repo_info["commit"], "beta-v0.0.0", "0.0.0-beta", "minisign")
+        workflow_source = Path(__file__).resolve().parents[1] / ".github" / "workflows" / "reusable-release.yml"
+        workflow_text = workflow_source.read_text(encoding="utf-8")
+        workflow_dir = case_dir / "store" / "workflow"
+        workflow_dir.mkdir(parents=True, exist_ok=True)
+        (workflow_dir / "reusable-release.yml").write_text(workflow_text, encoding="utf-8")
+        if control == "pass-disabled-workflow-fails-closed":
+            reason = expect_gate_acceptance(
+                "disabled workflow",
+                lambda: check_disabled_workflow(workflow_text),
+            )
+            _request_accepted(plan, request, at)
+            finalize_case(
+                case_dir, plan, scenario, control, request, "accepted", reason, at,
+                "disabled-workflow-gate",
+            )
+            return
+        if control == "fail-live-effect-path":
+            mutated = (
+                workflow_text.rstrip("\n")
+                + "\n\n  publish:\n    runs-on: ubuntu-latest\n    steps:\n"
+                + "      - run: " + "gh" + " release create beta-v0.0.0\n"
+            )
+            attempt_path = case_dir / "store" / "attempts" / "workflow-live-effect.yml"
+            attempt_path.parent.mkdir(parents=True, exist_ok=True)
+            attempt_path.write_text(mutated, encoding="utf-8")
+            reason = expect_gate_rejection(
+                "disabled workflow",
+                lambda: check_disabled_workflow(mutated),
+            )
+            _request_accepted(plan, request, at)
+            finalize_case(
+                case_dir, plan, scenario, control, request, "rejected", reason, at,
+                "disabled-workflow-gate",
+            )
             return
         raise CanaryProblem(f"unhandled control {scenario}/{control}")
 
@@ -4485,6 +5221,74 @@ def _check_control(
             )
             require_gate_rejection("partial signing configuration", lambda: request_gate(plan, request, at))
             pretag_refused("prepared")
+    elif scenario == "seal":
+        if control == "pass-current-seal":
+            tag = "beta-v0.0.0"
+            docs = tag_docs.get(tag, {})
+            manifest = docs.get("manifest")
+            seal = docs.get("seal")
+            require(manifest is not None and seal is not None, "current seal documents are missing")
+            if manifest is not None and seal is not None:
+                require_gate_acceptance(
+                    "seal gate",
+                    lambda: check_seal_gate(tag, manifest, seal, ledger, at),
+                )
+                entry = entries_by_tag.get(tag)
+                require(
+                    entry is not None and entry["bundle_digest"] == seal["bundle_digest"],
+                    "current seal digest does not match the ledger",
+                )
+            require(verified(tag), "sealed release is not verified")
+            require_gate_acceptance("request gate", lambda: request_gate(plan, request, at))
+        elif control == "fail-missing-seal":
+            case_dir = view["case_dir"]
+            attempt_dir = case_dir / "store" / "attempts" / "beta-v0.0.0"
+            manifest_path = attempt_dir / "manifest.json"
+            require(manifest_path.is_file(), "missing-seal attempt manifest is missing")
+            require(not (attempt_dir / "seal.json").exists(), "missing-seal attempt still stores a seal")
+            if manifest_path.is_file():
+                detail = require_gate_rejection(
+                    "seal",
+                    lambda: check_seal_gate(
+                        "beta-v0.0.0", read_json(manifest_path), None, ledger, at
+                    ),
+                )
+                if detail is not None:
+                    require(detail == "seal is missing", f"unexpected missing seal error: {detail}")
+            require_gate_acceptance("request gate", lambda: request_gate(plan, request, at))
+        elif control == "fail-changed-seal":
+            case_dir = view["case_dir"]
+            attempt_dir = case_dir / "store" / "attempts" / "beta-v0.0.0"
+            manifest_path = attempt_dir / "manifest.json"
+            seal_path = attempt_dir / "seal.json"
+            require(manifest_path.is_file() and seal_path.is_file(), "changed-seal attempt documents are missing")
+            if manifest_path.is_file() and seal_path.is_file():
+                changed = read_json(seal_path)
+                detail = require_gate_rejection(
+                    "seal",
+                    lambda: check_seal_gate("beta-v0.0.0", read_json(manifest_path), changed, ledger, at),
+                )
+                if detail is not None:
+                    require("bundle_digest" in detail, f"unexpected changed seal error: {detail}")
+                require(changed.get("bundle_digest") != tag_docs.get("beta-v0.0.0", {}).get("seal", {}).get("bundle_digest"),
+                        "changed-seal attempt did not change the seal")
+            require_gate_acceptance("request gate", lambda: request_gate(plan, request, at))
+        elif control == "fail-duplicate-seal-digest":
+            candidate_path = view["case_dir"] / "store" / "attempts" / "duplicate-seal-ledger.json"
+            require(candidate_path.is_file(), "duplicate-seal candidate ledger is missing")
+            if candidate_path.is_file():
+                candidate = read_json(candidate_path)
+                detail = require_gate_rejection(
+                    "duplicate seal digest",
+                    lambda: check_duplicate_seal_digest_gate(candidate),
+                )
+                if detail is not None:
+                    require("duplicate bundle digest" in detail, f"unexpected duplicate seal error: {detail}")
+                candidate_entries = candidate.get("entries", []) if isinstance(candidate, dict) else []
+                digests = [item.get("bundle_digest") for item in candidate_entries if isinstance(item, dict)]
+                require(len(digests) == 2 and digests[0] == digests[1],
+                        "duplicate-seal candidate does not bind the same digest twice")
+            require_gate_acceptance("request gate", lambda: request_gate(plan, request, at))
     elif scenario == "exception":
         if control == "pass-bounded-exception":
             require_gate_acceptance("request gate", lambda: request_gate(plan, request, at))
@@ -4680,6 +5484,57 @@ def _check_control(
                 )
                 if detail is not None:
                     require("lost approval" in detail, f"unexpected lost approval error: {detail}")
+            require_gate_acceptance("request gate", lambda: request_gate(plan, request, at))
+        elif control in ("fail-cross-repository-approval", "fail-cross-tag-approval"):
+            attempt_dir = view["case_dir"] / "store" / "attempts" / "approval-binding"
+            manifest_path = attempt_dir / "manifest.json"
+            seal_path = attempt_dir / "seal.json"
+            approval_path = attempt_dir / "approval.json"
+            require(
+                manifest_path.is_file() and seal_path.is_file() and approval_path.is_file(),
+                "cross-bound approval attempt documents are missing",
+            )
+            if manifest_path.is_file() and seal_path.is_file() and approval_path.is_file():
+                manifest = read_json(manifest_path)
+                seal = read_json(seal_path)
+                mutated = read_json(approval_path)
+                detail = require_gate_rejection(
+                    "approval binding",
+                    lambda: check_approval_current(plan, view["inventory"], attempt_dir, manifest, seal, at),
+                )
+                if detail is not None:
+                    require("candidate and seal" in detail, f"unexpected approval binding error: {detail}")
+                if control == "fail-cross-repository-approval":
+                    require(mutated.get("repository") != manifest.get("repository"),
+                            "cross-repository approval still binds the candidate repository")
+                    require(mutated.get("repository") == plan_target(plan, "private")["repository"],
+                            "cross-repository approval does not name the other canary repository")
+                else:
+                    require(mutated.get("tag") != manifest.get("tag"),
+                            "cross-tag approval still binds the candidate tag")
+                    require(mutated.get("tag") == "beta-v0.0.1", "cross-tag approval does not name the other tag")
+            require_gate_acceptance("request gate", lambda: request_gate(plan, request, at))
+        elif control in ("fail-absent-approval-every-state", "fail-changed-approval-every-state"):
+            mode = "absent" if control == "fail-absent-approval-every-state" else "changed"
+            states_path = view["case_dir"] / "store" / "attempts" / "approval-states.json"
+            approval_path = view["case_dir"] / "store" / "tags" / "beta-v0.0.0" / "approval.json"
+            require(states_path.is_file(), "approval state fixture is missing")
+            require(approval_path.is_file(), "stored approval record is missing")
+            if states_path.is_file() and approval_path.is_file():
+                states_doc = read_json(states_path)
+                approval = read_json(approval_path)
+                detail = require_gate_rejection(
+                    "approval state fault",
+                    lambda: check_approval_state_faults(states_doc, {"beta-v0.0.0": approval}, mode),
+                )
+                if detail is not None:
+                    require(
+                        f"approval {mode} refused in every ledger state" in detail,
+                        f"unexpected approval state fault error: {detail}",
+                    )
+                    for state in protocol.LEDGER_STATES:
+                        require(f"{state}:" in detail, f"approval state fault gate omitted state {state}")
+            require(verified("beta-v0.0.0"), "baseline approval release is not verified")
             require_gate_acceptance("request gate", lambda: request_gate(plan, request, at))
     elif scenario == "evidence":
         if control == "pass-complete-evidence":
@@ -4912,6 +5767,59 @@ def _check_control(
                         require(actual_digest == expected["sha256"], "draft asset was overwritten by changed bytes")
                         require(changed.get("sha256") != expected["sha256"], "changed-bytes attempt did not change the digest")
             require_gate_acceptance("request gate", lambda: request_gate(plan, request, at))
+    elif scenario == "resume-authorisation":
+        tag = "beta-v0.0.0"
+        docs = tag_docs.get(tag, {})
+        entry = entries_by_tag.get(tag)
+        require(entry is not None and entry["state"] == "staged", "resume-authorisation baseline is not staged")
+        require(docs.get("manifest") is not None and docs.get("seal") is not None,
+                "resume-authorisation tag documents are missing")
+        approval_path = view["case_dir"] / "store" / "tags" / tag / "approval.json"
+        require(approval_path.is_file(), "resume-authorisation original approval is missing")
+        if approval_path.is_file() and entry is not None and target is not None:
+            approval = read_json(approval_path)
+            auth_path = view["case_dir"] / "store" / "tags" / tag / "resume-authorisation.json"
+            if control == "pass-fresh-resume-authorisation":
+                require(auth_path.is_file(), "fresh resume authorisation record is missing")
+                if auth_path.is_file():
+                    document = require_gate_acceptance(
+                        "resume authorisation",
+                        lambda: check_resume_authorisation(
+                            auth_path, plan, tag, request["repository"], request["commit"], approval, at
+                        ),
+                    )
+                    if isinstance(document, dict):
+                        require(
+                            document.get("purpose") == "resume"
+                            and document.get("original_approval_digest") == canonical_digest(approval),
+                            "fresh resume authorisation is not bound to the resume purpose and original approval",
+                        )
+            elif control == "fail-missing-fresh-resume-authorisation":
+                require(not auth_path.exists(), "missing resume authorisation record still exists")
+                detail = require_gate_rejection(
+                    "resume authorisation",
+                    lambda: check_resume_authorisation(
+                        auth_path, plan, tag, request["repository"], request["commit"], approval, at
+                    ),
+                )
+                if detail is not None:
+                    require(detail == "fresh resume authorisation is missing",
+                            f"unexpected missing resume authorisation error: {detail}")
+            else:
+                require(auth_path.is_file(), "reused approval attempt record is missing")
+                if auth_path.is_file():
+                    require(read_json(auth_path) == approval,
+                            "reused approval attempt does not copy the original approval")
+                    detail = require_gate_rejection(
+                        "resume authorisation",
+                        lambda: check_resume_authorisation(
+                            auth_path, plan, tag, request["repository"], request["commit"], approval, at
+                        ),
+                    )
+                    if detail is not None:
+                        require("reused original approval" in detail,
+                                f"unexpected reused approval error: {detail}")
+        require_gate_acceptance("request gate", lambda: request_gate(plan, request, at))
     elif scenario == "mirror":
         if control == "pass-create-only-mirror":
             require(verified("beta-v0.0.0"), "mirrored release is not verified")
@@ -5168,6 +6076,138 @@ def _check_control(
             require(view["observed"]["tag_count"] == 2 and view["observed"]["release_count"] == 2,
                     "expected two tags and two Releases in the bad-download control")
             require_gate_acceptance("request gate", lambda: request_gate(plan, request, at))
+    elif scenario == "prepublication-quarantine":
+        tag = "beta-v0.0.0"
+        if control == "pass-prepublication-draft-quarantine":
+            entry = entries_by_tag.get(tag)
+            require(
+                entry is not None and entry["state"] == "quarantined" and entry["release_id"] == 101,
+                "prepublication draft quarantine entry is missing or wrong",
+            )
+            docs = tag_docs.get(tag, {})
+            require(docs.get("seal") is not None and docs.get("manifest") is not None
+                    and docs.get("approval") is not None,
+                    "prepublication quarantine tag evidence is missing")
+            require(docs.get("receipt") is None, "prepublication draft quarantine has a publication receipt")
+            if entry is not None:
+                evidence = entry["evidence"]
+                require(evidence["publication_receipt_digest"] is None and evidence["verification_digest"] is None,
+                        "prepublication quarantine carries publication or verification evidence")
+            release_entry = releases.get(tag)
+            require(
+                release_entry is not None
+                and release_entry["record"]["state"] == "draft"
+                and release_entry["record"]["draft"] is True
+                and release_entry["record"]["id"] == 101,
+                "prepublication quarantine does not bind an observed draft Release",
+            )
+            history = view["ledger_history"]
+            snapshot_index = next(
+                (index for index in range(len(history) - 1, 0, -1)
+                 if any(item["tag"] == tag and item["state"] == "quarantined"
+                        for item in history[index].get("entries", []))),
+                None,
+            )
+            require(snapshot_index is not None and snapshot_index > 0,
+                    "ledger history lacks the quarantine transition")
+            if snapshot_index is not None and snapshot_index > 0:
+                previous = history[snapshot_index - 1]
+                observed = [release_entry["record"]["id"]] if release_entry else []
+                require_gate_acceptance(
+                    "prepublication quarantine",
+                    lambda: check_prepublication_quarantine(previous, ledger, observed, tag),
+                )
+                previous_entry = next(
+                    (item for item in previous.get("entries", []) if item["tag"] == tag), None
+                )
+                if previous_entry is not None and entry is not None:
+                    require(
+                        previous_entry["state"] in ("tagged", "staged")
+                        and previous_entry["evidence"]["approval_digest"]
+                        == entry["evidence"]["approval_digest"],
+                        "prepublication quarantine did not preserve approval alone",
+                    )
+            require_gate_acceptance("request gate", lambda: request_gate(plan, request, at))
+        else:
+            attempt_path = view["case_dir"] / "store" / "attempts" / "quarantine-attempt.json"
+            require(attempt_path.is_file(), "prepublication quarantine attempt record is missing")
+            if attempt_path.is_file():
+                attempt = read_json(attempt_path)
+                required_attempt = {"schema", "tag", "previous", "current", "observed_draft_ids"}
+                require(
+                    isinstance(attempt, dict)
+                    and set(attempt) == required_attempt
+                    and attempt.get("schema") == "canary-quarantine-attempt.v1"
+                    and attempt.get("tag") == tag,
+                    "prepublication quarantine attempt does not match the closed schema",
+                )
+                if isinstance(attempt, dict) and set(attempt) == required_attempt:
+                    detail = require_gate_rejection(
+                        "prepublication quarantine",
+                        lambda: check_prepublication_quarantine(
+                            attempt["previous"], attempt["current"], attempt["observed_draft_ids"], tag
+                        ),
+                    )
+                    if detail is not None:
+                        if control == "fail-duplicate-draft-id":
+                            require("duplicate draft release id" in detail,
+                                    f"unexpected duplicate draft id error: {detail}")
+                        elif control == "fail-absent-draft-id":
+                            require("requires an observed unique draft release_id" in detail,
+                                    f"unexpected absent draft id error: {detail}")
+                        else:
+                            require("fabricated quarantine evidence" in detail,
+                                    f"unexpected fabricated quarantine evidence error: {detail}")
+                    observed = attempt.get("observed_draft_ids")
+                    if control == "fail-duplicate-draft-id":
+                        require(
+                            isinstance(observed, list) and len(observed) > 1
+                            and len(set(observed)) != len(observed),
+                            "duplicate-draft-id attempt does not repeat a draft release id",
+                        )
+                    elif control == "fail-absent-draft-id":
+                        require(observed == [], "absent-draft-id attempt still observes a draft release id")
+                    else:
+                        current_entries = attempt["current"].get("entries", []) if isinstance(attempt.get("current"), dict) else []
+                        current_entry = next(
+                            (item for item in current_entries if isinstance(item, dict) and item.get("tag") == tag),
+                            None,
+                        )
+                        require(
+                            current_entry is not None
+                            and current_entry["evidence"]["publication_receipt_digest"] is not None
+                            and current_entry["evidence"]["verification_digest"] is not None,
+                            "fabricated-quarantine attempt lacks fabricated evidence",
+                        )
+            require_gate_acceptance("request gate", lambda: request_gate(plan, request, at))
+    elif scenario == "disabled-workflow":
+        workflow_path = view["case_dir"] / "store" / "workflow" / "reusable-release.yml"
+        attempt_path = view["case_dir"] / "store" / "attempts" / "workflow-live-effect.yml"
+        require(workflow_path.is_file(), "disabled workflow snapshot is missing")
+        if control == "pass-disabled-workflow-fails-closed":
+            if workflow_path.is_file():
+                detail = require_gate_acceptance(
+                    "disabled workflow",
+                    lambda: check_disabled_workflow(workflow_path.read_text(encoding="utf-8")),
+                )
+                if detail is not None:
+                    require(outcome_reason == detail, "recorded disabled workflow reason differs from the gate")
+            require(not attempt_path.exists(), "passing disabled workflow control has a live-effect attempt")
+        else:
+            require(attempt_path.is_file(), "live-effect workflow attempt is missing")
+            if workflow_path.is_file():
+                require_gate_acceptance(
+                    "disabled workflow baseline",
+                    lambda: check_disabled_workflow(workflow_path.read_text(encoding="utf-8")),
+                )
+            if attempt_path.is_file():
+                detail = require_gate_rejection(
+                    "disabled workflow",
+                    lambda: check_disabled_workflow(attempt_path.read_text(encoding="utf-8")),
+                )
+                if detail is not None:
+                    require("live effect path" in detail, f"unexpected live workflow error: {detail}")
+        require_gate_acceptance("request gate", lambda: request_gate(plan, request, at))
     elif scenario == "legacy-retirement":
         qualification = view["qualification"]
         require(isinstance(qualification, dict), "qualification record is missing")
@@ -5461,6 +6501,37 @@ def verify_case(
         ledger = {"schema": "release-ledger.v1", "repository": "canary-lab/canary-public", "entries": [], "discarded_attempts": []}
 
     tag_docs = _validate_tag_docs(plan, case_dir, inventory or make_inventory(request["repository"]), at, minisign, gaps)
+    for entry in ledger.get("entries", []):
+        tag = entry["tag"]
+        docs = tag_docs.get(tag, {})
+        seal = docs.get("seal")
+        if isinstance(seal, dict) and entry.get("bundle_digest") != seal.get("bundle_digest"):
+            gaps.append(f"ledger entry for {tag} does not match the stored seal bundle_digest")
+        if entry.get("state") == "verified":
+            receipt = docs.get("receipt")
+            if not isinstance(receipt, dict):
+                gaps.append(f"verified ledger entry for {tag} has no stored receipt")
+            elif entry["evidence"].get("publication_receipt_digest") != canonical_digest(receipt):
+                gaps.append(f"ledger entry for {tag} publication receipt digest differs from the stored receipt")
+            verification_path = case_dir / "store" / "tags" / tag / "verification.json"
+            if not verification_path.is_file():
+                gaps.append(f"verified ledger entry for {tag} has no stored verification record")
+            else:
+                try:
+                    verification = read_json(verification_path)
+                except json.JSONDecodeError:
+                    gaps.append(f"verified ledger entry for {tag} verification record is invalid JSON")
+                else:
+                    if (
+                        not isinstance(verification, dict)
+                        or verification.get("schema") != "canary-verification.v1"
+                        or verification.get("tag") != tag
+                        or verification.get("bundle_digest") != entry.get("bundle_digest")
+                        or verification.get("release_id") != entry.get("release_id")
+                    ):
+                        gaps.append(f"verified ledger entry for {tag} does not match the stored verification record")
+                    elif entry["evidence"].get("verification_digest") != canonical_digest(verification):
+                        gaps.append(f"ledger entry for {tag} verification digest differs from the stored verification record")
     releases = _validate_releases(case_dir, ledger, gaps)
     deployment = _validate_deployment(case_dir, ledger, tag_docs, releases, gaps)
     dependency = _validate_dependencies(case_dir, plan, at, gaps)

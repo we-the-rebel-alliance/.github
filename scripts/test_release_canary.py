@@ -139,6 +139,40 @@ class PlanValidation(unittest.TestCase):
             canary.validate_plan(bad)
 
 
+class LedgerEvidenceFailClosed(unittest.TestCase):
+    def test_ledger_requires_explicit_stored_digests(self):
+        book = canary.LedgerBook("canary-lab/canary-public")
+        tag_object = "b" * 40
+        commit = "a" * 40
+        with self.assertRaisesRegex(canary.CanaryProblem, "bundle_digest"):
+            book.add_entry("beta-v0.0.0", "0.0.0-beta", commit, tag_object)
+        with self.assertRaisesRegex(canary.CanaryProblem, "bundle_digest"):
+            book.add_entry(
+                "beta-v0.0.0", "0.0.0-beta", commit, tag_object,
+                bundle_digest=None, approval_digest="c" * 64,
+            )
+        with self.assertRaisesRegex(canary.CanaryProblem, "approval_digest"):
+            book.add_entry(
+                "beta-v0.0.0", "0.0.0-beta", commit, tag_object,
+                bundle_digest="d" * 64, approval_digest=None,
+            )
+        patch = book.add_entry(
+            "beta-v0.0.0", "0.0.0-beta", commit, tag_object,
+            bundle_digest="d" * 64, approval_digest="c" * 64,
+        )
+        book.set_state(patch, "staged", None)
+        book.set_state(patch, "published", 101)
+        with self.assertRaisesRegex(canary.CanaryProblem, "publication receipt digest"):
+            book.set_state(patch, "verified", 101, verification_digest="e" * 64)
+        with self.assertRaisesRegex(canary.CanaryProblem, "verification digest"):
+            book.set_state(patch, "verified", 101, publication_receipt_digest="f" * 64)
+        book.set_state(
+            patch, "verified", 101,
+            publication_receipt_digest="f" * 64, verification_digest="e" * 64,
+        )
+        self.assertEqual(book.document["entries"][0]["state"], "verified")
+
+
 class RealReleaseContractInputs(unittest.TestCase):
     def test_the_canary_uses_the_real_positive_vectors_and_validators(self):
         templates = canary.positive_templates()

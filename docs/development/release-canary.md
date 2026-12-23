@@ -42,17 +42,21 @@ an outcome label or a hand-written rejection reason.
 |---|---|---|
 | `canary-targets` | signed public and signed private releases | product target and wrong runner |
 | `signing` | valid minisign signature | tampered signature and partial key configuration |
+| `seal` | current seal binds the manifest and ledger digest | missing, changed and duplicate seal digests |
 | `exception` | bounded reviewed exception | expired exception and missing exception |
 | `counter` | next numeric patch and a real 9 to 10 counter exercise | malformed counter and skipped patch |
 | `workflow-identity` | matching issuer and callee | wrong issuer, wrong callee and untrusted check issuer |
-| `approval` | current approval binds operator, dependencies, policy, checks, candidate and seal | lost approval after the tag exists |
+| `approval` | current approval binds operator, dependencies, policy, checks, candidate and seal | lost approval, cross-repository and cross-tag approvals, absent and changed approvals on every ledger state |
 | `evidence` | complete evidence | independent missing, duplicate and extra evidence gates |
 | `interrupted-upload` | owned draft resumed and verified | foreign draft and changed bytes on resume |
+| `resume-authorisation` | separate fresh resume authorisation bound to the original approval | missing fresh authorisation and the reused original approval |
 | `mirror` | create-only mirror matches the seal | mirror collision leaves foreign bytes intact |
 | `upstream-receipt` | matching verified dependency receipt | changed commit, changed digest and quarantined upstream |
 | `spent-patch` | spent tag stays spent and the next patch succeeds | reuse of a spent tag and move or delete attempt |
 | `final-root-check` | all root checks pass | last root check fails and the previous inventory stays intact |
 | `publish-recovery` | lost publish response reconciles to one verified Release | bad download is quarantined and deployment does not advance |
+| `prepublication-quarantine` | observed unique draft quarantine preserves approval alone | duplicate or absent draft IDs and fabricated quarantine evidence |
+| `disabled-workflow` | disabled workflow guard fails closed before any Release or artifact effect path | a live publish or upload effect path is refused |
 | `legacy-retirement` | legacy route retires after complete current qualification | retirement before qualification is refused |
 
 For each control the verifier independently recomputes and checks:
@@ -75,8 +79,8 @@ For each control the verifier independently recomputes and checks:
 
 A control whose real gate is still pending is recorded in `PENDING_GATES`. Its result is reported as `unverified`, it
 never appears in verified controls, and it cannot count toward coverage or qualification. The current synthetic run
-executes an executable local gate for every control; later integrations replace those gates with the real `#31` to
-`#33` implementations.
+executes an executable local gate for every control; live protected-workflow execution remains in the
+offline-versus-live canary gap below.
 
 ## Legacy retirement qualification
 
@@ -153,8 +157,11 @@ accept it.
 - **#33 promotion** is simulated locally with executable draft, mirror, recovery and quarantine gates. The join is to
   drive draft staging, resume, mirror, reconciliation and quarantine through the real promotion implementation and
   record its real remote refs and Release IDs.
-- **Production canary** remains to be run by the owner or delegate on disposable public and private repositories. No
-  real job, ref, Release, provider, secret or GitHub write is performed by this change.
+- **Offline-versus-live canary gap:** every control in this document is exercised offline with synthetic local
+  stores. Live disposable public and private canary runs need GitHub and publisher credentials that are unavailable
+  offline, so they remain a production canary gap and are not claimed or faked here. No real job, ref, Release,
+  provider, secret or GitHub write is performed by this change.
+- **Production canary** remains to be run by the owner or delegate on disposable public and private repositories.
 - **Publication** stays disabled. `validate_publication_preconditions` still refuses with `#31` to `#34`, and the
   workflow still fails closed before any artifact upload or Release write.
 - The synthetic simulation covers the canary protocol and ledger, not the six profile build matrices or a provider
