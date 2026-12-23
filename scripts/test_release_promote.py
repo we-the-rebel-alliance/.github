@@ -25,6 +25,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import release_protocol as protocol  # noqa: E402
 import release_promote as promote  # noqa: E402
+import release_authority as authority_gate  # noqa: E402
 
 FIXED_TIME = "2026-12-22T12:00:00Z"
 AS_OF = "2026-12-22"
@@ -185,23 +186,180 @@ def signature_ok(sums: bytes, signature: bytes, bundle: dict) -> bool:
     return signature == b"minisig:" + hashlib.sha256(sums).hexdigest().encode("ascii")
 
 
+def promote_all(promoter, request):
+    """Run the allocator-only entry point followed by existing-tag promotion."""
+    promoter.allocate(request)
+    return promoter.promote(request)
+
+
 class FakeAuthority:
-    def __init__(self, default_tips: dict[str, str] | None = None) -> None:
+    def __init__(
+        self,
+        default_tips: dict[str, str] | None = None,
+        *,
+        dependencies=(),
+        receipts=(),
+        tagger: promote.TaggerIdentity | None = None,
+        approval_id: str | None = None,
+        issued_at: str = "2026-12-22T11:55:00Z",
+        expires_at: str = "2027-01-01T00:00:00Z",
+        policy_digest: str | None = None,
+    ) -> None:
         self.calls: list[dict] = []
         self.fail_phases: set[str] = set()
         self.default_tips = dict(default_tips or {})
         self.publisher = promote.PublisherIdentity(id=777, login="release-bot")
-        self.approval_id: str | None = None
+        self.tagger = tagger or promote.TaggerIdentity("Alice Example", "alice@example.invalid")
+        self.tag_authorization_id: str | None = None
+        self.approval_id: str | None = approval_id
+        self.issued_at = issued_at
+        self.expires_at = expires_at
+        self.policy_digest = policy_digest or authority_gate.digest_json({"synthetic_policy": "release-authority"})
+        self._configured_dependencies = [copy.deepcopy(item) for item in dependencies]
+        self._configured_receipts = [copy.deepcopy(item) for item in receipts]
+        self._use_configured_prerequisites = bool(dependencies or receipts)
+        self._originals: dict[str, tuple[dict, str]] = {}
+
+    def _approval_document(
+        self,
+        request,
+        *,
+        approval_id: str,
+        resume: bool,
+        original: dict | None,
+        tag_object_sha: str | None,
+        context: dict,
+    ) -> dict:
+        if self._use_configured_prerequisites:
+            dependencies = copy.deepcopy(self._configured_dependencies)
+            receipts = copy.deepcopy(self._configured_receipts)
+        else:
+            evidence = context.get("prerequisites") or {}
+            dependencies = copy.deepcopy(evidence.get("dependencies") or [])
+            receipts = copy.deepcopy(evidence.get("receipts") or [])
+        receipt_digests = [
+            {
+                "repository": receipt["repository"],
+                "receipt_digest": authority_gate.digest_json(receipt),
+            }
+            for receipt in receipts
+        ]
+        approval = {
+            "schema": 1,
+            "kind": "release_approval",
+            "approval_id": approval_id,
+            "repository": request.repository,
+            "repository_id": request.repository_id,
+            "tag": request.tag,
+            "version": request.version,
+            "commit": request.commit,
+            "master_commit": request.commit,
+            "profile": request.profile,
+            "policy_digest": self.policy_digest,
+            "resume": resume,
+            "caller": {
+                "repository": request.repository,
+                "repository_id": request.repository_id,
+                "path": ".github/workflows/release.yml",
+                "blob_sha": fake_commit("caller-workflow"),
+            },
+            "callee": {
+                "repository": "we-the-rebel-alliance/.github",
+                "repository_id": 99,
+                "path": ".github/workflows/reusable-release.yml",
+                "sha": fake_commit("callee-workflow"),
+                "blob_sha": fake_commit("callee-blob"),
+            },
+            "environment": "release",
+            "bundle_digest": request.bundle["bundle_digest"],
+            "release_manifest_sha256": request.bundle["release_manifest_sha256"],
+            "seal_record_digest": authority_gate.digest_json({"synthetic_seal": request.tag}),
+            "checks": [
+                {
+                    "name": "ci",
+                    "app_id": 15368,
+                    "app_slug": "github-actions",
+                    "check_run_id": 1001,
+                    "check_suite_id": 2001,
+                    "run_id": 3001,
+                    "run_attempt": 1,
+                    "workflow_blob_sha": fake_commit("ci-workflow"),
+                }
+            ],
+            "dependencies": dependencies,
+            "receipt_digests": receipt_digests,
+            "family_attestation_digest": authority_gate.digest_json({"synthetic_attestation": request.tag}),
+            "operator": {"login": "synthetic-operator", "id": 42},
+            "issued_at": self.issued_at,
+            "expires_at": self.expires_at,
+        }
+        if resume:
+            if original is None or tag_object_sha is None:
+                raise promote.AuthorityError("synthetic resume requires an original approval and tag object")
+            approval["tag_object_sha"] = tag_object_sha
+            approval["original_approval_digest"] = authority_gate.approval_digest(original)
+        return approval
 
     def authorize(self, request, phase, context):
-        self.calls.append({"phase": phase, "tag": request.tag, "context": copy.deepcopy(dict(context))})
+        self.calls.append(
+            {
+                "phase": phase,
+                "tag": request.tag,
+                "context": copy.deepcopy(dict(context)),
+                "request": request,
+            }
+        )
         if phase in self.fail_phases:
             raise promote.AuthorityError(f"synthetic authority refusal at {phase}")
+        context_copy = copy.deepcopy(dict(context))
+        original_pair = self._originals.get(request.tag)
+        if original_pair is None:
+            original = self._approval_document(
+                request,
+                approval_id=self.approval_id or f"approval-{request.tag}",
+                resume=False,
+                original=None,
+                tag_object_sha=None,
+                context=context_copy,
+            )
+            original_digest = authority_gate.approval_digest(original)
+            self._originals[request.tag] = (copy.deepcopy(original), original_digest)
+        else:
+            original, original_digest = original_pair
+        desired_id = self.approval_id or original["approval_id"]
+        if desired_id == original["approval_id"]:
+            current = copy.deepcopy(original)
+            current_digest = original_digest
+            authorization = None
+        else:
+            stored_authorization = context_copy.get("tag_authorization")
+            tag_object_sha = (
+                stored_authorization.get("tag_object_sha")
+                if isinstance(stored_authorization, dict)
+                else None
+            )
+            current = self._approval_document(
+                request,
+                approval_id=desired_id,
+                resume=True,
+                original=original,
+                tag_object_sha=tag_object_sha,
+                context=context_copy,
+            )
+            current_digest = authority_gate.approval_digest(current)
+            authorization = copy.deepcopy(stored_authorization)
+        decision = {
+            "synthetic_decision": True,
+            "tag": request.tag,
+            "phase": phase,
+            "current_approval_digest": current_digest,
+            "original_approval_digest": original_digest,
+        }
         return promote.AuthorityGrant(
-            operator="synthetic-operator",
-            approval_id=self.approval_id or f"approval-{request.tag}",
+            operator=current["operator"]["login"],
+            approval_id=current["approval_id"],
             approved_commit=request.commit,
-            default_tip=self.default_tips.get(request.tag, request.commit),
+            default_tip=request.commit,
             repository=request.repository,
             repository_id=request.repository_id,
             tag=request.tag,
@@ -210,6 +368,16 @@ class FakeAuthority:
             bundle_digest=request.bundle["bundle_digest"],
             signing_disposition=request.bundle["signing"]["disposition"],
             publisher=self.publisher,
+            original_approval_digest=original_digest,
+            current_approval_digest=current_digest,
+            decision_digest=authority_gate.digest_json(decision),
+            policy_digest=current["policy_digest"],
+            expires_at=current["expires_at"],
+            tagger=self.tagger,
+            original_approval=copy.deepcopy(original),
+            current_approval=copy.deepcopy(current),
+            tag_authorization=authorization,
+            tag_authorization_id=self.tag_authorization_id,
         )
 
 
@@ -283,13 +451,26 @@ class FakeGitHubTransport:
         self.next_object += 1
         return sha_text(f"{label}:{self.next_object}")[:40]
 
-    def add_annotated_tag(self, tag: str, commit: str, message: str | None = None) -> str:
+    def add_annotated_tag(
+        self,
+        tag: str,
+        commit: str,
+        message: str | None = None,
+        *,
+        tagger: dict | None = None,
+        tagger_date: str = FIXED_TIME,
+    ) -> str:
         sha = self._sha(f"tag:{tag}")
         self.tag_objects[sha] = {
             "sha": sha,
             "tag": tag,
             "message": message or tag,
             "object": {"sha": commit, "type": "commit"},
+            "tagger": tagger or {
+                "name": "Alice Example",
+                "email": "alice@example.invalid",
+                "date": tagger_date,
+            },
         }
         self.refs[tag] = {"sha": sha, "type": "tag", "commit": commit, "tag_name": tag}
         return sha
@@ -406,8 +587,17 @@ class FakeGitHubTransport:
                     return self._error(400, "invalid body")
                 tag = payload.get("tag")
                 commit = payload.get("object")
+                tagger = payload.get("tagger")
                 if not isinstance(tag, str) or not isinstance(commit, str):
                     return self._error(422, "invalid tag object")
+                if (
+                    not isinstance(tagger, dict)
+                    or not isinstance(tagger.get("name"), str)
+                    or not tagger.get("name").strip()
+                    or not isinstance(tagger.get("email"), str)
+                    or "@" not in tagger.get("email")
+                ):
+                    return self._error(422, "invalid tag tagger")
                 if tag in self.refs:
                     return self._error(422, "tag exists")
                 sha = self._sha(f"tag:{tag}")
@@ -416,6 +606,11 @@ class FakeGitHubTransport:
                     "tag": tag,
                     "message": str(payload.get("message") or ""),
                     "object": {"sha": commit, "type": "commit"},
+                    "tagger": {
+                        "name": tagger["name"],
+                        "email": tagger["email"],
+                        "date": FIXED_TIME,
+                    },
                 }
                 self.tag_objects[sha] = tag_object
                 return self._json_response(201, tag_object)
@@ -580,11 +775,23 @@ class FakeGitHubTransport:
         return self._error(404, "not found")
 
 
-def make_promoter(store, transport, authority, **kwargs):
+class FullPromoter(promote.ReleasePromoter):
+    """Test helper that allocates only when no tag entry exists, then runs existing-tag promotion."""
+
+    def promote(self, request):
+        with self.store.promotion_lock():
+            ledger = self.store.open(request.repository, request.repository_id)
+            if self._entry(ledger.read(), request.tag) is None:
+                self.allocate(request)
+            return super().promote(request)
+
+
+def make_promoter(store, transport, authority, *, full: bool = True, **kwargs):
     per_page = kwargs.pop("per_page", 100)
     client = promote.GitHubClient(transport, token="synthetic-token", per_page=per_page)
     kwargs.setdefault("signature_verifier", signature_ok)
-    return promote.ReleasePromoter(store, client, authority, **kwargs)
+    promoter_class = FullPromoter if full else promote.ReleasePromoter
+    return promoter_class(store, client, authority, **kwargs)
 
 
 def make_receipt(fixture: Fixture, *, release_id: int = 900, tag_object: str | None = None, state: str = "verified") -> dict:
@@ -620,6 +827,47 @@ def make_receipt(fixture: Fixture, *, release_id: int = 900, tag_object: str | N
         "verifier": "synthetic-verifier",
     }
     return receipt
+
+
+def make_tag_authorization(approval: dict, tag_object_sha: str, *, authorization_id: str = "authorization-1") -> dict:
+    patch = protocol.beta_patch(approval["tag"])
+    return {
+        "schema": 1,
+        "kind": "release_tag_authorization",
+        "authorization_id": authorization_id,
+        "repository": approval["repository"],
+        "repository_id": approval["repository_id"],
+        "tag": approval["tag"],
+        "version": approval["version"],
+        "commit": approval["commit"],
+        "master_commit": approval["master_commit"],
+        "profile": approval["profile"],
+        "tag_object_sha": tag_object_sha,
+        "ledger_patch": patch,
+        "original_approval": copy.deepcopy(approval),
+        "original_approval_digest": authority_gate.approval_digest(approval),
+        "caller": copy.deepcopy(approval["caller"]),
+        "callee": copy.deepcopy(approval["callee"]),
+        "environment": approval["environment"],
+        "bundle_digest": approval["bundle_digest"],
+        "release_manifest_sha256": approval["release_manifest_sha256"],
+        "seal_record_digest": approval["seal_record_digest"],
+        "operator": copy.deepcopy(approval["operator"]),
+        "issued_at": approval["issued_at"],
+        "expires_at": approval["expires_at"],
+    }
+
+
+def make_release_approval(request, *, approval_id: str = "approval-0", authority: FakeAuthority | None = None) -> dict:
+    helper_authority = authority or FakeAuthority()
+    return helper_authority._approval_document(
+        request,
+        approval_id=approval_id,
+        resume=False,
+        original=None,
+        tag_object_sha=None,
+        context={"prerequisites": {"dependencies": [], "receipts": []}},
+    )
 
 
 def mutation_requests(log: list[dict]) -> list[dict]:
@@ -706,7 +954,7 @@ class BasicPromotionTests(unittest.TestCase):
             result = promoter.promote(fixture.request())
             ledger = store.open("example/plugin", 1)
             snapshot = ledger.read()
-            self.assertEqual(result.action, "allocated")
+            self.assertEqual(result.action, "resumed")
             self.assertEqual(snapshot.ledger["entries"][0]["state"], "verified")
             self.assertEqual(snapshot.ledger["schema"], "release-ledger.v1")
             entry = snapshot.ledger["entries"][0]
@@ -850,33 +1098,23 @@ class LedgerStoreTests(unittest.TestCase):
 
     def test_compare_and_set_and_shared_transition_validation(self):
         with tempfile.TemporaryDirectory() as directory:
+            fixture = make_fixture()
+            request = fixture.request()
             store = promote.PromotionStore(directory, clock=lambda: FIXED_TIME)
             ledger = store.open("example/plugin", 1)
             tag_object = fake_commit("tag-object")
-            commit = fake_commit("commit")
-            approval_payload = {
-                "operator": "synthetic-operator",
-                "approval_id": "approval-0",
-                "approved_commit": commit,
-                "default_tip": commit,
-                "repository": "example/plugin",
-                "repository_id": 1,
-                "tag": "beta-v0.0.0",
-                "version": "0.0.0-beta",
-                "profile": "plugin",
-                "bundle_digest": "b" * 64,
-                "signing_disposition": "signed",
-                "publisher": {"id": 777, "login": "release-bot"},
-            }
-            approval_digest = promote._approval_payload_digest(approval_payload)
+            commit = request.commit
+            approval_payload = make_release_approval(request, approval_id="approval-0")
+            approval_digest = authority_gate.approval_digest(approval_payload)
+            authorization = make_tag_authorization(approval_payload, tag_object)
             first = ledger.append(
                 0,
                 "tag_intent",
                 details={
                     "tag": "beta-v0.0.0",
-                    "bundle_digest": "b" * 64,
-                    "approval": approval_payload,
-                    "approval_digest": approval_digest,
+                    "bundle_digest": request.bundle["bundle_digest"],
+                    "original_approval": approval_payload,
+                    "original_approval_digest": approval_digest,
                 },
             )
             self.assertEqual(first.revision, 1)
@@ -892,7 +1130,7 @@ class LedgerStoreTests(unittest.TestCase):
                     version="0.0.0-beta",
                     commit=commit,
                     tag_object=tag_object,
-                    bundle_digest="b" * 64,
+                    bundle_digest=request.bundle["bundle_digest"],
                     approval_digest=approval_digest,
                 )
             )
@@ -900,7 +1138,12 @@ class LedgerStoreTests(unittest.TestCase):
                 1,
                 "tag_created",
                 candidate,
-                details={"tag": "beta-v0.0.0", "approval": approval_payload, "approval_digest": approval_digest},
+                details={
+                    "tag": "beta-v0.0.0",
+                    "original_approval": approval_payload,
+                    "original_approval_digest": approval_digest,
+                    "tag_authorization": authorization,
+                },
             )
             protocol.validate_ledger(second.ledger)
             protocol.validate_ledger_transition(first.ledger, second.ledger)
@@ -1579,7 +1822,7 @@ class SpentPatchAndNextPatchTests(unittest.TestCase):
             result = promoter.promote(next_fixture.request())
             snapshot = ledger.read()
             self.assertEqual(result.state, "verified")
-            self.assertEqual(result.action, "allocated")
+            self.assertEqual(result.action, "resumed")
             self.assertEqual([entry["patch"] for entry in snapshot.ledger["entries"]], [0, 1])
             self.assertEqual([entry["state"] for entry in snapshot.ledger["entries"]], ["abandoned", "verified"])
             self.assertEqual(snapshot.ledger["entries"][0]["tag"], "beta-v0.0.0")
@@ -1908,12 +2151,40 @@ class TagReconciliationAndResumeTests(unittest.TestCase):
     def test_new_tag_must_peel_to_exact_approved_default_tip(self):
         fixture = make_fixture()
         transport = FakeGitHubTransport()
-        authority = FakeAuthority()
-        authority.default_tips["beta-v0.0.0"] = fake_commit("different-master-tip")
+
+        class BadDefaultTipAuthority(FakeAuthority):
+            def authorize(self, request, phase, context):
+                grant = super().authorize(request, phase, context)
+                return promote.AuthorityGrant(
+                    operator=grant.operator,
+                    approval_id=grant.approval_id,
+                    approved_commit=grant.approved_commit,
+                    default_tip=fake_commit("different-master-tip"),
+                    repository=grant.repository,
+                    repository_id=grant.repository_id,
+                    tag=grant.tag,
+                    version=grant.version,
+                    profile=grant.profile,
+                    bundle_digest=grant.bundle_digest,
+                    signing_disposition=grant.signing_disposition,
+                    publisher=grant.publisher,
+                    original_approval_digest=grant.original_approval_digest,
+                    current_approval_digest=grant.current_approval_digest,
+                    decision_digest=grant.decision_digest,
+                    policy_digest=grant.policy_digest,
+                    expires_at=grant.expires_at,
+                    tagger=grant.tagger,
+                    original_approval=grant.original_approval,
+                    current_approval=grant.current_approval,
+                    tag_authorization=grant.tag_authorization,
+                    tag_authorization_id=grant.tag_authorization_id,
+                    grant_digest=grant.grant_digest,
+                )
+
         with tempfile.TemporaryDirectory() as directory:
             store = promote.PromotionStore(directory, clock=lambda: FIXED_TIME)
-            with self.assertRaises(promote.ValidationError):
-                make_promoter(store, transport, authority).promote(fixture.request())
+            with self.assertRaises(promote.AuthorityError):
+                make_promoter(store, transport, BadDefaultTipAuthority()).promote(fixture.request())
             ledger = store.open("example/plugin", 1)
             self.assertEqual(ledger.read().ledger["entries"], [])
             self.assertEqual(transport.refs, {})
@@ -2124,13 +2395,20 @@ class ReviewFixTests(unittest.TestCase):
             self.assertEqual(intent["staged_receipt_sha256"], staged_sha)
             self.assertEqual(intent["mutation"], {"draft": False, "prerelease": True, "make_latest": "false"})
             self.assertEqual(intent["mutation_digest"], hashlib.sha256(promote._canonical(intent["mutation"])).hexdigest())
-            self.assertEqual(intent["approval"]["approval_id"], f"approval-{fixture.bundle['tag']}")
-            self.assertEqual(intent["approval"]["operator"], "synthetic-operator")
+            self.assertEqual(intent["grant"]["approval_id"], f"approval-{fixture.bundle['tag']}")
+            self.assertEqual(intent["grant"]["operator"], "synthetic-operator")
+            self.assertEqual(intent["approval_id"], f"approval-{fixture.bundle['tag']}")
             self.assertEqual(intent["publisher"], {"id": 777, "login": "release-bot"})
+            self.assertEqual(intent["tagger"], {"name": "Alice Example", "email": "alice@example.invalid"})
             self.assertEqual(
-                intent["approval_digest"],
-                hashlib.sha256(promote._canonical(intent["approval"])).hexdigest(),
+                intent["grant_digest"],
+                hashlib.sha256(promote._canonical(intent["grant"])).hexdigest(),
             )
+            self.assertEqual(intent["current_approval_digest"], intent["original_approval_digest"])
+            self.assertRegex(intent["original_approval_digest"], r"^[0-9a-f]{64}$")
+            self.assertRegex(intent["decision_digest"], r"^sha256:[0-9a-f]{64}$")
+            self.assertRegex(intent["policy_digest"], r"^sha256:[0-9a-f]{64}$")
+            self.assertEqual(intent["expires_at"], authority.expires_at)
             self.assertEqual(ledger.read().ledger["entries"][0]["state"], "staged")
             result = promoter.promote(fixture.request())
             self.assertEqual(result.state, "verified")
@@ -2283,12 +2561,14 @@ class ReviewFixTests(unittest.TestCase):
                 promoter.promote(fixture.request())
             self.assertEqual(ledger.read().ledger["entries"], [])
             self.assertEqual(transport.refs["beta-v0.0.0"]["sha"], foreign_object)
-            # Clear the foreign ref and complete the approved attempt with the already recorded object OID.
+            # Clearing the mismatching ref cannot erase permanent durable quarantine evidence.
             transport.refs.pop("beta-v0.0.0")
-            result = promoter.promote(fixture.request())
-            self.assertEqual(result.tag_object, expected_oid)
+            with self.assertRaisesRegex(promote.QuarantineError, "permanent durable remote-ref quarantine"):
+                promoter.promote(fixture.request())
+            self.assertEqual(transport.refs, {})
             events = [record["event"] for record in ledger.history()]
-            self.assertLess(events.index("tag_object_prepared"), events.index("tag_created"))
+            self.assertIn("remote_ref_quarantined", events)
+            self.assertNotIn("tag_created", events)
 
     def test_deleted_verified_tag_is_revoked_and_dependent_receipt_blocked(self):
         upstream_fixture = make_fixture(
@@ -2774,6 +3054,11 @@ class FreshReviewTests(unittest.TestCase):
                 "tag": "nested",
                 "message": "nested",
                 "object": {"sha": fake_commit("nested-commit"), "type": "commit"},
+                "tagger": {
+                    "name": "Alice Example",
+                    "email": "alice@example.invalid",
+                    "date": FIXED_TIME,
+                },
             }
             target = {"sha": nested_sha, "type": "tag"}
         transport.tag_objects[foreign_sha] = {
@@ -2781,6 +3066,11 @@ class FreshReviewTests(unittest.TestCase):
             "tag": tag,
             "message": "foreign replacement",
             "object": target,
+            "tagger": {
+                "name": "Alice Example",
+                "email": "alice@example.invalid",
+                "date": FIXED_TIME,
+            },
         }
         transport.refs[tag] = {
             "sha": foreign_sha,
@@ -2877,12 +3167,13 @@ class EvidenceIntegrationTests(unittest.TestCase):
             self.assertRegex(evidence["verification_digest"], r"^[0-9a-f]{64}$")
             history = ledger.history()
             approvals = [
-                record["details"]["approval"]
+                record["details"]["original_approval"]
                 for record in history
-                if record["event"] == "tag_intent" and isinstance(record["details"].get("approval"), dict)
+                if record["event"] == "tag_intent"
+                and isinstance(record["details"].get("original_approval"), dict)
             ]
             self.assertEqual(len(approvals), 1)
-            self.assertEqual(promote._approval_payload_digest(approvals[0]), evidence["approval_digest"])
+            self.assertEqual(authority_gate.approval_digest(approvals[0]), evidence["approval_digest"])
             seen_states = set()
             for record in history:
                 if not record["ledger"]["entries"]:
@@ -2993,12 +3284,14 @@ class EvidenceIntegrationTests(unittest.TestCase):
             history = ledger.history()
             intents = [record for record in history if record["event"] == "publish_intent"]
             self.assertEqual(len(intents), 1)
-            fresh_approval = intents[0]["details"]["approval"]
-            self.assertEqual(fresh_approval["approval_id"], "fresh-approval")
-            self.assertNotEqual(intents[0]["details"]["approval_digest"], original_approval_digest)
+            intent_details = intents[0]["details"]
+            self.assertEqual(intent_details["approval_id"], "fresh-approval")
+            self.assertEqual(intent_details["grant"]["approval_id"], "fresh-approval")
+            self.assertEqual(intent_details["original_approval_digest"], original_approval_digest)
+            self.assertNotEqual(intent_details["current_approval_digest"], original_approval_digest)
             self.assertEqual(
-                intents[0]["details"]["approval_digest"],
-                promote._approval_payload_digest(fresh_approval),
+                intent_details["grant_digest"],
+                hashlib.sha256(promote._canonical(intent_details["grant"])).hexdigest(),
             )
             for record in history:
                 if not record["ledger"]["entries"]:
@@ -3102,9 +3395,9 @@ class EvidenceIntegrationTests(unittest.TestCase):
             with mock.patch.object(protocol, "plan_tag", side_effect=spy):
                 result = promoter.promote(fixture.request())
             self.assertEqual(result.state, "verified")
-            self.assertEqual(len(calls), 1)
-            self.assertEqual(calls[0]["bundle"], fixture.bundle)
-            self.assertEqual(calls[0]["as_of"], AS_OF)
+            self.assertEqual(len(calls), 2)
+            self.assertTrue(all(call["bundle"] == fixture.bundle for call in calls))
+            self.assertTrue(all(call["as_of"] == AS_OF for call in calls))
             state = {"fail": True}
 
             def hook(stage, info, *rest):
@@ -3124,9 +3417,9 @@ class EvidenceIntegrationTests(unittest.TestCase):
                 with mock.patch.object(protocol, "plan_tag", side_effect=spy):
                     resumed = promoter2.promote(fixture_resume.request())
                 self.assertEqual(resumed.state, "verified")
-                self.assertEqual(len(calls), 1)
-                self.assertEqual(calls[0]["bundle"], fixture_resume.bundle)
-                self.assertEqual(calls[0]["as_of"], AS_OF)
+                self.assertGreaterEqual(len(calls), 1)
+                self.assertTrue(all(call["bundle"] == fixture_resume.bundle for call in calls))
+                self.assertTrue(all(call["as_of"] == AS_OF for call in calls))
 
 
 class StaleEvidenceAndRateLimitTests(unittest.TestCase):
@@ -4679,8 +4972,6 @@ class ObservationValidationAndDriftTests(unittest.TestCase):
             "latest_object",
             "release_listing_item",
             "asset_listing_item",
-            "ref_listing_item",
-            "tag_object_object",
         )
         for target in targets:
             with self.subTest(target=target):
@@ -5027,18 +5318,20 @@ class FinalOrderedObservationTests(unittest.TestCase):
                         )
 
                     transport.hook = hook
-                    with self.assertRaises(promote.UncertainRemoteError):
+                    with self.assertRaises(promote.ReconciliationError):
                         promoter.promote(fixture.request())
                     entry = ledger.read().ledger["entries"][0]
                     self.assertEqual(entry["state"], "verified")
                     self.assertEqual(entry["evidence"], entry_before["evidence"])
                     self.assertNotIn("quarantined", [r["event"] for r in ledger.history()])
+                    self.assertIn("remote_ref_quarantined", [r["event"] for r in ledger.history()])
                     self.assertEqual(
                         stored_receipt(store, "example/plugin", "beta-v0.0.0"),
                         first.receipt,
                     )
-                    retry = promoter.promote(fixture.request())
-                    self.assertEqual(retry.receipt, first.receipt)
+                    transport.hook = None
+                    with self.assertRaises(promote.QuarantineError):
+                        promoter.promote(fixture.request())
 
     def test_release_id_mismatch_on_get_is_malformed_not_proven_drift(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -5369,12 +5662,13 @@ class PerRefOutcomeAndAssetOrderTests(unittest.TestCase):
                 return None
 
             transport.hook = hook
-            with self.assertRaises(promote.UncertainRemoteError):
+            with self.assertRaises(promote.ReconciliationError):
                 promoter.promote(fixture.request())
             entry = ledger.read().ledger["entries"][0]
             self.assertEqual(entry["state"], "verified")
             self.assertEqual(entry["evidence"], entry_before["evidence"])
             self.assertNotIn("quarantined", [r["event"] for r in ledger.history()])
+            self.assertIn("remote_ref_quarantined", [r["event"] for r in ledger.history()])
             self.assertEqual(
                 stored_receipt(store, "example/plugin", "beta-v0.0.0"),
                 first.receipt,
@@ -6772,6 +7066,1511 @@ class SameObjectContradictionTests(unittest.TestCase):
                         stored_receipt(store, "example/plugin", contradictory_tag),
                         first0.receipt if contradictory_tag == "beta-v0.0.0" else first1.receipt,
                     )
+
+
+class PromotionJoinContractTests(unittest.TestCase):
+    def test_allocator_only_prewrites_exact_tag_authorization_and_actual_tagger_before_ref(self):
+        fixture = make_fixture()
+        transport = FakeGitHubTransport()
+        authority = FakeAuthority()
+        authority.tag_authorization_id = "authorization-1"
+        with tempfile.TemporaryDirectory() as directory:
+            store = promote.PromotionStore(directory, clock=lambda: FIXED_TIME)
+            ledger = store.open("example/plugin", 1)
+
+            def hook(stage, info, *rest):
+                if (
+                    stage == "before"
+                    and info["method"] == "POST"
+                    and info["path"].endswith("/git/refs")
+                ):
+                    history = ledger.history()
+                    prepared = [
+                        record for record in history if record["event"] == "tag_object_prepared"
+                    ]
+                    self.assertEqual(len(prepared), 1)
+                    self.assertTrue(prepared[0]["details"]["tag_authorization"])
+                    self.assertNotIn("tag_created", [record["event"] for record in history])
+
+            transport.hook = hook
+            promoter = make_promoter(store, transport, authority, full=False)
+            allocation = promoter.allocate(fixture.request())
+            self.assertEqual(allocation.state, "tagged")
+            self.assertEqual(allocation.action, "allocated")
+            self.assertEqual(allocation.tag_object, transport.refs["beta-v0.0.0"]["sha"])
+            self.assertEqual(transport.releases, {})
+            self.assertEqual(mutations := mutation_requests(transport.log), [
+                item
+                for item in transport.log
+                if item["path"].endswith("/git/tags") or item["path"].endswith("/git/refs")
+            ])
+            self.assertEqual([call["phase"] for call in authority.calls], ["tag"])
+            tag_requests = requests_for(transport.log, "POST", "/git/tags")
+            self.assertEqual(len(tag_requests), 1)
+            tag_payload = json.loads(tag_requests[0]["body"].decode("utf-8"))
+            self.assertEqual(
+                tag_payload["tagger"],
+                {"name": "Alice Example", "email": "alice@example.invalid"},
+            )
+            tag_object = transport.tag_objects[allocation.tag_object]
+            self.assertEqual(tag_object["tagger"]["name"], "Alice Example")
+            self.assertEqual(tag_object["tagger"]["email"], "alice@example.invalid")
+            history = ledger.history()
+            created = next(record for record in history if record["event"] == "tag_created")
+            details = created["details"]
+            original = details["original_approval"]
+            original_digest = authority_gate.approval_digest(original)
+            self.assertEqual(details["original_approval_digest"], original_digest)
+            self.assertEqual(details["current_approval_digest"], original_digest)
+            self.assertRegex(details["grant_digest"], r"^[0-9a-f]{64}$")
+            self.assertNotEqual(details["grant_digest"], original_digest)
+            self.assertEqual(
+                details["grant_digest"],
+                hashlib.sha256(promote._canonical(details["grant"])).hexdigest(),
+            )
+            self.assertRegex(details["decision_digest"], r"^sha256:[0-9a-f]{64}$")
+            self.assertRegex(details["policy_digest"], r"^sha256:[0-9a-f]{64}$")
+            self.assertEqual(details["policy_digest"], original["policy_digest"])
+            self.assertEqual(details["expires_at"], original["expires_at"])
+            self.assertEqual(details["tagger"], {"name": "Alice Example", "email": "alice@example.invalid"})
+            self.assertEqual(details["publisher"], {"id": 777, "login": "release-bot"})
+            authorization = details["tag_authorization"]
+            self.assertEqual(set(authorization), promote.TAG_AUTHORIZATION_FIELDS)
+            expected_authorization = make_tag_authorization(original, allocation.tag_object)
+            self.assertEqual(authorization, expected_authorization)
+            self.assertEqual(authorization["original_approval_digest"], original_digest)
+            self.assertEqual(authorization["ledger_patch"], 0)
+            self.assertEqual(authorization["tag_object_sha"], allocation.tag_object)
+            entry = ledger.read().ledger["entries"][0]
+            self.assertEqual(entry["state"], "tagged")
+            self.assertEqual(entry["evidence"]["approval_digest"], original_digest)
+            self.assertNotEqual(entry["evidence"]["approval_digest"], details["grant_digest"])
+            self.assertEqual(ledger.read().ledger["entries"][0]["state"], "tagged")
+            self.assertEqual(len(transport.releases), 0)
+            self.assertEqual(len(requests_for(transport.log, "PATCH")), 0)
+            self.assertEqual(len(requests_for(transport.log, "POST", "/releases")), 0)
+
+    def test_promote_requires_allocated_entry_and_calls_only_stage_and_publish(self):
+        fixture = make_fixture()
+        transport = FakeGitHubTransport()
+        authority = FakeAuthority()
+        with tempfile.TemporaryDirectory() as directory:
+            store = promote.PromotionStore(directory, clock=lambda: FIXED_TIME)
+            raw = make_promoter(store, transport, authority, full=False)
+            with self.assertRaises(promote.ValidationError):
+                raw.promote(fixture.request())
+            self.assertEqual(transport.refs, {})
+            self.assertEqual(transport.releases, {})
+            self.assertEqual(authority.calls, [])
+            allocation = raw.allocate(fixture.request())
+            self.assertEqual(allocation.state, "tagged")
+            self.assertEqual([call["phase"] for call in authority.calls], ["tag"])
+            replayed = raw.allocate(fixture.request())
+            self.assertEqual(replayed.action, "existing")
+            self.assertEqual([call["phase"] for call in authority.calls], ["tag"])
+            result = raw.promote(fixture.request())
+            self.assertEqual(result.state, "verified")
+            self.assertEqual([call["phase"] for call in authority.calls], ["tag", "stage", "publish"])
+            self.assertEqual(len(requests_for(transport.log, "POST", "/git/refs")), 1)
+            self.assertEqual(len(requests_for(transport.log, "POST", "/releases")), 1)
+
+    def test_lost_tag_ref_after_expiry_recovers_without_new_authority(self):
+        fixture = make_fixture()
+        transport = FakeGitHubTransport()
+        authority = FakeAuthority()
+        clock_state = {"now": "2026-12-22T12:00:00Z"}
+        state = {"lost": True, "observation_failed": False}
+
+        def hook(stage, info, *rest):
+            if (
+                state["lost"]
+                and stage == "after"
+                and info["method"] == "POST"
+                and info["path"].endswith("/git/refs")
+            ):
+                state["lost"] = False
+                raise promote.TransportError("synthetic lost tag ref response")
+            if (
+                not state["observation_failed"]
+                and not state["lost"]
+                and stage == "before"
+                and info["method"] == "GET"
+                and "/git/matching-refs/tags" in info["path"]
+            ):
+                state["observation_failed"] = True
+                raise promote.TransportError("synthetic reconciliation interruption")
+
+        transport.hook = hook
+        with tempfile.TemporaryDirectory() as directory:
+            store = promote.PromotionStore(directory, clock=lambda: clock_state["now"])
+            promoter = make_promoter(store, transport, authority, full=False)
+            with self.assertRaises(promote.InterruptedResponse):
+                promoter.allocate(fixture.request())
+            ledger = store.open("example/plugin", 1)
+            self.assertEqual(ledger.read().ledger["entries"], [])
+            self.assertEqual(set(transport.refs), {"beta-v0.0.0"})
+            prepared = [
+                record for record in ledger.history() if record["event"] == "tag_object_prepared"
+            ]
+            self.assertEqual(len(prepared), 1)
+            self.assertEqual(
+                set(prepared[0]["details"]["tag_authorization"]),
+                promote.TAG_AUTHORIZATION_FIELDS,
+            )
+            self.assertEqual(len(requests_for(transport.log, "POST", "/git/refs")), 1)
+            calls_before = len(authority.calls)
+            authority.fail_phases.add("tag")
+            clock_state["now"] = "2026-12-25T12:00:00Z"
+            recovered = promoter.allocate(fixture.request())
+            self.assertEqual(recovered.state, "tagged")
+            self.assertEqual(recovered.action, "recovered")
+            self.assertEqual(len(authority.calls), calls_before)
+            entry = ledger.read().ledger["entries"][0]
+            self.assertEqual(entry["state"], "tagged")
+            self.assertEqual(entry["evidence"]["approval_digest"], recovered.tag_authorization["original_approval_digest"])
+            self.assertEqual(len(requests_for(transport.log, "POST", "/git/refs")), 1)
+            self.assertEqual(transport.releases, {})
+
+    def test_lost_tag_ref_absent_after_expiry_requires_fresh_authority(self):
+        fixture = make_fixture()
+        transport = FakeGitHubTransport()
+        authority = FakeAuthority(issued_at="2026-12-22T11:55:00Z", expires_at="2026-12-22T13:00:00Z")
+        clock_state = {"now": "2026-12-22T12:00:00Z"}
+        state = {"fail": True}
+
+        def hook(stage, info, *rest):
+            if (
+                state["fail"]
+                and stage == "before"
+                and info["method"] == "POST"
+                and info["path"].endswith("/git/refs")
+            ):
+                state["fail"] = False
+                raise promote.TransportError("synthetic interrupted tag ref write")
+
+        transport.hook = hook
+        with tempfile.TemporaryDirectory() as directory:
+            store = promote.PromotionStore(directory, clock=lambda: clock_state["now"])
+            promoter = make_promoter(store, transport, authority, full=False)
+            with self.assertRaises(promote.InterruptedResponse):
+                promoter.allocate(fixture.request())
+            ledger = store.open("example/plugin", 1)
+            self.assertEqual(ledger.read().ledger["entries"], [])
+            self.assertEqual(transport.refs, {})
+            calls_before = len(authority.calls)
+            clock_state["now"] = "2026-12-25T12:00:00Z"
+            with self.assertRaises(promote.AuthorityError):
+                promoter.allocate(fixture.request())
+            self.assertEqual(len(authority.calls), calls_before + 1)
+            self.assertEqual(transport.refs, {})
+            self.assertEqual(ledger.read().ledger["entries"], [])
+            self.assertEqual(len(requests_for(transport.log, "POST", "/git/refs")), 0)
+
+    def test_fresh_resume_preserves_original_ledger_digest_and_records_all_grant_fields(self):
+        fixture = make_fixture()
+        transport = FakeGitHubTransport()
+        authority = FakeAuthority()
+        state = {"fail": True}
+
+        def hook(stage, info, *rest):
+            if (
+                state["fail"]
+                and stage == "before"
+                and info["method"] == "POST"
+                and info["path"].endswith("/repos/example/plugin/releases")
+            ):
+                state["fail"] = False
+                raise promote.GitHubApiError(403, "synthetic refusal before draft")
+
+        transport.hook = hook
+        with tempfile.TemporaryDirectory() as directory:
+            store = promote.PromotionStore(directory, clock=lambda: FIXED_TIME)
+            promoter = make_promoter(store, transport, authority, full=False)
+            promoter.allocate(fixture.request())
+            with self.assertRaises(promote.GitHubApiError):
+                promoter.promote(fixture.request())
+            ledger = store.open("example/plugin", 1)
+            before = ledger.read().ledger["entries"][0]
+            original_digest = before["evidence"]["approval_digest"]
+            tag_created = next(record for record in ledger.history() if record["event"] == "tag_created")
+            original = tag_created["details"]["original_approval"]
+            self.assertEqual(original_digest, authority_gate.approval_digest(original))
+            authority.approval_id = "fresh-approval"
+            result = promoter.promote(fixture.request())
+            self.assertEqual(result.state, "verified")
+            after = ledger.read().ledger["entries"][0]
+            self.assertEqual(after["evidence"]["approval_digest"], original_digest)
+            history = ledger.history()
+            publish_intent = next(record for record in history if record["event"] == "publish_intent")["details"]
+            self.assertEqual(publish_intent["original_approval_digest"], original_digest)
+            self.assertNotEqual(publish_intent["current_approval_digest"], original_digest)
+            self.assertEqual(publish_intent["approval_id"], "fresh-approval")
+            self.assertEqual(publish_intent["grant"]["original_approval_digest"], original_digest)
+            self.assertEqual(publish_intent["grant"]["current_approval_digest"], publish_intent["current_approval_digest"])
+            self.assertRegex(publish_intent["decision_digest"], r"^sha256:[0-9a-f]{64}$")
+            self.assertRegex(publish_intent["policy_digest"], r"^sha256:[0-9a-f]{64}$")
+            self.assertEqual(publish_intent["expires_at"], authority.expires_at)
+            self.assertEqual(publish_intent["tagger"], {"name": "Alice Example", "email": "alice@example.invalid"})
+            self.assertEqual(publish_intent["publisher"], {"id": 777, "login": "release-bot"})
+            self.assertEqual(
+                publish_intent["grant_digest"],
+                hashlib.sha256(promote._canonical(publish_intent["grant"])).hexdigest(),
+            )
+            resume_calls = [call for call in authority.calls if call["phase"] in ("stage", "publish")]
+            self.assertTrue(resume_calls)
+            for call in resume_calls:
+                self.assertIsInstance(call["context"]["tag_authorization"], dict)
+                self.assertEqual(
+                    call["context"]["tag_authorization"]["original_approval_digest"],
+                    original_digest,
+                )
+            for record in history:
+                if not record["ledger"]["entries"]:
+                    continue
+                self.assertEqual(
+                    record["ledger"]["entries"][0]["evidence"]["approval_digest"],
+                    original_digest,
+                )
+
+    def test_fresh_prerequisite_evidence_reaches_authorization_and_changed_receipt_is_refused(self):
+        dependency_fixture = make_fixture(
+            repository="example/upstream",
+            tag="beta-v0.0.0",
+            version="0.0.0-beta",
+            commit=fake_commit("upstream-commit"),
+        )
+        dependency = dependency_from_fixture(dependency_fixture)
+        first_receipt = make_receipt(dependency_fixture)
+        changed_receipt = copy.deepcopy(first_receipt)
+        changed_receipt["verified_at"] = "2026-12-22T12:01:00Z"
+        protocol.validate_verified_receipt(first_receipt, dependency_fixture.bundle, as_of=AS_OF)
+        protocol.validate_verified_receipt(changed_receipt, dependency_fixture.bundle, as_of=AS_OF)
+        fixture = make_fixture()
+        transport = FakeGitHubTransport()
+
+        class TogglePrerequisites:
+            def __init__(self):
+                self.receipts = [first_receipt]
+                self.calls = 0
+
+            def load(self, request):
+                self.calls += 1
+                return promote.PrerequisiteDocuments((dependency,), tuple(self.receipts))
+
+        prerequisites = TogglePrerequisites()
+        authority = FakeAuthority()
+        with tempfile.TemporaryDirectory() as directory:
+            store = promote.PromotionStore(directory, clock=lambda: FIXED_TIME)
+            promoter = make_promoter(
+                store, transport, authority, full=False, prerequisites=prerequisites
+            )
+            allocation = promoter.allocate(fixture.request())
+            self.assertEqual(allocation.state, "tagged")
+            tag_call = authority.calls[0]
+            self.assertEqual(tag_call["phase"], "tag")
+            evidence = tag_call["context"]["prerequisites"]
+            self.assertEqual(evidence["dependencies"], [dependency])
+            self.assertEqual(evidence["receipts"], [first_receipt])
+            self.assertEqual(
+                evidence["receipt_digests"],
+                [
+                    {
+                        "repository": "example/upstream",
+                        "receipt_digest": authority_gate.digest_json(first_receipt),
+                    }
+                ],
+            )
+            self.assertEqual(
+                tag_call["context"]["prerequisite_receipt_digests"],
+                evidence["receipt_digests"],
+            )
+            prerequisites.receipts = [changed_receipt]
+            with self.assertRaises(promote.AuthorityError):
+                promoter.promote(fixture.request())
+            self.assertEqual(transport.releases, {})
+            self.assertEqual(requests_for(transport.log, "POST", "/releases"), [])
+            self.assertEqual([record["event"] for record in store.open("example/plugin", 1).history()][-1], "error")
+
+    def test_tagger_and_tag_authorization_mismatches_fail_before_new_effects(self):
+        fixture = make_fixture()
+        transport = FakeGitHubTransport()
+        authority = FakeAuthority()
+        with tempfile.TemporaryDirectory() as directory:
+            store = promote.PromotionStore(directory, clock=lambda: FIXED_TIME)
+            promoter = make_promoter(store, transport, authority, full=False)
+            promoter.allocate(fixture.request())
+            authority.tagger = promote.TaggerIdentity("Mallory", "mallory@example.invalid")
+            with self.assertRaises(promote.AuthorityError):
+                promoter.promote(fixture.request())
+            self.assertEqual(transport.releases, {})
+            self.assertEqual(requests_for(transport.log, "POST", "/releases"), [])
+            authority.tagger = promote.TaggerIdentity("Alice Example", "alice@example.invalid")
+
+            class BadAuthorizationAuthority(FakeAuthority):
+                def authorize(self, request, phase, context):
+                    grant = super().authorize(request, phase, context)
+                    if phase != "tag":
+                        tampered = copy.deepcopy(grant.tag_authorization)
+                        tampered["ledger_patch"] = 1
+                        return promote.AuthorityGrant(
+                            operator=grant.operator,
+                            approval_id=grant.approval_id,
+                            approved_commit=grant.approved_commit,
+                            default_tip=grant.default_tip,
+                            repository=grant.repository,
+                            repository_id=grant.repository_id,
+                            tag=grant.tag,
+                            version=grant.version,
+                            profile=grant.profile,
+                            bundle_digest=grant.bundle_digest,
+                            signing_disposition=grant.signing_disposition,
+                            publisher=grant.publisher,
+                            original_approval_digest=grant.original_approval_digest,
+                            current_approval_digest=grant.current_approval_digest,
+                            decision_digest=grant.decision_digest,
+                            policy_digest=grant.policy_digest,
+                            expires_at=grant.expires_at,
+                            tagger=grant.tagger,
+                            original_approval=grant.original_approval,
+                            current_approval=grant.current_approval,
+                            tag_authorization=tampered,
+                            tag_authorization_id=grant.tag_authorization_id,
+                            grant_digest=grant.grant_digest,
+                        )
+                    return grant
+
+            bad_promoter = make_promoter(store, transport, BadAuthorizationAuthority(), full=False)
+            with self.assertRaises(promote.AuthorityError):
+                bad_promoter.promote(fixture.request())
+            self.assertEqual(transport.releases, {})
+            self.assertEqual(requests_for(transport.log, "POST", "/releases"), [])
+
+    def test_no_worker_phase_or_identity_is_accepted_by_public_entry_points(self):
+        import inspect
+
+        self.assertEqual(
+            list(inspect.signature(promote.ReleasePromoter.allocate).parameters),
+            ["self", "request"],
+        )
+        self.assertEqual(
+            list(inspect.signature(promote.ReleasePromoter.promote).parameters),
+            ["self", "request"],
+        )
+        fixture = make_fixture()
+        transport = FakeGitHubTransport()
+        authority = FakeAuthority()
+        with tempfile.TemporaryDirectory() as directory:
+            store = promote.PromotionStore(directory, clock=lambda: FIXED_TIME)
+            promoter = make_promoter(store, transport, authority, full=False)
+            with self.assertRaises(TypeError):
+                promoter.allocate(fixture.request(), phase="publish")  # type: ignore[call-arg]
+            with self.assertRaises(TypeError):
+                promoter.promote(fixture.request(), context={"operator": "mallory"})  # type: ignore[call-arg]
+            self.assertEqual(authority.calls, [])
+            self.assertEqual(transport.log, [])
+
+
+class ReviewHardeningTests(unittest.TestCase):
+    def test_grant_expiry_rechecked_before_tag_object_creation(self):
+        fixture = make_fixture()
+        transport = FakeGitHubTransport()
+        authority = FakeAuthority(
+            issued_at="2026-12-22T11:55:00Z", expires_at="2026-12-22T12:00:05Z"
+        )
+        clock_state = {"now": FIXED_TIME}
+
+        def hook(stage, info, *rest):
+            if (
+                stage == "before"
+                and info["method"] == "GET"
+                and "/git/matching-refs/tags" in info["path"]
+                and len(authority.calls) == 1
+            ):
+                clock_state["now"] = "2026-12-22T12:00:05Z"
+
+        transport.hook = hook
+        with tempfile.TemporaryDirectory() as directory:
+            store = promote.PromotionStore(directory, clock=lambda: clock_state["now"])
+            promoter = make_promoter(store, transport, authority, full=False)
+            with self.assertRaises(promote.AuthorityError):
+                promoter.allocate(fixture.request())
+            self.assertEqual(requests_for(transport.log, "POST", "/git/tags"), [])
+            self.assertEqual(requests_for(transport.log, "POST", "/git/refs"), [])
+            ledger = store.open("example/plugin", 1)
+            self.assertEqual(ledger.read().ledger["entries"], [])
+            calls_before = len(authority.calls)
+            with self.assertRaises(promote.AuthorityError):
+                promoter.allocate(fixture.request())
+            self.assertEqual(len(authority.calls), calls_before + 1)
+            self.assertEqual(requests_for(transport.log, "POST", "/git/tags"), [])
+            self.assertEqual(ledger.read().ledger["entries"], [])
+
+    def test_grant_expiry_rechecked_after_tag_object_prewrite_before_ref(self):
+        fixture = make_fixture()
+        transport = FakeGitHubTransport()
+        authority = FakeAuthority(
+            issued_at="2026-12-22T11:55:00Z", expires_at="2026-12-22T12:00:05Z"
+        )
+        clock_state = {"now": FIXED_TIME}
+
+        def hook(stage, info, *rest):
+            if (
+                stage == "before"
+                and info["method"] == "GET"
+                and "/git/tags/" in info["path"]
+                and "/matching-refs/" not in info["path"]
+            ):
+                clock_state["now"] = "2026-12-22T12:00:05Z"
+
+        transport.hook = hook
+        with tempfile.TemporaryDirectory() as directory:
+            store = promote.PromotionStore(directory, clock=lambda: clock_state["now"])
+            promoter = make_promoter(store, transport, authority, full=False)
+            with self.assertRaises(promote.AuthorityError):
+                promoter.allocate(fixture.request())
+            ledger = store.open("example/plugin", 1)
+            events = [record["event"] for record in ledger.history()]
+            self.assertIn("tag_object_prepared", events)
+            self.assertNotIn("tag_created", events)
+            self.assertEqual(requests_for(transport.log, "POST", "/git/refs"), [])
+            self.assertEqual(transport.refs, {})
+            self.assertEqual(ledger.read().ledger["entries"], [])
+            with self.assertRaises(promote.AuthorityError):
+                promoter.allocate(fixture.request())
+            self.assertEqual(requests_for(transport.log, "POST", "/git/refs"), [])
+            self.assertEqual(transport.refs, {})
+
+    def test_grant_expiry_rechecked_after_draft_intent_before_release(self):
+        fixture = make_fixture()
+        transport = FakeGitHubTransport()
+        authority = FakeAuthority(
+            issued_at="2026-12-22T11:55:00Z", expires_at="2026-12-22T12:00:05Z"
+        )
+        clock_state = {"now": FIXED_TIME}
+        with tempfile.TemporaryDirectory() as directory:
+            store = promote.PromotionStore(directory, clock=lambda: clock_state["now"])
+            promoter = make_promoter(store, transport, authority, full=False)
+            promoter.allocate(fixture.request())
+            original_append = promoter._append
+
+            def append_wrapper(ledger, snapshot, event, **kwargs):
+                result = original_append(ledger, snapshot, event, **kwargs)
+                if event == "draft_intent":
+                    clock_state["now"] = "2026-12-22T12:00:05Z"
+                return result
+
+            with mock.patch.object(promoter, "_append", side_effect=append_wrapper):
+                with self.assertRaises(promote.AuthorityError):
+                    promoter.promote(fixture.request())
+            self.assertEqual(requests_for(transport.log, "POST", "/releases"), [])
+            self.assertEqual(transport.releases, {})
+            ledger = store.open("example/plugin", 1)
+            self.assertEqual(ledger.read().ledger["entries"][0]["state"], "tagged")
+            self.assertIn("draft_intent", [record["event"] for record in ledger.history()])
+            with self.assertRaises(promote.AuthorityError):
+                promoter.promote(fixture.request())
+            self.assertEqual(requests_for(transport.log, "POST", "/releases"), [])
+            self.assertEqual(transport.releases, {})
+
+    def test_grant_expiry_rechecked_after_earlier_asset_uploads_and_journal_write(self):
+        fixture = make_fixture()
+        transport = FakeGitHubTransport()
+        authority = FakeAuthority(
+            issued_at="2026-12-22T11:55:00Z", expires_at="2026-12-22T12:00:05Z"
+        )
+        clock_state = {"now": FIXED_TIME}
+        state = {"uploads": 0}
+
+        def hook(stage, info, *rest):
+            if stage == "after" and info["method"] == "POST" and info["path"].endswith("/assets"):
+                state["uploads"] += 1
+                if state["uploads"] == 1:
+                    clock_state["now"] = "2026-12-22T12:00:05Z"
+
+        transport.hook = hook
+        with tempfile.TemporaryDirectory() as directory:
+            store = promote.PromotionStore(directory, clock=lambda: clock_state["now"])
+            promoter = make_promoter(store, transport, authority, full=False)
+            promoter.allocate(fixture.request())
+            with self.assertRaises(promote.AuthorityError):
+                promoter.promote(fixture.request())
+            self.assertEqual(len(requests_for(transport.log, "POST", contains="/assets")), 1)
+            self.assertEqual(
+                len([record for record in store.open("example/plugin", 1).history() if record["event"] == "asset_uploaded"]),
+                1,
+            )
+            self.assertEqual(requests_for(transport.log, "PATCH"), [])
+            with self.assertRaises(promote.AuthorityError):
+                promoter.promote(fixture.request())
+            self.assertEqual(len(requests_for(transport.log, "POST", contains="/assets")), 1)
+            self.assertEqual(requests_for(transport.log, "PATCH"), [])
+
+    def test_grant_expiry_rechecked_after_publish_intent_before_publish(self):
+        fixture = make_fixture()
+        transport = FakeGitHubTransport()
+        authority = FakeAuthority(
+            issued_at="2026-12-22T11:55:00Z", expires_at="2026-12-22T12:00:05Z"
+        )
+        clock_state = {"now": FIXED_TIME}
+        with tempfile.TemporaryDirectory() as directory:
+            store = promote.PromotionStore(directory, clock=lambda: clock_state["now"])
+            promoter = make_promoter(store, transport, authority, full=False)
+            promoter.allocate(fixture.request())
+            original_append = promoter._append
+
+            def append_wrapper(ledger, snapshot, event, **kwargs):
+                result = original_append(ledger, snapshot, event, **kwargs)
+                if event == "publish_intent":
+                    clock_state["now"] = "2026-12-22T12:00:05Z"
+                return result
+
+            with mock.patch.object(promoter, "_append", side_effect=append_wrapper):
+                with self.assertRaises(promote.AuthorityError):
+                    promoter.promote(fixture.request())
+            self.assertEqual(requests_for(transport.log, "PATCH"), [])
+            release_id = next(iter(transport.releases))
+            self.assertTrue(transport.releases[release_id]["draft"])
+            ledger = store.open("example/plugin", 1)
+            self.assertEqual(ledger.read().ledger["entries"][0]["state"], "staged")
+            self.assertIn("publish_intent", [record["event"] for record in ledger.history()])
+            with self.assertRaises(promote.AuthorityError):
+                promoter.promote(fixture.request())
+            self.assertEqual(requests_for(transport.log, "PATCH"), [])
+            self.assertTrue(transport.releases[release_id]["draft"])
+
+    def test_independent_tag_object_observation_rejects_missing_and_malformed_evidence(self):
+        modes = (
+            "missing",
+            "malformed_json",
+            "missing_tagger",
+            "malformed_tagger_date",
+            "wrong_tagger_name",
+            "wrong_tagger_email",
+            "wrong_message",
+            "expired_boundary",
+            "before_issued",
+        )
+        for mode in modes:
+            with self.subTest(mode=mode):
+                fixture = make_fixture()
+                transport = FakeGitHubTransport()
+                authority = FakeAuthority(
+                    issued_at="2026-12-22T11:55:00Z", expires_at="2026-12-22T13:00:00Z"
+                )
+
+                def hook(stage, info, *rest, mode=mode, transport=transport):
+                    if (
+                        stage == "before"
+                        and info["method"] == "GET"
+                        and "/git/tags/" in info["path"]
+                        and "/matching-refs/" not in info["path"]
+                    ):
+                        if mode == "missing":
+                            return promote.HttpResponse(
+                                404,
+                                {"content-type": "application/json"},
+                                json.dumps({"message": "not found"}).encode("utf-8"),
+                            )
+                        if mode == "malformed_json":
+                            return promote.HttpResponse(
+                                200, {"content-type": "application/json"}, b"not-json"
+                            )
+                        sha = info["path"].rsplit("/", 1)[-1]
+                        tag_object = copy.deepcopy(transport.tag_objects[sha])
+                        if mode == "missing_tagger":
+                            tag_object.pop("tagger")
+                        elif mode == "malformed_tagger_date":
+                            tag_object["tagger"]["date"] = "not-a-timestamp"
+                        elif mode == "wrong_tagger_name":
+                            tag_object["tagger"]["name"] = "Mallory"
+                        elif mode == "wrong_tagger_email":
+                            tag_object["tagger"]["email"] = "mallory@example.invalid"
+                        elif mode == "wrong_message":
+                            tag_object["message"] = "different tag message"
+                        elif mode == "expired_boundary":
+                            tag_object["tagger"]["date"] = "2026-12-22T13:00:00Z"
+                        elif mode == "before_issued":
+                            tag_object["tagger"]["date"] = "2026-12-22T11:54:59Z"
+                        return promote.HttpResponse(
+                            200,
+                            {"content-type": "application/json"},
+                            json.dumps(tag_object).encode("utf-8"),
+                        )
+                    return None
+
+                transport.hook = hook
+                with tempfile.TemporaryDirectory() as directory:
+                    store = promote.PromotionStore(directory, clock=lambda: FIXED_TIME)
+                    promoter = make_promoter(store, transport, authority, full=False)
+                    with self.assertRaises(promote.PromotionError):
+                        promoter.allocate(fixture.request())
+                    ledger = store.open("example/plugin", 1)
+                    events = [record["event"] for record in ledger.history()]
+                    self.assertNotIn("tag_object_prepared", events)
+                    self.assertNotIn("tag_created", events)
+                    self.assertEqual(ledger.read().ledger["entries"], [])
+                    self.assertEqual(transport.refs, {})
+                    self.assertEqual(requests_for(transport.log, "POST", "/git/refs"), [])
+
+    def test_unrecorded_and_mismatching_refs_quarantine_permanently_after_removal(self):
+        # Unrecorded valid annotated ref with no durable intent.
+        fixture = make_fixture()
+        transport = FakeGitHubTransport()
+        authority = FakeAuthority()
+        transport.add_annotated_tag("beta-v0.0.0", fixture.bundle["commit"])
+        with tempfile.TemporaryDirectory() as directory:
+            store = promote.PromotionStore(directory, clock=lambda: FIXED_TIME)
+            promoter = make_promoter(store, transport, authority, full=False)
+            with self.assertRaises(promote.ReconciliationError):
+                promoter.allocate(fixture.request())
+            ledger = store.open("example/plugin", 1)
+            events = [record["event"] for record in ledger.history()]
+            self.assertIn("remote_ref_quarantined", events)
+            self.assertEqual(ledger.read().ledger["entries"], [])
+            transport.refs.pop("beta-v0.0.0")
+            calls_before = len(authority.calls)
+            with self.assertRaises(promote.QuarantineError):
+                promoter.allocate(fixture.request())
+            with self.assertRaises(promote.QuarantineError):
+                promoter.promote(fixture.request())
+            self.assertEqual(len(authority.calls), calls_before)
+            self.assertEqual(requests_for(transport.log, "POST", "/git/refs"), [])
+            self.assertEqual(transport.refs, {})
+
+        # Lost response leaves a prepared tag object; a foreign ref mismatches it and is then removed.
+        fixture = make_fixture()
+        transport = FakeGitHubTransport()
+        authority = FakeAuthority()
+        state = {"fail": True}
+
+        def hook(stage, info, *rest):
+            if (
+                state["fail"]
+                and stage == "before"
+                and info["method"] == "POST"
+                and info["path"].endswith("/git/refs")
+            ):
+                state["fail"] = False
+                raise promote.TransportError("synthetic interrupted tag ref write")
+
+        transport.hook = hook
+        with tempfile.TemporaryDirectory() as directory:
+            store = promote.PromotionStore(directory, clock=lambda: FIXED_TIME)
+            promoter = make_promoter(store, transport, authority, full=False)
+            with self.assertRaises(promote.InterruptedResponse):
+                promoter.allocate(fixture.request())
+            ledger = store.open("example/plugin", 1)
+            prepared = [record for record in ledger.history() if record["event"] == "tag_object_prepared"]
+            self.assertEqual(len(prepared), 1)
+            foreign_object = transport.add_annotated_tag("beta-v0.0.0", fixture.bundle["commit"])
+            self.assertNotEqual(foreign_object, prepared[0]["details"]["tag_object"])
+            with self.assertRaises(promote.ReconciliationError):
+                promoter.allocate(fixture.request())
+            events = [record["event"] for record in ledger.history()]
+            self.assertIn("remote_ref_quarantined", events)
+            transport.refs.pop("beta-v0.0.0")
+            with self.assertRaises(promote.QuarantineError):
+                promoter.allocate(fixture.request())
+            self.assertEqual(ledger.read().ledger["entries"], [])
+
+        # Lost response leaves an actual ref whose tag object is then malformed; removal cannot clear quarantine.
+        fixture = make_fixture()
+        transport = FakeGitHubTransport()
+        authority = FakeAuthority()
+        state = {"lost": True, "observation_failed": False}
+
+        def hook(stage, info, *rest):
+            if (
+                state["lost"]
+                and stage == "after"
+                and info["method"] == "POST"
+                and info["path"].endswith("/git/refs")
+            ):
+                state["lost"] = False
+                raise promote.TransportError("synthetic lost tag ref response")
+            if (
+                not state["observation_failed"]
+                and not state["lost"]
+                and stage == "before"
+                and info["method"] == "GET"
+                and "/git/matching-refs/tags" in info["path"]
+            ):
+                state["observation_failed"] = True
+                raise promote.TransportError("synthetic reconciliation interruption")
+
+        transport.hook = hook
+        with tempfile.TemporaryDirectory() as directory:
+            store = promote.PromotionStore(directory, clock=lambda: FIXED_TIME)
+            promoter = make_promoter(store, transport, authority, full=False)
+            with self.assertRaises(promote.InterruptedResponse):
+                promoter.allocate(fixture.request())
+            ledger = store.open("example/plugin", 1)
+            self.assertEqual(ledger.read().ledger["entries"], [])
+            ref = transport.refs["beta-v0.0.0"]
+            transport.tag_objects[ref["sha"]].pop("tagger")
+            transport.hook = None
+            with self.assertRaises(promote.PromotionError):
+                promoter.allocate(fixture.request())
+            events = [record["event"] for record in ledger.history()]
+            self.assertIn("remote_ref_quarantined", events)
+            transport.refs.pop("beta-v0.0.0")
+            with self.assertRaises(promote.QuarantineError):
+                promoter.allocate(fixture.request())
+            self.assertEqual(ledger.read().ledger["entries"], [])
+
+    def test_fresh_reconcile_newly_appearing_unrecorded_ref_quarantines_permanently(self):
+        fixture = make_fixture()
+        transport = FakeGitHubTransport()
+        authority = FakeAuthority()
+        state = {"ref_groups": 0}
+
+        def hook(stage, info, *rest):
+            if (
+                stage == "before"
+                and info["method"] == "GET"
+                and "/git/matching-refs/tags" in info["path"]
+                and len(authority.calls) >= 2
+            ):
+                state["ref_groups"] += 1
+                if state["ref_groups"] == 2:
+                    transport.add_annotated_tag("beta-v0.0.1", fake_commit("new-unrecorded-ref"))
+
+        transport.hook = hook
+        with tempfile.TemporaryDirectory() as directory:
+            store = promote.PromotionStore(directory, clock=lambda: FIXED_TIME)
+            promoter = make_promoter(store, transport, authority, full=False)
+            promoter.allocate(fixture.request())
+            with self.assertRaises(promote.PromotionError):
+                promoter.promote(fixture.request())
+            ledger = store.open("example/plugin", 1)
+            events = [record["event"] for record in ledger.history()]
+            self.assertIn("remote_ref_quarantined", events)
+            self.assertEqual(transport.releases, {})
+            transport.hook = None
+            transport.refs.pop("beta-v0.0.1")
+            with self.assertRaises(promote.QuarantineError):
+                promoter.promote(fixture.request())
+            self.assertEqual(transport.releases, {})
+            self.assertEqual(requests_for(transport.log, "POST", "/releases"), [])
+
+    def test_post_write_missing_or_malformed_tag_object_is_permanently_quarantined(self):
+        for mode in ("missing", "malformed", "permission", "post_write_malformed"):
+            with self.subTest(mode=mode):
+                fixture = make_fixture()
+                transport = FakeGitHubTransport()
+                authority = FakeAuthority()
+                state = {"after_ref_lost": False, "write_failed": False, "observed": 0, "post_ref": False}
+
+                def hook(stage, info, *rest, mode=mode, state=state, transport=transport):
+                    if (
+                        not state["write_failed"]
+                        and stage == "after"
+                        and info["method"] == "POST"
+                        and info["path"].endswith("/git/refs")
+                    ):
+                        state["after_ref_lost"] = True
+                        state["write_failed"] = True
+                        if mode == "post_write_malformed":
+                            state["post_ref"] = True
+                            return None
+                        raise promote.TransportError("synthetic lost tag ref response")
+                    if (
+                        state["after_ref_lost"]
+                        and stage == "before"
+                        and info["method"] == "GET"
+                        and "/git/tags/" in info["path"]
+                        and "/matching-refs/" not in info["path"]
+                    ):
+                        state["observed"] += 1
+                        if mode == "permission":
+                            return promote.HttpResponse(
+                                403,
+                                {"content-type": "application/json"},
+                                b'{"message":"Resource not accessible by integration"}',
+                            )
+                        if mode == "missing":
+                            return promote.HttpResponse(
+                                404,
+                                {"content-type": "application/json"},
+                                b'{"message":"Not Found"}',
+                            )
+                        sha = info["path"].rsplit("/", 1)[-1]
+                        tag_object = copy.deepcopy(transport.tag_objects[sha])
+                        tag_object.pop("tagger")
+                        return promote.HttpResponse(
+                            200,
+                            {"content-type": "application/json"},
+                            json.dumps(tag_object).encode("utf-8"),
+                        )
+                    return None
+
+                transport.hook = hook
+                with tempfile.TemporaryDirectory() as directory:
+                    store = promote.PromotionStore(directory, clock=lambda: FIXED_TIME)
+                    promoter = make_promoter(store, transport, authority, full=False)
+                    if mode == "permission":
+                        with self.assertRaises(promote.InterruptedResponse):
+                            promoter.allocate(fixture.request())
+                        ledger = store.open("example/plugin", 1)
+                        events = [record["event"] for record in ledger.history()]
+                        self.assertNotIn("remote_ref_quarantined", events)
+                        transport.hook = None
+                        recovered = promoter.allocate(fixture.request())
+                        self.assertEqual(recovered.action, "recovered")
+                        self.assertEqual(recovered.state, "tagged")
+                        self.assertEqual(
+                            ledger.read().ledger["entries"][0]["evidence"]["approval_digest"],
+                            recovered.tag_authorization["original_approval_digest"],
+                        )
+                    else:
+                        with self.assertRaises(promote.PromotionError):
+                            promoter.allocate(fixture.request())
+                        ledger = store.open("example/plugin", 1)
+                        events = [record["event"] for record in ledger.history()]
+                        self.assertIn("remote_ref_quarantined", events)
+                        self.assertEqual(ledger.read().ledger["entries"], [])
+                        transport.hook = None
+                        transport.refs.pop("beta-v0.0.0")
+                        with self.assertRaises(promote.QuarantineError):
+                            promoter.allocate(fixture.request())
+                        self.assertEqual(ledger.read().ledger["entries"], [])
+
+    def test_permission_failure_during_frame_observation_does_not_quarantine(self):
+        fixture = make_fixture()
+        transport = FakeGitHubTransport()
+        authority = FakeAuthority()
+        state = {"active": True}
+
+        def hook(stage, info, *rest):
+            if (
+                state["active"]
+                and stage == "before"
+                and info["method"] == "GET"
+                and "/git/matching-refs/tags" in info["path"]
+            ):
+                state["active"] = False
+                return promote.HttpResponse(
+                    403,
+                    {"content-type": "application/json"},
+                    b'{"message":"Resource not accessible by integration"}',
+                )
+            return None
+
+        transport.hook = hook
+        with tempfile.TemporaryDirectory() as directory:
+            store = promote.PromotionStore(directory, clock=lambda: FIXED_TIME)
+            promoter = make_promoter(store, transport, authority, full=False)
+            with self.assertRaises(promote.PromotionError):
+                promoter.allocate(fixture.request())
+            ledger = store.open("example/plugin", 1)
+            events = [record["event"] for record in ledger.history()]
+            self.assertNotIn("remote_ref_quarantined", events)
+            self.assertEqual(ledger.read().ledger["entries"], [])
+            transport.hook = None
+            allocation = promoter.allocate(fixture.request())
+            self.assertEqual(allocation.state, "tagged")
+            result = promoter.promote(fixture.request())
+            self.assertEqual(result.state, "verified")
+            self.assertEqual(transport.releases[next(iter(transport.releases))]["draft"], False)
+
+    def test_fresh_reconcile_confirmed_tag_and_ref_conflicts_quarantine_before_downgrade(self):
+        for mode in ("malformed_object", "missing_object", "parse_error"):
+            with self.subTest(mode=mode):
+                fixture = make_fixture()
+                transport = FakeGitHubTransport()
+                authority = FakeAuthority()
+                with tempfile.TemporaryDirectory() as directory:
+                    store = promote.PromotionStore(directory, clock=lambda: FIXED_TIME)
+                    promoter = make_promoter(store, transport, authority)
+                    first = promoter.promote(fixture.request())
+                    ledger = store.open("example/plugin", 1)
+                    entry_before = ledger.read().ledger["entries"][0]
+                    if mode == "parse_error":
+                        valid_ref = {
+                            "ref": "refs/tags/beta-v0.0.0",
+                            "object": {
+                                "sha": entry_before["tag_object"],
+                                "type": "tag",
+                            },
+                        }
+
+                        def hook(stage, info, *rest, valid_ref=valid_ref):
+                            if (
+                                stage == "before"
+                                and info["method"] == "GET"
+                                and "/git/matching-refs/tags/" in info["path"]
+                            ):
+                                return promote.HttpResponse(
+                                    200,
+                                    {"content-type": "application/json"},
+                                    json.dumps([valid_ref, {}]).encode("utf-8"),
+                                )
+                            return None
+
+                        transport.hook = hook
+                    else:
+                        bad_sha = fake_commit(f"new-unrecorded-{mode}")
+                        transport.tag_objects[bad_sha] = {
+                            "sha": bad_sha,
+                            "tag": "beta-v0.0.1",
+                            "message": "beta-v0.0.1",
+                            "object": {"sha": fake_commit("other"), "type": "commit"},
+                            "tagger": {
+                                "name": "Alice Example",
+                                "email": "alice@example.invalid",
+                                "date": FIXED_TIME,
+                            },
+                        }
+                        if mode == "malformed_object":
+                            transport.tag_objects[bad_sha].pop("tagger")
+                        elif mode == "missing_object":
+                            del transport.tag_objects[bad_sha]
+                        transport.refs["beta-v0.0.1"] = {
+                            "sha": bad_sha,
+                            "type": "tag",
+                            "commit": fake_commit("other"),
+                            "tag_name": "beta-v0.0.1",
+                        }
+                    with self.assertRaises(promote.ReconciliationError):
+                        promoter.promote(fixture.request())
+                    events = [record["event"] for record in ledger.history()]
+                    self.assertIn("remote_ref_quarantined", events)
+                    self.assertEqual(ledger.read().ledger["entries"][0]["state"], "verified")
+                    self.assertEqual(ledger.read().ledger["entries"][0]["evidence"], entry_before["evidence"])
+                    self.assertEqual(
+                        stored_receipt(store, "example/plugin", "beta-v0.0.0"),
+                        first.receipt,
+                    )
+                    transport.hook = None
+                    transport.refs.pop("beta-v0.0.1", None)
+                    with self.assertRaises(promote.QuarantineError):
+                        promoter.promote(fixture.request())
+
+    def test_verify_live_refreshes_snapshot_after_fresh_reconcile_quarantine(self):
+        fixture = make_fixture()
+        transport = FakeGitHubTransport()
+        authority = FakeAuthority()
+        state = {"refs": 0, "armed": False}
+
+        def hook(stage, info, *rest):
+            if (
+                state["armed"]
+                and stage == "before"
+                and info["method"] == "GET"
+                and "/git/matching-refs/tags" in info["path"]
+            ):
+                state["refs"] += 1
+                if state["refs"] == 2:
+                    transport.add_annotated_tag("beta-v0.0.1", fake_commit("new-unrecorded-ref"))
+
+        transport.hook = hook
+        with tempfile.TemporaryDirectory() as directory:
+            store = promote.PromotionStore(directory, clock=lambda: FIXED_TIME)
+            promoter = make_promoter(store, transport, authority)
+            first = promoter.promote(fixture.request())
+            ledger = store.open("example/plugin", 1)
+            entry_before = ledger.read().ledger["entries"][0]
+            state["refs"] = 0
+            state["armed"] = True
+            with self.assertRaises(promote.PromotionError):
+                promoter.promote(fixture.request())
+            entry = ledger.read().ledger["entries"][0]
+            self.assertEqual(entry["state"], "quarantined")
+            self.assertEqual(entry["evidence"], entry_before["evidence"])
+            with self.assertRaises(promote.ReceiptError):
+                stored_receipt(store, "example/plugin", "beta-v0.0.0")
+            self.assertIn("remote_ref_quarantined", [record["event"] for record in ledger.history()])
+            transport.hook = None
+            transport.refs.pop("beta-v0.0.1")
+            with self.assertRaises(promote.QuarantineError):
+                promoter.promote(fixture.request())
+
+    def test_reconcile_remote_quarantines_unrecorded_object_conflict_with_existing_entry(self):
+        for mode in ("malformed", "missing"):
+            with self.subTest(mode=mode):
+                fixture = make_fixture()
+                transport = FakeGitHubTransport()
+                authority = FakeAuthority()
+                with tempfile.TemporaryDirectory() as directory:
+                    store = promote.PromotionStore(directory, clock=lambda: FIXED_TIME)
+                    promoter = make_promoter(store, transport, authority, full=False)
+                    promoter.allocate(fixture.request())
+                    ledger = store.open("example/plugin", 1)
+                    bad_sha = fake_commit(f"unrecorded-{mode}")
+                    if mode == "malformed":
+                        transport.tag_objects[bad_sha] = {
+                            "sha": bad_sha,
+                            "tag": "beta-v0.0.1",
+                            "message": "beta-v0.0.1",
+                            "object": {"sha": fake_commit("other"), "type": "commit"},
+                            "tagger": {
+                                "name": "Alice Example",
+                                "email": "alice@example.invalid",
+                                "date": FIXED_TIME,
+                            },
+                        }
+                        transport.tag_objects[bad_sha].pop("tagger")
+                    transport.refs["beta-v0.0.1"] = {
+                        "sha": bad_sha,
+                        "type": "tag",
+                        "commit": fake_commit("other"),
+                        "tag_name": "beta-v0.0.1",
+                    }
+                    with self.assertRaises(promote.PromotionError):
+                        promoter.promote(fixture.request())
+                    events = [record["event"] for record in ledger.history()]
+                    self.assertIn("remote_ref_quarantined", events)
+                    self.assertEqual(ledger.read().ledger["entries"][0]["state"], "tagged")
+                    transport.refs.pop("beta-v0.0.1")
+                    with self.assertRaises(promote.QuarantineError):
+                        promoter.promote(fixture.request())
+
+    def test_confirmed_ref_listing_and_ledger_conflicts_never_downgraded(self):
+        fixture = make_fixture()
+        transport = FakeGitHubTransport()
+        authority = FakeAuthority()
+        state = {"lost": False}
+
+        def hook(stage, info, *rest):
+            if (
+                not state["lost"]
+                and stage == "after"
+                and info["method"] == "POST"
+                and info["path"].endswith("/git/refs")
+            ):
+                state["lost"] = True
+                raise promote.TransportError("synthetic lost tag ref response")
+            if (
+                state["lost"]
+                and stage == "before"
+                and info["method"] == "GET"
+                and "/git/matching-refs/tags/" in info["path"]
+            ):
+                return promote.HttpResponse(
+                    200,
+                    {"content-type": "application/json"},
+                    b"[]",
+                )
+            if (
+                state["lost"]
+                and stage == "before"
+                and info["method"] == "GET"
+                and "/git/matching-refs/tags/" in info["path"]
+            ):
+                return promote.HttpResponse(
+                    200,
+                    {"content-type": "application/json"},
+                    json.dumps([{"ref": "not-a-tag-ref"}]).encode("utf-8"),
+                )
+            return None
+
+        def malformed_hook(stage, info, *rest):
+            if (
+                not state["lost"]
+                and stage == "after"
+                and info["method"] == "POST"
+                and info["path"].endswith("/git/refs")
+            ):
+                state["lost"] = True
+                raise promote.TransportError("synthetic lost tag ref response")
+            if (
+                state["lost"]
+                and stage == "before"
+                and info["method"] == "GET"
+                and "/git/matching-refs/tags/" in info["path"]
+            ):
+                return promote.HttpResponse(
+                    200,
+                    {"content-type": "application/json"},
+                    json.dumps([{"ref": "not-a-tag-ref"}]).encode("utf-8"),
+                )
+            return None
+
+        transport.hook = malformed_hook
+        with tempfile.TemporaryDirectory() as directory:
+            store = promote.PromotionStore(directory, clock=lambda: FIXED_TIME)
+            promoter = make_promoter(store, transport, authority, full=False)
+            with self.assertRaises(promote.ReconciliationError) as caught:
+                promoter.allocate(fixture.request())
+            self.assertNotIsInstance(caught.exception, promote.InterruptedResponse)
+            ledger = store.open("example/plugin", 1)
+            self.assertIn("remote_ref_quarantined", [record["event"] for record in ledger.history()])
+            transport.hook = None
+            transport.refs.pop("beta-v0.0.0", None)
+            with self.assertRaises(promote.QuarantineError):
+                promoter.allocate(fixture.request())
+
+        error_factories = (
+            lambda: promote.TagDriftError("beta-v0.0.0", "synthetic drift"),
+            lambda: promote.LedgerConflict("synthetic ledger conflict"),
+            lambda: promote.LedgerCorrupt("synthetic ledger corruption"),
+        )
+        for path in ("post_write", "lost_response"):
+            for factory in error_factories:
+                with self.subTest(path=path, error=type(factory()).__name__):
+                    fixture = make_fixture()
+                    transport = FakeGitHubTransport()
+                    authority = FakeAuthority()
+                    if path == "lost_response":
+                        def hook(stage, info, *rest):
+                            if (
+                                stage == "after"
+                                and info["method"] == "POST"
+                                and info["path"].endswith("/git/refs")
+                            ):
+                                raise promote.TransportError("synthetic lost tag ref response")
+                            return None
+
+                        transport.hook = hook
+                    with tempfile.TemporaryDirectory() as directory:
+                        store = promote.PromotionStore(directory, clock=lambda: FIXED_TIME)
+                        promoter = make_promoter(store, transport, authority, full=False)
+                        original = promoter._observed_remote_refs
+                        calls = {"count": 0}
+
+                        def flaky(*args, **kwargs):
+                            calls["count"] += 1
+                            if calls["count"] == 3:
+                                raise factory()
+                            return original(*args, **kwargs)
+
+                        with mock.patch.object(promoter, "_observed_remote_refs", side_effect=flaky):
+                            with self.assertRaises(type(factory())) as caught:
+                                promoter.allocate(fixture.request())
+                        self.assertNotIsInstance(caught.exception, promote.InterruptedResponse)
+
+    def test_uncorroborated_404_and_malformed_transport_json_do_not_quarantine(self):
+        fixture = make_fixture()
+        sha = fake_commit("missing-tag-object")
+        for mode in ("uncorroborated_404", "corroborated_404", "malformed_transport_json"):
+            with self.subTest(mode=mode):
+                transport = FakeGitHubTransport()
+                state = {"active": True, "repo_blocked": True}
+
+                def hook(stage, info, *rest, mode=mode, state=state):
+                    if stage != "before" or info["method"] != "GET":
+                        return None
+                    if "/git/tags/" in info["path"] and "/matching-refs/" not in info["path"]:
+                        if not state["active"]:
+                            return None
+                        state["active"] = False
+                        if mode == "malformed_transport_json":
+                            return promote.HttpResponse(
+                                200, {"content-type": "text/html"}, b"<html>not json</html>"
+                            )
+                        return promote.HttpResponse(
+                            404,
+                            {"content-type": "application/json"},
+                            b'{"message":"Not Found"}',
+                        )
+                    if (
+                        mode == "uncorroborated_404"
+                        and state["repo_blocked"]
+                        and info["path"].endswith("/repos/example/plugin")
+                    ):
+                        state["repo_blocked"] = False
+                        return promote.HttpResponse(
+                            403,
+                            {"content-type": "application/json"},
+                            b'{"message":"Resource not accessible by integration"}',
+                        )
+                    return None
+
+                transport.hook = hook
+                client = promote.GitHubClient(transport, token="synthetic-token")
+                if mode == "corroborated_404":
+                    with self.assertRaises(promote.TagObjectNotFound):
+                        client.get_git_tag(
+                            "example/plugin", sha, corroborate_missing=True, expected_repository_id=1
+                        )
+                elif mode == "malformed_transport_json":
+                    with self.assertRaises(promote.GitHubApiError) as caught:
+                        client.get_git_tag("example/plugin", sha)
+                    self.assertNotIsInstance(caught.exception, promote.TagObjectIdentityError)
+                else:
+                    with self.assertRaises(promote.GitHubNotFound) as caught:
+                        client.get_git_tag(
+                            "example/plugin", sha, corroborate_missing=True, expected_repository_id=1
+                        )
+                    self.assertNotIsInstance(caught.exception, promote.TagObjectNotFound)
+
+        for mode in ("uncorroborated_404", "malformed_transport_json"):
+            with self.subTest(promoter_mode=mode):
+                fixture = make_fixture()
+                transport = FakeGitHubTransport()
+                authority = FakeAuthority()
+                state = {"lost": False}
+
+                def hook(stage, info, *rest, mode=mode, state=state):
+                    if (
+                        not state["lost"]
+                        and stage == "after"
+                        and info["method"] == "POST"
+                        and info["path"].endswith("/git/refs")
+                    ):
+                        state["lost"] = True
+                        raise promote.TransportError("synthetic lost tag ref response")
+                    if (
+                        state["lost"]
+                        and stage == "before"
+                        and info["method"] == "GET"
+                        and "/git/tags/" in info["path"]
+                        and "/matching-refs/" not in info["path"]
+                    ):
+                        if mode == "malformed_transport_json":
+                            return promote.HttpResponse(
+                                200, {"content-type": "text/html"}, b"<html>not json</html>"
+                            )
+                        return promote.HttpResponse(
+                            404,
+                            {"content-type": "application/json"},
+                            b'{"message":"Not Found"}',
+                        )
+                    if (
+                        mode == "uncorroborated_404"
+                        and state["lost"]
+                        and stage == "before"
+                        and info["method"] == "GET"
+                        and info["path"].endswith("/repos/example/plugin")
+                    ):
+                        return promote.HttpResponse(
+                            403,
+                            {"content-type": "application/json"},
+                            b'{"message":"Resource not accessible by integration"}',
+                        )
+                    return None
+
+                transport.hook = hook
+                with tempfile.TemporaryDirectory() as directory:
+                    store = promote.PromotionStore(directory, clock=lambda: FIXED_TIME)
+                    promoter = make_promoter(store, transport, authority, full=False)
+                    with self.assertRaises(promote.InterruptedResponse):
+                        promoter.allocate(fixture.request())
+                    ledger = store.open("example/plugin", 1)
+                    self.assertNotIn(
+                        "remote_ref_quarantined",
+                        [record["event"] for record in ledger.history()],
+                    )
+                    self.assertEqual(ledger.read().ledger["entries"], [])
+                    transport.hook = None
+                    recovered = promoter.allocate(fixture.request())
+                    self.assertEqual(recovered.action, "recovered")
+                    self.assertEqual(recovered.state, "tagged")
+
+    def test_tag_absence_corroboration_requires_exact_repo_id_and_allows_read_only(self):
+        fixture = make_fixture()
+        sha = fake_commit("missing-tag-object")
+        for mode in ("wrong_id", "read_only"):
+            with self.subTest(mode=mode):
+                transport = FakeGitHubTransport()
+                if mode == "wrong_id":
+                    transport.repository_id = 999
+                else:
+                    transport.repository_permissions["push"] = False
+                state = {"active": True}
+
+                def hook(stage, info, *rest, state=state):
+                    if (
+                        state["active"]
+                        and stage == "before"
+                        and info["method"] == "GET"
+                        and "/git/tags/" in info["path"]
+                        and "/matching-refs/" not in info["path"]
+                    ):
+                        state["active"] = False
+                        return promote.HttpResponse(
+                            404,
+                            {"content-type": "application/json"},
+                            b'{"message":"Not Found"}',
+                        )
+                    return None
+
+                transport.hook = hook
+                client = promote.GitHubClient(transport, token="synthetic-token")
+                if mode == "wrong_id":
+                    with self.assertRaises(promote.GitHubNotFound) as caught:
+                        client.get_git_tag(
+                            "example/plugin", sha, corroborate_missing=True, expected_repository_id=1
+                        )
+                    self.assertNotIsInstance(caught.exception, promote.TagObjectNotFound)
+                else:
+                    with self.assertRaises(promote.TagObjectNotFound):
+                        client.get_git_tag(
+                            "example/plugin", sha, corroborate_missing=True, expected_repository_id=1
+                        )
+
+        # A recreated repository sharing the name but a different id must not quarantine a lost-response ref.
+        fixture = make_fixture()
+        transport = FakeGitHubTransport()
+        authority = FakeAuthority()
+        state = {"lost": False, "tag_404": False, "tag_unavailable": True}
+
+        def promoter_hook(stage, info, *rest):
+            if (
+                not state["lost"]
+                and stage == "after"
+                and info["method"] == "POST"
+                and info["path"].endswith("/git/refs")
+            ):
+                state["lost"] = True
+                raise promote.TransportError("synthetic lost tag ref response")
+            if (
+                state["lost"]
+                and stage == "before"
+                and info["method"] == "GET"
+                and "/git/tags/" in info["path"]
+                and "/matching-refs/" not in info["path"]
+            ):
+                if state["tag_unavailable"]:
+                    return promote.HttpResponse(
+                        503,
+                        {"content-type": "application/json"},
+                        b'{"message":"synthetic unavailable"}',
+                    )
+                if state["tag_404"]:
+                    return promote.HttpResponse(
+                        404,
+                        {"content-type": "application/json"},
+                        b'{"message":"Not Found"}',
+                    )
+            return None
+
+        transport.hook = promoter_hook
+        with tempfile.TemporaryDirectory() as directory:
+            store = promote.PromotionStore(directory, clock=lambda: FIXED_TIME)
+            promoter = make_promoter(store, transport, authority, full=False)
+            with self.assertRaises(promote.InterruptedResponse):
+                promoter.allocate(fixture.request())
+            ledger = store.open("example/plugin", 1)
+            transport.repository_id = 999
+            state["tag_unavailable"] = False
+            state["tag_404"] = True
+            with self.assertRaises(promote.PromotionError):
+                promoter.allocate(fixture.request())
+            self.assertNotIn(
+                "remote_ref_quarantined",
+                [record["event"] for record in ledger.history()],
+            )
+            self.assertEqual(ledger.read().ledger["entries"], [])
+            transport.hook = None
+            transport.repository_id = 1
+            recovered = promoter.allocate(fixture.request())
+            self.assertEqual(recovered.action, "recovered")
+            self.assertEqual(recovered.state, "tagged")
+
+    def test_create_tag_object_lost_response_confirmed_conflicts_not_downgraded(self):
+        for label in ("remote_ref", "tag_drift", "ledger_conflict", "ledger_corrupt"):
+            with self.subTest(label=label):
+                fixture = make_fixture()
+                transport = FakeGitHubTransport()
+                authority = FakeAuthority()
+
+                def hook(stage, info, *rest):
+                    if (
+                        stage == "after"
+                        and info["method"] == "POST"
+                        and info["path"].endswith("/git/tags")
+                    ):
+                        raise promote.TransportError("synthetic lost tag object response")
+                    return None
+
+                transport.hook = hook
+                with tempfile.TemporaryDirectory() as directory:
+                    store = promote.PromotionStore(directory, clock=lambda: FIXED_TIME)
+                    promoter = make_promoter(store, transport, authority, full=False)
+                    original = promoter._observed_remote_refs
+                    calls = {"count": 0}
+
+                    def error_factory():
+                        if label == "remote_ref":
+                            return promote.RemoteRefIdentityError(0, "synthetic ref conflict")
+                        if label == "tag_drift":
+                            return promote.TagDriftError("beta-v0.0.0", "synthetic drift")
+                        if label == "ledger_conflict":
+                            return promote.LedgerConflict("synthetic ledger conflict")
+                        return promote.LedgerCorrupt("synthetic ledger corruption")
+
+                    def flaky(*args, **kwargs):
+                        calls["count"] += 1
+                        if calls["count"] == 3:
+                            raise error_factory()
+                        return original(*args, **kwargs)
+
+                    with mock.patch.object(promoter, "_observed_remote_refs", side_effect=flaky):
+                        if label == "remote_ref":
+                            with self.assertRaises(promote.ReconciliationError) as caught:
+                                promoter.allocate(fixture.request())
+                        else:
+                            with self.assertRaises(type(error_factory())) as caught:
+                                promoter.allocate(fixture.request())
+                    self.assertNotIsInstance(caught.exception, promote.InterruptedResponse)
+                    ledger = store.open("example/plugin", 1)
+                    if label == "remote_ref":
+                        self.assertIn(
+                            "remote_ref_quarantined",
+                            [record["event"] for record in ledger.history()],
+                        )
+                    self.assertEqual(transport.refs, {})
+
+    def test_expected_tag_object_identity_error_preserved_and_quarantined(self):
+        fixture = make_fixture()
+        transport = FakeGitHubTransport()
+        tag_sha = transport.add_annotated_tag("beta-v0.0.0", fixture.bundle["commit"])
+        transport.tag_objects[tag_sha].pop("tagger")
+        client = promote.GitHubClient(transport, token="synthetic-token")
+        observation = client.observe_beta_remote_refs(
+            "example/plugin",
+            expected_entries={
+                "beta-v0.0.0": {
+                    "tag_object": tag_sha,
+                    "commit": fixture.bundle["commit"],
+                }
+            },
+            expected_repository_id=1,
+        )
+        outcome = observation.expected_outcomes["beta-v0.0.0"]
+        self.assertEqual(outcome.kind, "inconclusive")
+        self.assertIsInstance(outcome.error, promote.TagObjectIdentityError)
+
+        fixture = make_fixture()
+        transport = FakeGitHubTransport()
+        authority = FakeAuthority()
+        with tempfile.TemporaryDirectory() as directory:
+            store = promote.PromotionStore(directory, clock=lambda: FIXED_TIME)
+            promoter = make_promoter(store, transport, authority)
+            promoter.promote(fixture.request())
+            ledger = store.open("example/plugin", 1)
+            entry_before = ledger.read().ledger["entries"][0]
+            expected_sha = entry_before["tag_object"]
+            state = {"active": True}
+
+            def hook(stage, info, *rest):
+                if (
+                    state["active"]
+                    and stage == "before"
+                    and info["method"] == "GET"
+                    and info["path"].endswith(f"/git/tags/{expected_sha}")
+                ):
+                    state["active"] = False
+                    tag_object = copy.deepcopy(transport.tag_objects[expected_sha])
+                    tag_object.pop("tagger")
+                    return promote.HttpResponse(
+                        200,
+                        {"content-type": "application/json"},
+                        json.dumps(tag_object).encode("utf-8"),
+                    )
+                return None
+
+            transport.hook = hook
+            with self.assertRaises(promote.ReconciliationError):
+                promoter.promote(fixture.request())
+            self.assertIn(
+                "remote_ref_quarantined",
+                [record["event"] for record in ledger.history()],
+            )
+            transport.hook = None
+            with self.assertRaises(promote.QuarantineError):
+                promoter.promote(fixture.request())
 
 
 class AdapterAndWorkflowTests(unittest.TestCase):

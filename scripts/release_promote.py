@@ -46,14 +46,96 @@ except ImportError:  # pragma: no cover - direct script execution from another d
 TRANSITION_SCHEMA = "release-promotion-transition.v1"
 SEQUENCE_FILE = re.compile(r"^([0-9]{20})\.json$")
 TIMESTAMP_TEXT = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$")
+TAGGER_TIMESTAMP_TEXT = re.compile(
+    r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,6})?Z$"
+)
 HEX40 = re.compile(r"^[0-9a-f]{40}$")
 HEX64 = re.compile(r"^[0-9a-f]{64}$")
+DIGEST = re.compile(r"^sha256:[0-9a-f]{64}$")
+IDENTIFIER = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:@-]{0,127}$")
+LOGIN = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$")
+EMAIL = re.compile(r"^[^@\s]+@[^@\s]+$")
 SAFE_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]*$")
 USER_AGENT = "we-the-rebel-alliance-release-promote"
 
 PHASE_TAG = "tag"
 PHASE_STAGE = "stage"
 PHASE_PUBLISH = "publish"
+FIXED_PHASES = (PHASE_TAG, PHASE_STAGE, PHASE_PUBLISH)
+
+AUTHORITY_APPROVAL_FIELDS = frozenset(
+    (
+        "schema",
+        "kind",
+        "approval_id",
+        "repository",
+        "repository_id",
+        "tag",
+        "version",
+        "commit",
+        "master_commit",
+        "profile",
+        "policy_digest",
+        "resume",
+        "tag_object_sha",
+        "original_approval_digest",
+        "caller",
+        "callee",
+        "environment",
+        "bundle_digest",
+        "release_manifest_sha256",
+        "seal_record_digest",
+        "checks",
+        "dependencies",
+        "receipt_digests",
+        "family_attestation_digest",
+        "operator",
+        "issued_at",
+        "expires_at",
+    )
+)
+AUTHORITY_APPROVAL_REQUIRED_FIELDS = AUTHORITY_APPROVAL_FIELDS - {"tag_object_sha", "original_approval_digest"}
+TAG_AUTHORIZATION_FIELDS = frozenset(
+    (
+        "schema",
+        "kind",
+        "authorization_id",
+        "repository",
+        "repository_id",
+        "tag",
+        "version",
+        "commit",
+        "master_commit",
+        "profile",
+        "tag_object_sha",
+        "ledger_patch",
+        "original_approval",
+        "original_approval_digest",
+        "caller",
+        "callee",
+        "environment",
+        "bundle_digest",
+        "release_manifest_sha256",
+        "seal_record_digest",
+        "operator",
+        "issued_at",
+        "expires_at",
+    )
+)
+CALLER_FIELDS = frozenset(("repository", "repository_id", "path", "blob_sha"))
+CALLEE_FIELDS = frozenset(("repository", "repository_id", "path", "sha", "blob_sha"))
+CHECK_FIELDS = frozenset(
+    (
+        "name",
+        "app_id",
+        "app_slug",
+        "check_run_id",
+        "check_suite_id",
+        "run_id",
+        "run_attempt",
+        "workflow_blob_sha",
+    )
+)
 
 _UNSET = object()
 
@@ -199,6 +281,60 @@ def _validate_timestamp(value: Any, label: str = "timestamp") -> str:
     return value
 
 
+def _timestamp_value(value: str) -> datetime.datetime:
+    return datetime.datetime.strptime(value, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=datetime.timezone.utc)
+
+
+def _tag_tagger_timestamp(value: Any, label: str = "tagger date") -> datetime.datetime:
+    if not isinstance(value, str) or TAGGER_TIMESTAMP_TEXT.fullmatch(value) is None:
+        raise ValidationError(f"{label} must be a UTC timestamp")
+    try:
+        return datetime.datetime.fromisoformat(value[:-1] + "+00:00")
+    except ValueError as error:
+        raise ValidationError(f"{label} is not a valid UTC timestamp") from error
+
+
+def _validate_digest(value: Any, label: str) -> str:
+    if not isinstance(value, str) or DIGEST.fullmatch(value) is None:
+        raise ValidationError(f"{label} must be sha256:<64 lowercase hex characters>")
+    return value
+
+
+def _validate_identifier(value: Any, label: str) -> str:
+    if not isinstance(value, str) or IDENTIFIER.fullmatch(value) is None:
+        raise ValidationError(f"{label} is not a valid identifier")
+    return value
+
+
+def _authority_canonical(value: Any) -> bytes:
+    """Canonical JSON used by the #32 authority gate for approvals and decisions."""
+    try:
+        return json.dumps(
+            value,
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=False,
+            allow_nan=False,
+        ).encode("utf-8")
+    except (TypeError, ValueError) as error:
+        raise ValidationError("value cannot be canonicalised as JSON") from error
+
+
+def _authority_digest_json(value: Any) -> str:
+    return "sha256:" + _sha256(_authority_canonical(value))
+
+
+def _authority_approval_digest(value: Any) -> str:
+    if not isinstance(value, dict):
+        raise ValidationError("authority approval record must be a JSON object")
+    return _sha256(_authority_canonical(value))
+
+
+# Compatibility name used by older internal callers: the exact #32 canonical approval digest.
+def _approval_payload_digest(payload: Mapping[str, Any]) -> str:
+    return _authority_approval_digest(dict(payload))
+
+
 def _timestamp_date(value: Any) -> str | None:
     if not isinstance(value, str) or TIMESTAMP_TEXT.fullmatch(value) is None:
         return None
@@ -222,6 +358,365 @@ def _validate_date_text(value: Any) -> str | None:
     except ValueError:
         return None
     return value
+
+
+def _validate_text(value: Any, label: str, *, maximum: int | None = None, pattern: re.Pattern[str] | None = None) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise ValidationError(f"{label} must be a non-empty string")
+    if maximum is not None and len(value) > maximum:
+        raise ValidationError(f"{label} is too long")
+    if pattern is not None and pattern.fullmatch(value) is None:
+        raise ValidationError(f"{label} is malformed")
+    return value
+
+
+def _validate_positive_int(value: Any, label: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise ValidationError(f"{label} must be a positive integer")
+    return value
+
+
+def _validate_approval_caller(value: Any, label: str) -> dict:
+    if not isinstance(value, dict) or set(value) != CALLER_FIELDS:
+        raise ValidationError(f"{label} is malformed")
+    _validate_repository_name(value.get("repository"))
+    _validate_positive_int(value.get("repository_id"), f"{label}.repository_id")
+    _validate_text(value.get("path"), f"{label}.path", maximum=255)
+    _validate_commit(value.get("blob_sha"), f"{label}.blob_sha")
+    return copy.deepcopy(value)
+
+
+def _validate_approval_callee(value: Any, label: str) -> dict:
+    if not isinstance(value, dict) or set(value) != CALLEE_FIELDS:
+        raise ValidationError(f"{label} is malformed")
+    _validate_repository_name(value.get("repository"))
+    _validate_positive_int(value.get("repository_id"), f"{label}.repository_id")
+    _validate_text(value.get("path"), f"{label}.path", maximum=255)
+    _validate_commit(value.get("sha"), f"{label}.sha")
+    _validate_commit(value.get("blob_sha"), f"{label}.blob_sha")
+    return copy.deepcopy(value)
+
+
+def _validate_approval_operator(value: Any, label: str) -> dict:
+    if not isinstance(value, dict) or set(value) != {"login", "id"}:
+        raise ValidationError(f"{label} is malformed")
+    _validate_text(value.get("login"), f"{label}.login", maximum=39, pattern=LOGIN)
+    _validate_positive_int(value.get("id"), f"{label}.id")
+    return copy.deepcopy(value)
+
+
+def _validate_approval_checks(value: Any, label: str) -> list[dict]:
+    if not isinstance(value, list) or not value:
+        raise ValidationError(f"{label} must be a non-empty list")
+    names: set[str] = set()
+    for index, item in enumerate(value):
+        where = f"{label}[{index}]"
+        if not isinstance(item, dict) or set(item) != CHECK_FIELDS:
+            raise ValidationError(f"{where} is malformed")
+        name = _validate_text(item.get("name"), f"{where}.name", maximum=256)
+        if name in names:
+            raise ValidationError(f"{label} repeats check name {name!r}")
+        names.add(name)
+        _validate_positive_int(item.get("app_id"), f"{where}.app_id")
+        _validate_text(item.get("app_slug"), f"{where}.app_slug", maximum=128)
+        for field in ("check_run_id", "check_suite_id", "run_id", "run_attempt"):
+            _validate_positive_int(item.get(field), f"{where}.{field}")
+        _validate_commit(item.get("workflow_blob_sha"), f"{where}.workflow_blob_sha")
+    return copy.deepcopy(value)
+
+
+def _validate_approval_dependencies(value: Any, label: str) -> list[dict]:
+    if not isinstance(value, list):
+        raise ValidationError(f"{label} must be a list")
+    repositories: set[str] = set()
+    validated: list[dict] = []
+    for index, item in enumerate(value):
+        try:
+            lock = protocol.validate_staged_dependency(item)
+        except protocol.Problem as error:
+            raise ValidationError(f"{label}[{index}]: {error}") from error
+        folded = lock["repository"].casefold()
+        if folded in repositories:
+            raise ValidationError(f"{label} repeats repository {lock['repository']!r}")
+        repositories.add(folded)
+        validated.append(copy.deepcopy(lock))
+    return validated
+
+
+def _validate_approval_receipt_digests(value: Any, label: str) -> list[dict]:
+    if not isinstance(value, list):
+        raise ValidationError(f"{label} must be a list")
+    repositories: set[str] = set()
+    validated: list[dict] = []
+    for index, item in enumerate(value):
+        where = f"{label}[{index}]"
+        if not isinstance(item, dict) or set(item) != {"repository", "receipt_digest"}:
+            raise ValidationError(f"{where} is malformed")
+        repository = _validate_repository_name(item.get("repository"))
+        digest = _validate_digest(item.get("receipt_digest"), f"{where}.receipt_digest")
+        folded = repository.casefold()
+        if folded in repositories:
+            raise ValidationError(f"{label} repeats repository {repository!r}")
+        repositories.add(folded)
+        validated.append({"repository": repository, "receipt_digest": digest})
+    return validated
+
+
+def _validate_approval_document(
+    payload: Any,
+    expected_digest: Any,
+    *,
+    repository: str,
+    repository_id: int,
+    tag: str,
+    version: str,
+    commit: str,
+    profile: str,
+    bundle_digest: str,
+    release_manifest_sha256: str,
+    require_resume: bool | None = None,
+    label: str = "authority approval",
+) -> dict:
+    if not isinstance(payload, dict):
+        raise ValidationError(f"{label} must be a JSON object")
+    digest = _validate_hex64(expected_digest, f"{label} digest")
+    if _authority_approval_digest(payload) != digest:
+        raise ValidationError(f"{label} record does not match its exact #32 approval digest")
+    resume = payload.get("resume")
+    if not isinstance(resume, bool):
+        raise ValidationError(f"{label}.resume must be a boolean")
+    if require_resume is not None and resume is not require_resume:
+        raise ValidationError(f"{label}.resume must be {require_resume}")
+    expected_fields = AUTHORITY_APPROVAL_FIELDS if resume else AUTHORITY_APPROVAL_REQUIRED_FIELDS
+    if set(payload) != expected_fields:
+        raise ValidationError(f"{label} is not the exact closed #32 approval record")
+    if payload["schema"] != 1 or payload["kind"] != "release_approval":
+        raise ValidationError(f"{label} has an unknown schema or kind")
+    _validate_identifier(payload["approval_id"], f"{label}.approval_id")
+    _validate_repository_name(payload["repository"])
+    _validate_positive_int(payload["repository_id"], f"{label}.repository_id")
+    _validate_tag(payload["tag"])
+    if not isinstance(payload["version"], str) or protocol.BETA_VERSION.fullmatch(payload["version"]) is None:
+        raise ValidationError(f"{label}.version is malformed")
+    try:
+        protocol.validate_tag_and_version(payload["tag"], payload["version"])
+    except protocol.Problem as error:
+        raise ValidationError(f"{label}: {error}") from error
+    approval_commit = _validate_commit(payload["commit"], f"{label}.commit")
+    master_commit = _validate_commit(payload["master_commit"], f"{label}.master_commit")
+    if approval_commit != master_commit:
+        raise ValidationError(f"{label}.master_commit must equal commit")
+    if payload["profile"] not in protocol.PROFILES:
+        raise ValidationError(f"{label}.profile is unknown")
+    _validate_digest(payload["policy_digest"], f"{label}.policy_digest")
+    if resume:
+        _validate_commit(payload["tag_object_sha"], f"{label}.tag_object_sha")
+        _validate_hex64(payload["original_approval_digest"], f"{label}.original_approval_digest")
+    caller = _validate_approval_caller(payload["caller"], f"{label}.caller")
+    callee = _validate_approval_callee(payload["callee"], f"{label}.callee")
+    _validate_text(payload["environment"], f"{label}.environment", maximum=255)
+    _validate_hex64(payload["bundle_digest"], f"{label}.bundle_digest")
+    _validate_hex64(payload["release_manifest_sha256"], f"{label}.release_manifest_sha256")
+    _validate_digest(payload["seal_record_digest"], f"{label}.seal_record_digest")
+    _validate_approval_checks(payload["checks"], f"{label}.checks")
+    dependencies = _validate_approval_dependencies(payload["dependencies"], f"{label}.dependencies")
+    receipt_digests = _validate_approval_receipt_digests(payload["receipt_digests"], f"{label}.receipt_digests")
+    dependency_repositories = {item["repository"].casefold() for item in dependencies}
+    receipt_repositories = {item["repository"].casefold() for item in receipt_digests}
+    if dependency_repositories != receipt_repositories:
+        raise ValidationError(f"{label}.receipt_digests must cover exactly every dependency")
+    _validate_digest(payload["family_attestation_digest"], f"{label}.family_attestation_digest")
+    operator = _validate_approval_operator(payload["operator"], f"{label}.operator")
+    issued_at = _validate_timestamp(payload["issued_at"], f"{label}.issued_at")
+    expires_at = _validate_timestamp(payload["expires_at"], f"{label}.expires_at")
+    if _timestamp_value(expires_at) <= _timestamp_value(issued_at):
+        raise ValidationError(f"{label}.expires_at must be after issued_at")
+    expected = {
+        "repository": _validate_repository_name(repository),
+        "repository_id": _validate_repository_id(repository_id),
+        "tag": _validate_tag(tag),
+        "version": version,
+        "commit": _validate_commit(commit, "request commit"),
+        "profile": profile,
+        "bundle_digest": _validate_hex64(bundle_digest, "request bundle_digest"),
+        "release_manifest_sha256": _validate_hex64(release_manifest_sha256, "request release_manifest_sha256"),
+    }
+    for field, value in expected.items():
+        if payload[field] != value:
+            raise ValidationError(f"{label}.{field} does not match the sealed candidate")
+    if payload["master_commit"] != expected["commit"]:
+        raise ValidationError(f"{label}.master_commit does not match the sealed candidate commit")
+    # Keep local aliases live for the static checks below.
+    if not caller or not callee or not operator:  # pragma: no cover - validators above guarantee truthy values
+        raise ValidationError(f"{label} is incomplete")
+    return copy.deepcopy(payload)
+
+
+def _validate_tag_authorization_document(
+    authorization: Any,
+    *,
+    repository: str,
+    repository_id: int,
+    tag: str,
+    version: str,
+    commit: str,
+    profile: str,
+    bundle_digest: str,
+    release_manifest_sha256: str,
+    tag_object_sha: str,
+    ledger_patch: int,
+    original_approval_digest: str,
+    original_approval: Mapping[str, Any] | None = None,
+    label: str = "tag authorization",
+) -> dict:
+    if not isinstance(authorization, dict) or set(authorization) != TAG_AUTHORIZATION_FIELDS:
+        raise ValidationError(f"{label} is not the exact closed #32 release_tag_authorization record")
+    if authorization["schema"] != 1 or authorization["kind"] != "release_tag_authorization":
+        raise ValidationError(f"{label} has an unknown schema or kind")
+    _validate_identifier(authorization["authorization_id"], f"{label}.authorization_id")
+    approval_digest = _validate_hex64(
+        authorization["original_approval_digest"], f"{label}.original_approval_digest"
+    )
+    expected_digest = _validate_hex64(original_approval_digest, "expected original_approval_digest")
+    if approval_digest != expected_digest:
+        raise ValidationError(f"{label}.original_approval_digest does not match the immutable original approval")
+    embedded = authorization["original_approval"]
+    if not isinstance(embedded, dict):
+        raise ValidationError(f"{label}.original_approval must be an object")
+    if embedded.get("resume") is not False:
+        raise ValidationError(f"{label}.original_approval must be a pre-tag non-resume approval")
+    validated_approval = _validate_approval_document(
+        embedded,
+        approval_digest,
+        repository=repository,
+        repository_id=repository_id,
+        tag=tag,
+        version=version,
+        commit=commit,
+        profile=profile,
+        bundle_digest=bundle_digest,
+        release_manifest_sha256=release_manifest_sha256,
+        require_resume=False,
+        label=f"{label}.original_approval",
+    )
+    if original_approval is not None and validated_approval != dict(original_approval):
+        raise ValidationError(f"{label}.original_approval does not match the expected original approval record")
+    expected_tag_object = _validate_commit(tag_object_sha, "expected tag_object_sha")
+    if _validate_commit(authorization["tag_object_sha"], f"{label}.tag_object_sha") != expected_tag_object:
+        raise ValidationError(f"{label}.tag_object_sha does not match the expected tag object")
+    if isinstance(ledger_patch, bool) or not isinstance(ledger_patch, int) or ledger_patch < 0:
+        raise ValidationError("expected ledger_patch must be a non-negative integer")
+    patch = protocol.beta_patch(tag)
+    if authorization["ledger_patch"] != patch or ledger_patch != patch:
+        raise ValidationError(f"{label}.ledger_patch does not match the tag patch")
+    for field in (
+        "repository",
+        "repository_id",
+        "tag",
+        "version",
+        "commit",
+        "master_commit",
+        "profile",
+        "caller",
+        "callee",
+        "environment",
+        "bundle_digest",
+        "release_manifest_sha256",
+        "seal_record_digest",
+    ):
+        if authorization[field] != validated_approval[field]:
+            raise ValidationError(f"{label}.{field} does not match the original approval record")
+    for field in ("operator", "issued_at", "expires_at"):
+        if authorization[field] != validated_approval[field]:
+            raise ValidationError(f"{label}.{field} does not match the original approval record")
+    expected = {
+        "repository": _validate_repository_name(repository),
+        "repository_id": _validate_repository_id(repository_id),
+        "tag": _validate_tag(tag),
+        "version": version,
+        "commit": _validate_commit(commit, "expected commit"),
+        "master_commit": _validate_commit(commit, "expected commit"),
+        "profile": profile,
+        "bundle_digest": _validate_hex64(bundle_digest, "expected bundle_digest"),
+        "release_manifest_sha256": _validate_hex64(
+            release_manifest_sha256, "expected release_manifest_sha256"
+        ),
+    }
+    for field, value in expected.items():
+        if authorization[field] != value:
+            raise ValidationError(f"{label}.{field} does not match the expected candidate")
+    _validate_approval_caller(authorization["caller"], f"{label}.caller")
+    _validate_approval_callee(authorization["callee"], f"{label}.callee")
+    _validate_approval_operator(authorization["operator"], f"{label}.operator")
+    _validate_text(authorization["environment"], f"{label}.environment", maximum=255)
+    _validate_digest(authorization["seal_record_digest"], f"{label}.seal_record_digest")
+    _validate_timestamp(authorization["issued_at"], f"{label}.issued_at")
+    _validate_timestamp(authorization["expires_at"], f"{label}.expires_at")
+    return copy.deepcopy(authorization)
+
+
+def _build_tag_authorization(
+    grant: "AuthorityGrant",
+    request: "PromotionRequest",
+    tag_object_sha: str,
+    ledger_patch: int,
+) -> dict:
+    original = _validate_approval_document(
+        grant.original_approval,
+        grant.original_approval_digest,
+        repository=request.repository,
+        repository_id=request.repository_id,
+        tag=request.tag,
+        version=request.version,
+        commit=request.commit,
+        profile=request.profile,
+        bundle_digest=request.bundle["bundle_digest"],
+        release_manifest_sha256=request.bundle["release_manifest_sha256"],
+        require_resume=False,
+        label="grant original approval",
+    )
+    authorization_id = grant.tag_authorization_id or grant.approval_id
+    _validate_identifier(authorization_id, "tag authorization id")
+    authorization = {
+        "schema": 1,
+        "kind": "release_tag_authorization",
+        "authorization_id": authorization_id,
+        "repository": original["repository"],
+        "repository_id": original["repository_id"],
+        "tag": original["tag"],
+        "version": original["version"],
+        "commit": original["commit"],
+        "master_commit": original["master_commit"],
+        "profile": original["profile"],
+        "tag_object_sha": _validate_commit(tag_object_sha, "prepared tag object id"),
+        "ledger_patch": ledger_patch,
+        "original_approval": copy.deepcopy(original),
+        "original_approval_digest": grant.original_approval_digest,
+        "caller": copy.deepcopy(original["caller"]),
+        "callee": copy.deepcopy(original["callee"]),
+        "environment": original["environment"],
+        "bundle_digest": original["bundle_digest"],
+        "release_manifest_sha256": original["release_manifest_sha256"],
+        "seal_record_digest": original["seal_record_digest"],
+        "operator": copy.deepcopy(original["operator"]),
+        "issued_at": original["issued_at"],
+        "expires_at": original["expires_at"],
+    }
+    return _validate_tag_authorization_document(
+        authorization,
+        repository=request.repository,
+        repository_id=request.repository_id,
+        tag=request.tag,
+        version=request.version,
+        commit=request.commit,
+        profile=request.profile,
+        bundle_digest=request.bundle["bundle_digest"],
+        release_manifest_sha256=request.bundle["release_manifest_sha256"],
+        tag_object_sha=tag_object_sha,
+        ledger_patch=ledger_patch,
+        original_approval_digest=grant.original_approval_digest,
+        original_approval=original,
+    )
 
 
 def _remote_ref_record_problem(ref: Any) -> str | None:
@@ -763,51 +1258,73 @@ class RepositoryLedger:
                 if not isinstance(approval_digest, str) or HEX64.fullmatch(approval_digest) is None:
                     raise LedgerCorrupt("ledger entry has no immutable approval_digest")
                 approval_found = False
+                authorization_found = False
                 for candidate_record in history:
                     details = candidate_record["details"]
                     if details.get("tag") != entry["tag"]:
                         continue
                     if candidate_record["event"] not in ("tag_intent", "tag_object_prepared", "tag_created"):
                         continue
-                    payload = details.get("approval")
-                    if not isinstance(payload, dict) or _approval_payload_digest(payload) != approval_digest:
+                    payload = details.get("original_approval")
+                    candidate_digest = details.get("original_approval_digest")
+                    authorization = details.get("tag_authorization")
+                    if isinstance(authorization, dict) and payload is None:
+                        payload = authorization.get("original_approval")
+                        candidate_digest = authorization.get("original_approval_digest")
+                    if not isinstance(payload, dict) or candidate_digest != approval_digest:
                         continue
-                    if set(payload) != APPROVAL_PAYLOAD_FIELDS:
-                        raise LedgerCorrupt("original approval evidence is incomplete or has unknown fields")
-                    if (
-                        payload.get("repository") != self.repository
-                        or payload.get("repository_id") != self.repository_id
-                        or payload.get("tag") != entry["tag"]
-                        or payload.get("version") != entry["version"]
-                        or payload.get("profile") not in protocol.PROFILES
-                        or payload.get("bundle_digest") != entry["bundle_digest"]
-                        or payload.get("approved_commit") != entry["commit"]
-                        or payload.get("signing_disposition") not in ("signed", "exception")
-                    ):
-                        raise LedgerCorrupt(f"original approval evidence for {entry['tag']!r} does not match the ledger entry")
-                    for field in ("approved_commit", "default_tip"):
-                        value = payload.get(field)
-                        if not isinstance(value, str) or HEX40.fullmatch(value) is None:
-                            raise LedgerCorrupt(f"original approval evidence has invalid {field}")
-                    for field in ("operator", "approval_id"):
-                        value = payload.get(field)
-                        if not isinstance(value, str) or not value.strip():
-                            raise LedgerCorrupt(f"original approval evidence has no {field}")
-                    publisher = payload.get("publisher")
-                    if (
-                        not isinstance(publisher, dict)
-                        or set(publisher) != {"id", "login"}
-                        or isinstance(publisher.get("id"), bool)
-                        or not isinstance(publisher.get("id"), int)
-                        or publisher.get("id") < 1
-                        or not isinstance(publisher.get("login"), str)
-                        or not publisher.get("login").strip()
-                    ):
-                        raise LedgerCorrupt("original approval evidence has an invalid publisher")
+                    try:
+                        release_manifest_sha256 = payload.get("release_manifest_sha256")
+                        validated_approval = _validate_approval_document(
+                            payload,
+                            approval_digest,
+                            repository=self.repository,
+                            repository_id=self.repository_id,
+                            tag=entry["tag"],
+                            version=entry["version"],
+                            commit=entry["commit"],
+                            profile=payload.get("profile"),
+                            bundle_digest=entry["bundle_digest"],
+                            release_manifest_sha256=release_manifest_sha256,
+                            require_resume=False,
+                            label="original approval",
+                        )
+                        if validated_approval["repository"] != self.repository:
+                            raise ValidationError("original approval repository mismatch")
+                        if isinstance(authorization, dict):
+                            _validate_tag_authorization_document(
+                                authorization,
+                                repository=self.repository,
+                                repository_id=self.repository_id,
+                                tag=entry["tag"],
+                                version=entry["version"],
+                                commit=entry["commit"],
+                                profile=validated_approval["profile"],
+                                bundle_digest=entry["bundle_digest"],
+                                release_manifest_sha256=release_manifest_sha256,
+                                tag_object_sha=entry["tag_object"],
+                                ledger_patch=entry["patch"],
+                                original_approval_digest=approval_digest,
+                                original_approval=validated_approval,
+                                label="tag authorization",
+                            )
+                            authorization_found = True
+                        tagger = details.get("tagger")
+                        if tagger is not None:
+                            _tagger_from_dict(tagger, "original tag tagger")
+                    except ValidationError as error:
+                        raise LedgerCorrupt(
+                            f"original approval evidence for {entry['tag']!r} is invalid: {error}"
+                        ) from error
                     approval_found = True
-                    break
+                    if authorization_found:
+                        break
                 if not approval_found:
                     raise LedgerCorrupt(f"original approval evidence for {entry['tag']!r} is absent")
+                if not authorization_found:
+                    raise LedgerCorrupt(
+                        f"original tag authorization evidence for {entry['tag']!r} is absent"
+                    )
                 publication_digest = evidence.get("publication_receipt_digest")
                 verification_digest = evidence.get("verification_digest")
                 if publication_digest is None and verification_digest is None:
@@ -1344,7 +1861,11 @@ class PromotionStore:
                     None,
                 )
                 expected = {requested_tag: entry} if entry is not None else None
-                return client.observe_beta_remote_refs(ledger.repository, expected_entries=expected)
+                return client.observe_beta_remote_refs(
+                    ledger.repository,
+                    expected_entries=expected,
+                    expected_repository_id=ledger.repository_id,
+                )
 
             def observe_release(
                 ledger: "RepositoryLedger",
@@ -1539,6 +2060,7 @@ class StorePrerequisiteProvider:
             return self.client.observe_beta_remote_refs(
                 ledger.repository,
                 expected_entries=expected or None,
+                expected_repository_id=ledger.repository_id,
             )
         if self.remote_refs_provider is not None:
             refs = self.remote_refs_provider(ledger.repository)
@@ -1730,6 +2252,18 @@ class GitHubApiError(GitHubClientError):
     pass
 
 
+class TagObjectNotFound(GitHubNotFound):
+    """The observed tag object endpoint reports the referenced tag object missing."""
+
+
+class TagObjectIdentityError(GitHubApiError):
+    """The observed tag object response is malformed or contradicts its requested identity."""
+
+
+class RemoteRefIdentityError(GitHubApiError, UncertainRemoteError):
+    """The observed remote ref listing contains a confirmed malformed or duplicate ref identity."""
+
+
 def _header(headers: Mapping[str, str], name: str) -> str | None:
     wanted = name.lower()
     for key, value in headers.items():
@@ -1848,6 +2382,8 @@ def _validate_tag_object_observation(data: Any, label: str = "git tag") -> dict:
         raise GitHubApiError(0, f"{label} response is not an object")
     if "tag" not in data or not isinstance(data.get("tag"), str) or not data["tag"]:
         raise GitHubApiError(0, f"{label} response has a malformed or missing tag")
+    if not isinstance(data.get("message"), str):
+        raise GitHubApiError(0, f"{label} response has a malformed or missing message")
     target = data.get("object")
     if not isinstance(target, dict):
         raise GitHubApiError(0, f"{label} response has a malformed or missing object")
@@ -1855,6 +2391,18 @@ def _validate_tag_object_observation(data: Any, label: str = "git tag") -> dict:
         raise GitHubApiError(0, f"{label} response has a malformed target sha")
     if target.get("type") not in ("commit", "tag", "tree", "blob"):
         raise GitHubApiError(0, f"{label} response has a malformed or missing target type")
+    tagger = data.get("tagger")
+    if not isinstance(tagger, dict):
+        raise GitHubApiError(0, f"{label} response has a malformed or missing tagger")
+    if not isinstance(tagger.get("name"), str) or not tagger["name"].strip():
+        raise GitHubApiError(0, f"{label} response has a malformed or missing tagger name")
+    email = tagger.get("email")
+    if not isinstance(email, str) or EMAIL.fullmatch(email) is None:
+        raise GitHubApiError(0, f"{label} response has a malformed or missing tagger email")
+    try:
+        _tag_tagger_timestamp(tagger.get("date"), f"{label} tagger date")
+    except ValidationError as error:
+        raise GitHubApiError(0, f"{label} response has a malformed or missing tagger date") from error
     return data
 
 
@@ -1999,9 +2547,12 @@ class GitHubClient:
         repository: str,
         *,
         expected_entries: Mapping[str, Mapping[str, Any]] | None = None,
+        expected_repository_id: int | None = None,
     ) -> BetaRefObservation:
         repository = _validate_repository_name(repository)
         expected_entries = dict(expected_entries or {})
+        if expected_repository_id is not None and not _positive_int(expected_repository_id):
+            raise GitHubApiError(0, "expected repository id is malformed")
         expected_meta: dict[str, tuple[str, str]] = {}
         for expected_tag, expected_entry in expected_entries.items():
             expected_object = expected_entry.get("tag_object") if isinstance(expected_entry, Mapping) else None
@@ -2020,7 +2571,7 @@ class GitHubClient:
         raw_by_name: dict[str, dict] = {}
         malformed_names: set[str] = set()
         duplicate_names: set[str] = set()
-        parse_error: GitHubApiError | None = None
+        parse_error: RemoteRefIdentityError | None = None
         for item in refs:
             ref_name = item.get("ref")
             name = (
@@ -2030,24 +2581,24 @@ class GitHubClient:
             )
             try:
                 if not isinstance(ref_name, str) or not ref_name.startswith("refs/tags/"):
-                    raise GitHubApiError(0, "remote ref listing returned a malformed ref")
+                    raise RemoteRefIdentityError(0, "remote ref listing returned a malformed ref")
                 assert isinstance(name, str)
                 if not name:
-                    raise GitHubApiError(0, "remote ref listing returned an empty tag name")
+                    raise RemoteRefIdentityError(0, "remote ref listing returned an empty tag name")
                 if "beta" not in name:
                     continue
                 if name in raw_by_name or name in malformed_names or name in duplicate_names:
                     duplicate_names.add(name)
-                    raise GitHubApiError(0, f"duplicate remote tag {name!r}")
+                    raise RemoteRefIdentityError(0, f"duplicate remote tag {name!r}")
                 obj = item.get("object")
                 if not isinstance(obj, dict):
-                    raise GitHubApiError(0, f"remote tag {name!r} has no object")
+                    raise RemoteRefIdentityError(0, f"remote tag {name!r} has no object")
                 object_id = obj.get("sha")
                 if not isinstance(object_id, str) or HEX40.fullmatch(object_id) is None:
-                    raise GitHubApiError(0, f"remote tag {name!r} has a malformed object id")
+                    raise RemoteRefIdentityError(0, f"remote tag {name!r} has a malformed object id")
                 object_type = obj.get("type")
                 if object_type not in ("tag", "commit", "tree", "blob"):
-                    raise GitHubApiError(0, f"remote tag {name!r} has no valid object type")
+                    raise RemoteRefIdentityError(0, f"remote tag {name!r} has no valid object type")
                 raw = {
                     "name": name,
                     "object_type": object_type,
@@ -2055,7 +2606,7 @@ class GitHubClient:
                 }
                 raw_refs.append(raw)
                 raw_by_name[name] = raw
-            except GitHubApiError as error:
+            except RemoteRefIdentityError as error:
                 if name:
                     malformed_names.add(name)
                 if parse_error is None:
@@ -2069,6 +2620,7 @@ class GitHubClient:
                 expected_outcomes[expected_tag] = RefOutcome(
                     "inconclusive",
                     reason="duplicate or malformed remote tag ref observation",
+                    error=parse_error if parse_error is not None else None,
                 )
                 continue
             raw_ref = raw_by_name.get(expected_tag)
@@ -2082,6 +2634,7 @@ class GitHubClient:
                     expected_outcomes[expected_tag] = RefOutcome(
                         "inconclusive",
                         reason="remote ref listing is incomplete",
+                        error=parse_error,
                     )
                 continue
             if raw_ref["object_type"] != "tag":
@@ -2107,7 +2660,11 @@ class GitHubClient:
                 }
                 continue
             try:
-                tag_object = self.get_git_tag(repository, raw_ref["object_id"])
+                tag_object = self.get_git_tag(
+                    repository,
+                    raw_ref["object_id"],
+                    expected_repository_id=expected_repository_id,
+                )
             except PromotionError as error:
                 expected_outcomes[expected_tag] = RefOutcome(
                     "inconclusive",
@@ -2188,7 +2745,12 @@ class GitHubClient:
                 # A lone 404 for the embedded object may mask authorization, so propagate it as an
                 # uncertain read instead of inferring a moved or malformed remote tag object.
                 try:
-                    tag_object = self.get_git_tag(repository, object_id)
+                    tag_object = self.get_git_tag(
+                        repository,
+                        object_id,
+                        corroborate_missing=True,
+                        expected_repository_id=expected_repository_id,
+                    )
                 except PromotionError as error:
                     return BetaRefObservation(
                         remote_refs=sorted(observed_refs, key=lambda item: item["name"]),
@@ -2229,8 +2791,13 @@ class GitHubClient:
         repository: str,
         *,
         expected_entries: Mapping[str, Mapping[str, Any]] | None = None,
+        expected_repository_id: int | None = None,
     ) -> list[dict]:
-        observation = self.observe_beta_remote_refs(repository, expected_entries=expected_entries)
+        observation = self.observe_beta_remote_refs(
+            repository,
+            expected_entries=expected_entries,
+            expected_repository_id=expected_repository_id,
+        )
         for expected_tag, outcome in observation.expected_outcomes.items():
             if outcome.kind == "drift":
                 raise GitHubApiError(0, f"remote tag {expected_tag!r} drift: {outcome.reason}")
@@ -2245,22 +2812,86 @@ class GitHubClient:
             raise observation.error
         return list(observation.remote_refs)
 
-    def get_git_tag(self, repository: str, sha: str) -> dict:
+    def _tag_object_absence_corroborated(
+        self,
+        repository: str,
+        expected_repository_id: int | None,
+    ) -> bool:
+        """Prove exact repository identity and visibility before treating a tag object 404 as missing."""
+        if expected_repository_id is None or not _positive_int(expected_repository_id):
+            return False
+        try:
+            record = self.get_repository(repository)
+        except PromotionError:
+            return False
+        if not isinstance(record, dict):
+            return False
+        if record.get("id") != expected_repository_id:
+            return False
+        full_name = record.get("full_name")
+        if not isinstance(full_name, str) or full_name.casefold() != repository.casefold():
+            return False
+        if not isinstance(record.get("private"), bool):
+            return False
+        permissions = record.get("permissions")
+        if not isinstance(permissions, dict):
+            return False
+        return True
+
+    def get_git_tag(
+        self,
+        repository: str,
+        sha: str,
+        *,
+        corroborate_missing: bool = False,
+        expected_repository_id: int | None = None,
+    ) -> dict:
         repository = _validate_repository_name(repository)
         _validate_commit(sha, "tag object id")
-        response = self._request("GET", self._url(self.api_base, f"/repos/{repository}/git/tags/{sha}"))
-        data = _validate_tag_object_observation(self._json(response))
+        try:
+            response = self._request(
+                "GET", self._url(self.api_base, f"/repos/{repository}/git/tags/{sha}")
+            )
+        except GitHubNotFound as error:
+            if corroborate_missing and self._tag_object_absence_corroborated(
+                repository, expected_repository_id
+            ):
+                raise TagObjectNotFound(error.status, error.message) from error
+            raise GitHubNotFound(error.status, error.message) from error
+        payload = self._json(response)
+        try:
+            data = _validate_tag_object_observation(payload)
+        except GitHubApiError as error:
+            raise TagObjectIdentityError(error.status, error.message) from error
         if (
             not isinstance(data.get("sha"), str)
             or HEX40.fullmatch(data["sha"]) is None
             or data["sha"] != sha
         ):
-            raise GitHubApiError(0, "git tag response does not match the requested tag object id")
+            raise TagObjectIdentityError(0, "git tag response does not match the requested tag object id")
         return data
 
-    def create_tag_object(self, repository: str, tag: str, message: str, commit: str) -> dict:
+    def create_tag_object(
+        self,
+        repository: str,
+        tag: str,
+        message: str,
+        commit: str,
+        *,
+        tagger: Mapping[str, Any],
+    ) -> dict:
         repository = _validate_repository_name(repository)
-        payload = {"tag": tag, "message": message, "object": commit, "type": "commit"}
+        try:
+            tagger_identity = _tagger_from_dict(dict(tagger), "tag creation tagger")
+        except AuthorityError as error:
+            raise ValidationError(str(error)) from error
+        payload = {
+            "tag": tag,
+            "message": message,
+            "object": commit,
+            "type": "commit",
+            "tagger": _tagger_dict(tagger_identity),
+        }
         body = _canonical(payload)
         response = self._request(
             "POST",
@@ -2268,7 +2899,15 @@ class GitHubClient:
             body=body,
             content_type="application/json",
         )
-        return _validate_tag_object_observation(self._json(response), label="git tag creation")
+        data = _validate_tag_object_observation(self._json(response), label="git tag creation")
+        response_tagger = data.get("tagger")
+        if isinstance(response_tagger, dict):
+            if (
+                response_tagger.get("name") != tagger_identity.name
+                or response_tagger.get("email") != tagger_identity.email
+            ):
+                raise GitHubApiError(0, "git tag creation response tagger does not match the requested tagger")
+        return data
 
     def create_tag_ref(self, repository: str, tag: str, sha: str) -> dict:
         repository = _validate_repository_name(repository)
@@ -2643,6 +3282,33 @@ def _dependency_release_drift(
 
 
 @dataclass(frozen=True)
+class TaggerIdentity:
+    name: str
+    email: str
+
+
+def _validate_tagger_identity(tagger: Any, label: str = "tagger") -> TaggerIdentity:
+    if not isinstance(tagger, TaggerIdentity):
+        raise AuthorityError(f"{label} must be a TaggerIdentity")
+    if not isinstance(tagger.name, str) or not tagger.name.strip():
+        raise AuthorityError(f"{label} name must be non-empty")
+    if not isinstance(tagger.email, str) or EMAIL.fullmatch(tagger.email) is None:
+        raise AuthorityError(f"{label} email must be a bare email address")
+    return tagger
+
+
+def _tagger_dict(tagger: TaggerIdentity) -> dict:
+    tagger = _validate_tagger_identity(tagger)
+    return {"name": tagger.name, "email": tagger.email}
+
+
+def _tagger_from_dict(value: Any, label: str = "tagger") -> TaggerIdentity:
+    if not isinstance(value, dict) or set(value) != {"name", "email"}:
+        raise AuthorityError(f"{label} is malformed")
+    return _validate_tagger_identity(TaggerIdentity(value.get("name"), value.get("email")), label)
+
+
+@dataclass(frozen=True)
 class PublisherIdentity:
     id: int
     login: str
@@ -2681,11 +3347,23 @@ class AuthorityGrant:
     profile: str
     bundle_digest: str
     signing_disposition: str
-    publisher: PublisherIdentity | None = None
+    publisher: PublisherIdentity
+    original_approval_digest: str
+    current_approval_digest: str
+    decision_digest: str
+    policy_digest: str
+    expires_at: str
+    tagger: TaggerIdentity
+    original_approval: dict
+    current_approval: dict | None = None
+    tag_authorization: dict | None = None
+    tag_authorization_id: str | None = None
+    grant_digest: str | None = None
 
 
 def _grant_approval_payload(grant: AuthorityGrant) -> dict:
     publisher = _validate_publisher_identity(grant.publisher, "authority publisher")
+    tagger = _validate_tagger_identity(grant.tagger, "authority tagger")
     return {
         "operator": grant.operator,
         "approval_id": grant.approval_id,
@@ -2699,31 +3377,45 @@ def _grant_approval_payload(grant: AuthorityGrant) -> dict:
         "bundle_digest": grant.bundle_digest,
         "signing_disposition": grant.signing_disposition,
         "publisher": _publisher_dict(publisher),
+        "original_approval_digest": grant.original_approval_digest,
+        "current_approval_digest": grant.current_approval_digest,
+        "decision_digest": grant.decision_digest,
+        "policy_digest": grant.policy_digest,
+        "expires_at": grant.expires_at,
+        "tagger": _tagger_dict(tagger),
     }
 
 
-def _approval_payload_digest(payload: Mapping[str, Any]) -> str:
-    return _sha256(_canonical(dict(payload)))
+GRANT_PAYLOAD_FIELDS = frozenset(
+    (
+        "operator",
+        "approval_id",
+        "approved_commit",
+        "default_tip",
+        "repository",
+        "repository_id",
+        "tag",
+        "version",
+        "profile",
+        "bundle_digest",
+        "signing_disposition",
+        "publisher",
+        "original_approval_digest",
+        "current_approval_digest",
+        "decision_digest",
+        "policy_digest",
+        "expires_at",
+        "tagger",
+    )
+)
+
+
+def _grant_payload(grant: AuthorityGrant) -> dict:
+    return _grant_approval_payload(grant)
 
 
 def _grant_digest(grant: AuthorityGrant) -> str:
-    return _approval_payload_digest(_grant_approval_payload(grant))
-
-
-APPROVAL_PAYLOAD_FIELDS = {
-    "operator",
-    "approval_id",
-    "approved_commit",
-    "default_tip",
-    "repository",
-    "repository_id",
-    "tag",
-    "version",
-    "profile",
-    "bundle_digest",
-    "signing_disposition",
-    "publisher",
-}
+    return _sha256(_canonical(_grant_approval_payload(grant)))
 
 
 VERIFICATION_FIELDS = {
@@ -2908,6 +3600,22 @@ class PromotionResult:
     revision: int
 
 
+@dataclass(frozen=True)
+class AllocationResult:
+    repository: str
+    repository_id: int
+    tag: str
+    version: str
+    commit: str
+    profile: str
+    patch: int
+    tag_object: str
+    state: str
+    action: str
+    revision: int
+    tag_authorization: dict
+
+
 # ---------------------------------------------------------------------------
 # Promotion state machine
 # ---------------------------------------------------------------------------
@@ -3083,32 +3791,53 @@ class ReleasePromoter:
         ]
         return protocol.bundle_digest(metadata)
 
-    def _validate_approval_record(self, payload: Any, approval_digest: Any, request: PromotionRequest) -> dict:
-        if not isinstance(approval_digest, str) or HEX64.fullmatch(approval_digest) is None:
-            raise ValidationError("every ledger entry requires a non-null original approval_digest")
-        if not isinstance(payload, dict) or set(payload) != APPROVAL_PAYLOAD_FIELDS:
-            raise ValidationError("the original approval record is incomplete or carries unknown fields")
-        if _approval_payload_digest(payload) != approval_digest:
-            raise ValidationError("the original approval record does not match approval_digest")
-        if not isinstance(payload.get("operator"), str) or not payload["operator"].strip():
-            raise ValidationError("the original approval record has no operator")
-        if not isinstance(payload.get("approval_id"), str) or not payload["approval_id"].strip():
-            raise ValidationError("the original approval record has no approval id")
-        _validate_commit(payload.get("approved_commit"), "original approval approved_commit")
-        _validate_commit(payload.get("default_tip"), "original approval default_tip")
-        _publisher_from_dict(payload.get("publisher"), "original approval publisher")
-        if (
-            payload.get("repository") != request.repository
-            or payload.get("repository_id") != request.repository_id
-            or payload.get("tag") != request.tag
-            or payload.get("version") != request.version
-            or payload.get("profile") != request.profile
-            or payload.get("bundle_digest") != request.bundle["bundle_digest"]
-            or payload.get("approved_commit") != request.commit
-            or payload.get("signing_disposition") != request.bundle["signing"]["disposition"]
-        ):
-            raise ValidationError("the original approval record does not match the sealed candidate")
-        return copy.deepcopy(payload)
+    def _validate_original_approval_record(
+        self,
+        payload: Any,
+        approval_digest: Any,
+        request: PromotionRequest,
+        *,
+        label: str = "original approval",
+    ) -> dict:
+        try:
+            return _validate_approval_document(
+                payload,
+                approval_digest,
+                repository=request.repository,
+                repository_id=request.repository_id,
+                tag=request.tag,
+                version=request.version,
+                commit=request.commit,
+                profile=request.profile,
+                bundle_digest=request.bundle["bundle_digest"],
+                release_manifest_sha256=request.bundle["release_manifest_sha256"],
+                require_resume=False,
+                label=label,
+            )
+        except ValidationError as error:
+            raise ValidationError(str(error)) from error
+
+    def _validate_current_approval_record(
+        self,
+        payload: Any,
+        approval_digest: Any,
+        request: PromotionRequest,
+        *,
+        label: str = "current approval",
+    ) -> dict:
+        return _validate_approval_document(
+            payload,
+            approval_digest,
+            repository=request.repository,
+            repository_id=request.repository_id,
+            tag=request.tag,
+            version=request.version,
+            commit=request.commit,
+            profile=request.profile,
+            bundle_digest=request.bundle["bundle_digest"],
+            release_manifest_sha256=request.bundle["release_manifest_sha256"],
+            label=label,
+        )
 
     def _original_approval_payload(
         self,
@@ -3123,19 +3852,107 @@ class ReleasePromoter:
         if not isinstance(approval_digest, str) or HEX64.fullmatch(approval_digest) is None:
             raise ValidationError("every ledger entry requires a non-null original approval_digest")
         payload: dict | None = None
+        seen_authorization = False
         for record in ledger.history():
             details = record["details"]
             if details.get("tag") != entry["tag"]:
                 continue
             if record["event"] not in ("tag_intent", "tag_object_prepared", "tag_created"):
                 continue
-            candidate = details.get("approval")
-            if isinstance(candidate, dict) and _approval_payload_digest(candidate) == approval_digest:
+            candidate = details.get("original_approval")
+            candidate_digest = details.get("original_approval_digest")
+            authorization = details.get("tag_authorization")
+            if isinstance(authorization, dict):
+                seen_authorization = True
+                if candidate is None:
+                    candidate = authorization.get("original_approval")
+                    candidate_digest = authorization.get("original_approval_digest")
+            if (
+                isinstance(candidate, dict)
+                and candidate_digest == approval_digest
+                and _authority_approval_digest(candidate) == approval_digest
+            ):
                 payload = copy.deepcopy(candidate)
-                break
+                if seen_authorization:
+                    break
         if payload is None:
             raise ValidationError("the original approval record for the ledger entry is absent")
-        return self._validate_approval_record(payload, approval_digest, request)
+        if not seen_authorization:
+            raise ValidationError("the original tag authorization record for the ledger entry is absent")
+        return self._validate_original_approval_record(payload, approval_digest, request)
+
+    def _stored_tag_authorization(self, ledger: RepositoryLedger, tag: str) -> dict | None:
+        found: dict | None = None
+        for record in ledger.history():
+            details = record["details"]
+            if details.get("tag") != tag:
+                continue
+            event = record["event"]
+            if event in ("tag_intent", "tag_intent_cancelled"):
+                found = None
+                continue
+            authorization = details.get("tag_authorization")
+            if authorization is None:
+                continue
+            if not isinstance(authorization, dict):
+                raise ValidationError("stored tag authorization is malformed")
+            if found is None:
+                found = copy.deepcopy(authorization)
+            elif _canonical(found) != _canonical(authorization):
+                raise ValidationError(f"conflicting stored tag authorizations exist for {tag!r}")
+        return found
+
+    def _stored_tagger(self, ledger: RepositoryLedger, tag: str) -> TaggerIdentity | None:
+        found: TaggerIdentity | None = None
+        for record in ledger.history():
+            details = record["details"]
+            if details.get("tag") != tag:
+                continue
+            event = record["event"]
+            if event == "tag_intent_cancelled":
+                found = None
+                continue
+            if event not in ("tag_intent", "tag_object_prepared", "tag_created"):
+                continue
+            tagger_value = details.get("tagger")
+            if tagger_value is None:
+                continue
+            tagger = _tagger_from_dict(tagger_value, "stored tagger")
+            if found is None:
+                found = tagger
+            elif found != tagger:
+                raise ValidationError(f"conflicting stored taggers exist for {tag!r}")
+        return found
+
+    def _validate_stored_tag_authorization(
+        self,
+        ledger: RepositoryLedger,
+        entry: dict,
+        request: PromotionRequest,
+    ) -> dict:
+        authorization = self._stored_tag_authorization(ledger, entry["tag"])
+        if authorization is None:
+            raise ValidationError("the original tag authorization record for the ledger entry is absent")
+        original = self._original_approval_payload(ledger, entry, request)
+        approval_digest = _validate_hex64(
+            entry["evidence"]["approval_digest"], "ledger original approval_digest"
+        )
+        return _validate_tag_authorization_document(
+            authorization,
+            repository=request.repository,
+            repository_id=request.repository_id,
+            tag=request.tag,
+            version=request.version,
+            commit=request.commit,
+            profile=request.profile,
+            bundle_digest=request.bundle["bundle_digest"],
+            release_manifest_sha256=request.bundle["release_manifest_sha256"],
+            tag_object_sha=entry["tag_object"],
+            ledger_patch=entry["patch"],
+            original_approval_digest=approval_digest,
+            original_approval=original,
+            label="stored tag authorization",
+        )
 
     def _validate_entry_evidence(
         self,
@@ -3324,12 +4141,88 @@ class ReleasePromoter:
 
     # -- authority and prerequisites -----------------------------------------
 
+    def _prerequisite_evidence(self, documents: PrerequisiteDocuments) -> dict:
+        if not isinstance(documents, PrerequisiteDocuments):
+            raise PrerequisiteError("prerequisite provider did not return PrerequisiteDocuments")
+        try:
+            dependencies = [
+                copy.deepcopy(protocol.validate_staged_dependency(item))
+                for item in documents.dependencies
+            ]
+            receipts = [copy.deepcopy(protocol.validate_receipt(item)) for item in documents.receipts]
+            protocol.validate_dependency_receipts(dependencies, receipts)
+        except protocol.Problem as error:
+            raise PrerequisiteError(str(error)) from error
+        dependency_digests = sorted(
+            [
+                {"repository": item["repository"], "digest": _authority_digest_json(item)}
+                for item in dependencies
+            ],
+            key=lambda item: item["repository"].casefold(),
+        )
+        receipt_digests = sorted(
+            [
+                {
+                    "repository": item["repository"],
+                    "receipt_digest": _authority_digest_json(item),
+                }
+                for item in receipts
+            ],
+            key=lambda item: item["repository"].casefold(),
+        )
+        return {
+            "dependencies": dependencies,
+            "receipts": receipts,
+            "dependency_digests": dependency_digests,
+            "receipt_digests": receipt_digests,
+        }
+
     def _authorize(
         self,
+        ledger: RepositoryLedger,
+        snapshot: LedgerSnapshot,
         request: PromotionRequest,
         phase: str,
-        context: Mapping[str, Any],
+        prerequisites: PrerequisiteDocuments,
+        *,
+        entry: dict | None = None,
+        release_id: int | None = None,
+        staged_receipt_sha256: str | None = None,
     ) -> AuthorityGrant:
+        if phase not in FIXED_PHASES:
+            raise AuthorityError("authorization phase is not one of the fixed promotion phases")
+        if not isinstance(prerequisites, PrerequisiteDocuments):
+            raise PrerequisiteError("fresh prerequisite documents are required for authorization")
+        evidence = self._prerequisite_evidence(prerequisites)
+        entry = copy.deepcopy(entry) if entry is not None else self._entry(snapshot, request.tag)
+        if phase == PHASE_TAG and entry is not None:
+            raise AuthorityError("the tag allocation phase requires no existing ledger entry")
+        if phase in (PHASE_STAGE, PHASE_PUBLISH) and entry is None:
+            raise AuthorityError("existing-tag promotion requires an allocated ledger entry")
+        if phase == PHASE_STAGE and entry is not None and entry.get("state") not in ("tagged", "staged"):
+            raise AuthorityError("the stage phase requires a tagged or staged ledger entry")
+        if phase == PHASE_PUBLISH and entry is not None and entry.get("state") not in ("staged", "published"):
+            raise AuthorityError("the publish phase requires a staged or published ledger entry")
+        stored_authorization: dict | None = None
+        stored_tagger: TaggerIdentity | None = None
+        if entry is not None:
+            try:
+                stored_authorization = self._validate_stored_tag_authorization(ledger, entry, request)
+                stored_tagger = self._stored_tagger(ledger, request.tag)
+                if stored_tagger is None:
+                    raise ValidationError("the stored original tagger is absent")
+            except ValidationError as error:
+                raise AuthorityError(str(error)) from error
+        context = {
+            "ledger_state": entry["state"] if entry is not None else None,
+            "revision": snapshot.revision,
+            "release_id": release_id,
+            "staged_receipt_sha256": staged_receipt_sha256,
+            "tag_authorization": copy.deepcopy(stored_authorization),
+            "prerequisites": copy.deepcopy(evidence),
+            "prerequisite_receipt_digests": copy.deepcopy(evidence["receipt_digests"]),
+            "prerequisite_dependency_digests": copy.deepcopy(evidence["dependency_digests"]),
+        }
         verifier = self.authority.authorize if hasattr(self.authority, "authorize") else self.authority
         try:
             grant = verifier(request, phase, dict(context))
@@ -3339,13 +4232,60 @@ class ReleasePromoter:
             raise AuthorityError(f"authority verifier failed: {type(error).__name__}") from error
         if not isinstance(grant, AuthorityGrant):
             raise AuthorityError("authority verifier did not return an AuthorityGrant")
+        try:
+            self._validate_grant(
+                grant,
+                request,
+                phase,
+                evidence,
+                ledger,
+                entry,
+                stored_authorization,
+                stored_tagger,
+            )
+        except ValidationError as error:
+            raise AuthorityError(f"authority grant is invalid: {error}") from error
+        return grant
+
+    def _validate_grant(
+        self,
+        grant: AuthorityGrant,
+        request: PromotionRequest,
+        phase: str,
+        prerequisite_evidence: Mapping[str, Any],
+        ledger: RepositoryLedger,
+        entry: dict | None,
+        stored_authorization: dict | None,
+        stored_tagger: TaggerIdentity | None,
+    ) -> None:
         if not isinstance(grant.operator, str) or not grant.operator.strip():
-            raise AuthorityError("authority grant has no operator")
-        if not isinstance(grant.approval_id, str) or not grant.approval_id.strip():
-            raise AuthorityError("authority grant has no approval id")
+            raise ValidationError("authority grant has no operator")
+        _validate_identifier(grant.approval_id, "authority approval_id")
         _validate_commit(grant.approved_commit, "authority approved_commit")
         _validate_commit(grant.default_tip, "authority default_tip")
-        _validate_publisher_identity(grant.publisher, "authority grant publisher")
+        _validate_repository_name(grant.repository)
+        _validate_repository_id(grant.repository_id)
+        _validate_tag(grant.tag)
+        if not isinstance(grant.version, str) or protocol.BETA_VERSION.fullmatch(grant.version) is None:
+            raise ValidationError("authority grant version is malformed")
+        if grant.profile not in protocol.PROFILES:
+            raise ValidationError("authority grant profile is unknown")
+        _validate_hex64(grant.bundle_digest, "authority bundle_digest")
+        if grant.signing_disposition not in ("signed", "exception"):
+            raise ValidationError("authority grant signing disposition is unknown")
+        _publisher = _validate_publisher_identity(grant.publisher, "authority grant publisher")
+        _tagger = _validate_tagger_identity(grant.tagger, "authority grant tagger")
+        original_digest = _validate_hex64(grant.original_approval_digest, "authority original_approval_digest")
+        current_digest = _validate_hex64(grant.current_approval_digest, "authority current_approval_digest")
+        _validate_digest(grant.decision_digest, "authority decision_digest")
+        _validate_digest(grant.policy_digest, "authority policy_digest")
+        _validate_timestamp(grant.expires_at, "authority expires_at")
+        if grant.grant_digest is not None:
+            supplied = _validate_hex64(grant.grant_digest, "authority grant_digest")
+            if supplied != _grant_digest(grant):
+                raise ValidationError("authority grant_digest does not match the grant payload")
+        if grant.tag_authorization_id is not None:
+            _validate_identifier(grant.tag_authorization_id, "tag authorization id")
         expected = {
             "repository": request.repository,
             "repository_id": request.repository_id,
@@ -3354,12 +4294,257 @@ class ReleasePromoter:
             "profile": request.profile,
             "bundle_digest": request.bundle["bundle_digest"],
             "approved_commit": request.commit,
+            "default_tip": request.commit,
             "signing_disposition": request.bundle["signing"]["disposition"],
         }
         for field, value in expected.items():
             if getattr(grant, field) != value:
-                raise AuthorityError(f"authority grant {field} does not match the sealed candidate")
-        return grant
+                raise ValidationError(f"authority grant {field} does not match the sealed candidate")
+        original = _validate_approval_document(
+            grant.original_approval,
+            original_digest,
+            repository=request.repository,
+            repository_id=request.repository_id,
+            tag=request.tag,
+            version=request.version,
+            commit=request.commit,
+            profile=request.profile,
+            bundle_digest=request.bundle["bundle_digest"],
+            release_manifest_sha256=request.bundle["release_manifest_sha256"],
+            require_resume=False,
+            label="grant original approval",
+        )
+        current_payload = grant.current_approval if grant.current_approval is not None else original
+        current = _validate_approval_document(
+            current_payload,
+            current_digest,
+            repository=request.repository,
+            repository_id=request.repository_id,
+            tag=request.tag,
+            version=request.version,
+            commit=request.commit,
+            profile=request.profile,
+            bundle_digest=request.bundle["bundle_digest"],
+            release_manifest_sha256=request.bundle["release_manifest_sha256"],
+            label="grant current approval",
+        )
+        if current["resume"] is False:
+            if current_digest != original_digest or current != original:
+                raise ValidationError("a non-resume current approval must be the exact original approval")
+        else:
+            if entry is None:
+                raise ValidationError("a resume approval requires an allocated tag entry")
+            if current["original_approval_digest"] != original_digest:
+                raise ValidationError("current resume approval does not anchor the immutable original approval digest")
+            if current_digest == original_digest:
+                raise ValidationError("a fresh resume approval must have its own distinct digest")
+            if current["approval_id"] == original["approval_id"]:
+                raise ValidationError("a fresh resume approval must have its own distinct approval id")
+            if current.get("tag_object_sha") != entry.get("tag_object"):
+                raise ValidationError("current resume approval tag_object_sha does not match the durable tag object")
+            if grant.tag_authorization is None:
+                raise ValidationError("a fresh resume approval requires the exact original tag authorization record")
+            for field in (
+                "repository",
+                "repository_id",
+                "tag",
+                "version",
+                "commit",
+                "master_commit",
+                "profile",
+                "caller",
+                "callee",
+                "environment",
+                "bundle_digest",
+                "release_manifest_sha256",
+                "seal_record_digest",
+            ):
+                if current[field] != original[field]:
+                    raise ValidationError(f"current resume approval changed immutable {field}")
+        if current["policy_digest"] != grant.policy_digest:
+            raise ValidationError("authority grant policy_digest does not match the current approval policy digest")
+        if current["approval_id"] != grant.approval_id:
+            raise ValidationError("authority grant approval_id does not match the current approval")
+        if current["operator"]["login"] != grant.operator:
+            raise ValidationError("authority grant operator does not match the current approval operator")
+        if current["expires_at"] != grant.expires_at:
+            raise ValidationError("authority grant expires_at does not match the current approval expiry")
+        now_text = ledger._timestamp()
+        now = _timestamp_value(now_text)
+        issued = _timestamp_value(current["issued_at"])
+        expires = _timestamp_value(grant.expires_at)
+        if now < issued:
+            raise ValidationError("authority approval is not yet valid")
+        if now >= expires:
+            raise ValidationError("authority grant has expired and cannot authorise a new effect")
+        if entry is not None:
+            evidence = entry.get("evidence")
+            if not isinstance(evidence, dict):
+                raise ValidationError("ledger entry has no evidence record")
+            if evidence.get("approval_digest") != original_digest:
+                raise ValidationError("authority grant original_approval_digest does not match the immutable ledger digest")
+            if stored_authorization is None:
+                raise ValidationError("the stored original tag authorization is absent")
+            if grant.tag_authorization is not None and grant.tag_authorization != stored_authorization:
+                raise ValidationError("authority grant tag_authorization differs from the stored original record")
+            if current["resume"] and grant.tag_authorization != stored_authorization:
+                raise ValidationError("a fresh resume approval must carry the exact stored tag authorization")
+            if stored_tagger is not None and grant.tagger != stored_tagger:
+                raise ValidationError("authority grant tagger differs from the stored actual tagger")
+        else:
+            if phase != PHASE_TAG:
+                raise ValidationError("tagless authorization is only valid for tag allocation")
+            if grant.tag_authorization is not None:
+                raise ValidationError("a new tag allocation must not carry a prior tag authorization record")
+        # Compare the freshly validated prerequisite evidence with the current approval binding.
+        approval_dependencies = {item["repository"].casefold(): item for item in current["dependencies"]}
+        fresh_dependencies = {
+            item["repository"].casefold(): item for item in prerequisite_evidence["dependencies"]
+        }
+        if set(approval_dependencies) != set(fresh_dependencies):
+            raise ValidationError("fresh prerequisite dependencies do not match the approved dependency locks")
+        for repository in approval_dependencies:
+            if approval_dependencies[repository] != fresh_dependencies[repository]:
+                raise ValidationError("fresh prerequisite dependency lock differs from the approved lock")
+        approval_receipts = {
+            item["repository"].casefold(): item["receipt_digest"]
+            for item in current["receipt_digests"]
+        }
+        fresh_receipts = {
+            item["repository"].casefold(): item["receipt_digest"]
+            for item in prerequisite_evidence["receipt_digests"]
+        }
+        if approval_receipts != fresh_receipts:
+            raise ValidationError("fresh prerequisite receipt evidence does not match the approved receipt digests")
+
+    def _require_grant_active(
+        self,
+        ledger: RepositoryLedger,
+        grant: AuthorityGrant,
+        operation: str,
+    ) -> None:
+        if not isinstance(grant, AuthorityGrant):
+            raise AuthorityError(f"a valid authority grant is required before {operation}")
+        try:
+            expires_text = _validate_timestamp(grant.expires_at, "grant expires_at")
+        except ValidationError as error:
+            raise AuthorityError(str(error)) from error
+        now = _timestamp_value(ledger._timestamp())
+        if now >= _timestamp_value(expires_text):
+            raise AuthorityError(
+                f"authority grant expired before {operation}; no mutation is attempted and fresh authority is required"
+            )
+
+    def _validate_observed_tag_object(
+        self,
+        observed: Any,
+        *,
+        sha: str,
+        tag: str,
+        message: str,
+        commit: str,
+        tagger: TaggerIdentity,
+        issued_at: str,
+        expires_at: str,
+        label: str = "observed tag object",
+    ) -> dict:
+        data = _validate_tag_object_observation(observed, label)
+        if data.get("sha") != sha:
+            raise GitHubApiError(0, f"{label} response does not match the expected tag object id")
+        if data.get("tag") != tag:
+            raise ReconciliationError(f"{label} embeds a different tag name")
+        if data.get("message") != message:
+            raise ReconciliationError(f"{label} message does not match the exact requested tag message")
+        target = data.get("object")
+        if not isinstance(target, dict) or target.get("sha") != commit or target.get("type") != "commit":
+            raise ReconciliationError(f"{label} does not peel to the approved commit")
+        tagger_data = data.get("tagger")
+        if not isinstance(tagger_data, dict):
+            raise GitHubApiError(0, f"{label} response has no tagger")
+        try:
+            observed_tagger = _tagger_from_dict(
+                {"name": tagger_data.get("name"), "email": tagger_data.get("email")},
+                f"{label} tagger",
+            )
+            tagged_at = _tag_tagger_timestamp(tagger_data.get("date"), f"{label} tagger date")
+            issued = _timestamp_value(_validate_timestamp(issued_at, "original authorization issued_at"))
+            expires = _timestamp_value(_validate_timestamp(expires_at, "original authorization expires_at"))
+        except (AuthorityError, ValidationError) as error:
+            raise AuthorityError(f"{label} tagger is malformed: {error}") from error
+        if observed_tagger != tagger:
+            raise AuthorityError(f"{label} tagger identity does not match the exact persisted actual tagger")
+        if tagged_at < issued or tagged_at >= expires:
+            raise AuthorityError(
+                f"{label} tagger timestamp is outside the original authorization window with exclusive expiry"
+            )
+        return data
+
+    def _observe_authorized_tag_object(
+        self,
+        repository: str,
+        sha: str,
+        *,
+        expected_repository_id: int,
+        tag: str,
+        message: str,
+        commit: str,
+        tagger: TaggerIdentity,
+        issued_at: str,
+        expires_at: str,
+        label: str = "observed tag object",
+    ) -> dict:
+        observed = self.client.get_git_tag(
+            repository,
+            sha,
+            corroborate_missing=True,
+            expected_repository_id=expected_repository_id,
+        )
+        return self._validate_observed_tag_object(
+            observed,
+            sha=sha,
+            tag=tag,
+            message=message,
+            commit=commit,
+            tagger=tagger,
+            issued_at=issued_at,
+            expires_at=expires_at,
+            label=label,
+        )
+
+    def _remote_ref_quarantine_reason(self, ledger: RepositoryLedger) -> str | None:
+        reason: str | None = None
+        for record in ledger.history():
+            if record["event"] != "remote_ref_quarantined":
+                continue
+            details = record["details"]
+            reason = str(details.get("reason") or "unrecorded or mismatching remote ref")
+        return reason
+
+    def _assert_not_remotely_quarantined(self, ledger: RepositoryLedger) -> None:
+        reason = self._remote_ref_quarantine_reason(ledger)
+        if reason is not None:
+            raise QuarantineError(
+                f"repository has permanent durable remote-ref quarantine evidence ({reason}); retry is refused even if the ref disappears"
+            )
+
+    def _record_remote_ref_quarantine(
+        self,
+        ledger: RepositoryLedger,
+        snapshot: LedgerSnapshot,
+        request: PromotionRequest,
+        observed_refs: Sequence[Mapping[str, Any]] | None,
+        reason: str,
+    ) -> LedgerSnapshot:
+        details = {
+            "tag": request.tag,
+            "requested_tag": request.tag,
+            "commit": request.commit,
+            "reason": str(reason)[:500],
+            "observed_refs": copy.deepcopy([dict(item) for item in (observed_refs or [])]),
+            "permanent": True,
+            "recovery": "manual investigation required; retry remains refused even after the remote ref disappears",
+        }
+        return self._append(ledger, snapshot, "remote_ref_quarantined", details=details)
 
     def _load_prerequisites(self, request: PromotionRequest) -> PrerequisiteDocuments:
         provider = self.prerequisites.load if hasattr(self.prerequisites, "load") else self.prerequisites
@@ -3385,17 +4570,17 @@ class ReleasePromoter:
             raise PrerequisiteError(str(error)) from error
         return documents
 
-    def _require_prerequisites(
+    def _require_prerequisites_documents(
         self,
         ledger: RepositoryLedger,
         snapshot: LedgerSnapshot,
         request: PromotionRequest,
         *,
         abandon_on_failure: bool = True,
-    ) -> LedgerSnapshot:
+    ) -> tuple[LedgerSnapshot, PrerequisiteDocuments]:
         try:
-            self._load_prerequisites(request)
-            return snapshot
+            documents = self._load_prerequisites(request)
+            return snapshot, documents
         except PrerequisiteError as error:
             entry = self._entry(snapshot, request.tag)
             has_publication_intent = bool(self._publish_intents(ledger, request.tag))
@@ -3421,6 +4606,19 @@ class ReleasePromoter:
                     },
                 )
             raise
+
+    def _require_prerequisites(
+        self,
+        ledger: RepositoryLedger,
+        snapshot: LedgerSnapshot,
+        request: PromotionRequest,
+        *,
+        abandon_on_failure: bool = True,
+    ) -> LedgerSnapshot:
+        snapshot, _documents = self._require_prerequisites_documents(
+            ledger, snapshot, request, abandon_on_failure=abandon_on_failure
+        )
+        return snapshot
 
     # -- remote tag helpers ---------------------------------------------------
 
@@ -3455,7 +4653,11 @@ class ReleasePromoter:
         repository: str,
         expected_entries: Mapping[str, Mapping[str, Any]],
     ) -> list[dict]:
-        observation = self.client.observe_beta_remote_refs(repository, expected_entries=expected_entries)
+        observation = self.client.observe_beta_remote_refs(
+            repository,
+            expected_entries=expected_entries,
+            expected_repository_id=ledger.repository_id,
+        )
         if not isinstance(observation, BetaRefObservation):
             raise UncertainRemoteError("remote ref observer returned no typed per-ref observation")
         expected_outcomes = observation.expected_outcomes
@@ -3525,122 +4727,342 @@ class ReleasePromoter:
             raise observation.error
         return remote_refs
 
+    def _pending_tag_details(
+        self,
+        request: PromotionRequest,
+        intent: dict,
+        prepared: dict,
+        ref: dict,
+        *,
+        expected_patch: int,
+    ) -> dict:
+        if not isinstance(intent, dict) or not isinstance(prepared, dict):
+            raise ValidationError("pending tag intent or prepared object record is malformed")
+        tag = request.tag
+        if intent.get("tag") != tag or prepared.get("tag") != tag:
+            raise ValidationError("pending tag intent does not match the requested tag")
+        if intent.get("version") != request.version or prepared.get("version") != request.version:
+            raise ValidationError("pending tag intent does not match the requested version")
+        if intent.get("commit") != request.commit or prepared.get("commit") != request.commit:
+            raise ValidationError("pending tag intent does not match the requested commit")
+        if intent.get("profile") != request.profile or prepared.get("profile") != request.profile:
+            raise ValidationError("pending tag intent does not match the requested profile")
+        if intent.get("patch") != expected_patch or prepared.get("patch") != expected_patch:
+            raise ValidationError("pending tag intent is not the next numeric patch")
+        bundle_digest = _validate_hex64(intent.get("bundle_digest"), "pending intent bundle_digest")
+        if (
+            bundle_digest != request.bundle["bundle_digest"]
+            or prepared.get("bundle_digest") != bundle_digest
+        ):
+            raise ValidationError("pending tag intent does not match the sealed bundle")
+        tag_object = _validate_commit(prepared.get("tag_object"), "prepared tag object id")
+        if ref.get("object_id") != tag_object:
+            raise ValidationError("remote tag does not match the recorded expected tag object OID")
+        if ref.get("object_type") != "tag" or ref.get("tag_name") != tag or ref.get("peeled_commit") != request.commit:
+            raise ValidationError("remote tag is not the matching approved annotated tag")
+        original_digest = _validate_hex64(
+            prepared.get("original_approval_digest", intent.get("original_approval_digest")),
+            "pending original approval_digest",
+        )
+        if intent.get("original_approval_digest") != original_digest:
+            raise ValidationError("pending tag intent original approval digest differs from the prepared object")
+        original = _validate_approval_document(
+            prepared.get("original_approval", intent.get("original_approval")),
+            original_digest,
+            repository=request.repository,
+            repository_id=request.repository_id,
+            tag=request.tag,
+            version=request.version,
+            commit=request.commit,
+            profile=request.profile,
+            bundle_digest=request.bundle["bundle_digest"],
+            release_manifest_sha256=request.bundle["release_manifest_sha256"],
+            require_resume=False,
+            label="pending original approval",
+        )
+        current_digest = _validate_hex64(
+            prepared.get("current_approval_digest", intent.get("current_approval_digest")),
+            "pending current approval_digest",
+        )
+        current = _validate_approval_document(
+            prepared.get("current_approval", intent.get("current_approval")),
+            current_digest,
+            repository=request.repository,
+            repository_id=request.repository_id,
+            tag=request.tag,
+            version=request.version,
+            commit=request.commit,
+            profile=request.profile,
+            bundle_digest=request.bundle["bundle_digest"],
+            release_manifest_sha256=request.bundle["release_manifest_sha256"],
+            require_resume=False,
+            label="pending current approval",
+        )
+        if current_digest != original_digest or current != original:
+            raise ValidationError("pending tag allocation must be bound to the exact original approval")
+        if prepared.get("decision_digest") != intent.get("decision_digest"):
+            raise ValidationError("pending tag decision digest differs between intent and prepared object")
+        decision_digest = _validate_digest(prepared.get("decision_digest"), "pending decision_digest")
+        if prepared.get("policy_digest") != intent.get("policy_digest"):
+            raise ValidationError("pending tag policy digest differs between intent and prepared object")
+        policy_digest = _validate_digest(prepared.get("policy_digest"), "pending policy_digest")
+        if policy_digest != current["policy_digest"]:
+            raise ValidationError("pending tag policy digest does not match the original approval policy digest")
+        expires_at = _validate_timestamp(prepared.get("expires_at"), "pending expires_at")
+        if expires_at != original["expires_at"]:
+            raise ValidationError("pending tag expiry does not match the original approval expiry")
+        if prepared.get("grant_digest") != intent.get("grant_digest"):
+            raise ValidationError("pending tag grant digest differs between intent and prepared object")
+        grant_digest = _validate_hex64(prepared.get("grant_digest"), "pending grant_digest")
+        grant_payload = prepared.get("grant", intent.get("grant"))
+        if not isinstance(grant_payload, dict) or set(grant_payload) != GRANT_PAYLOAD_FIELDS:
+            raise ValidationError("pending tag grant payload is malformed")
+        if _sha256(_canonical(grant_payload)) != grant_digest:
+            raise ValidationError("pending tag grant digest does not recompute")
+        expected_grant_fields = {
+            "operator": original["operator"]["login"],
+            "approval_id": original["approval_id"],
+            "approved_commit": request.commit,
+            "default_tip": request.commit,
+            "repository": request.repository,
+            "repository_id": request.repository_id,
+            "tag": request.tag,
+            "version": request.version,
+            "profile": request.profile,
+            "bundle_digest": request.bundle["bundle_digest"],
+            "signing_disposition": request.bundle["signing"]["disposition"],
+            "original_approval_digest": original_digest,
+            "current_approval_digest": current_digest,
+            "decision_digest": decision_digest,
+            "policy_digest": policy_digest,
+            "expires_at": expires_at,
+        }
+        for field, value in expected_grant_fields.items():
+            if grant_payload.get(field) != value:
+                raise ValidationError("pending tag grant payload does not match its recorded digests or candidate")
+        if prepared.get("tagger") != intent.get("tagger"):
+            raise ValidationError("pending tag tagger differs between intent and prepared object")
+        tagger = _tagger_from_dict(prepared.get("tagger"), "pending tag tagger")
+        if prepared.get("publisher") != intent.get("publisher"):
+            raise ValidationError("pending tag publisher differs between intent and prepared object")
+        publisher = _publisher_from_dict(prepared.get("publisher"), "pending tag publisher")
+        if grant_payload.get("tagger") != _tagger_dict(tagger) or grant_payload.get("publisher") != _publisher_dict(publisher):
+            raise ValidationError("pending tag identities do not match the grant payload")
+        if prepared.get("approval_id") != intent.get("approval_id") or prepared.get("approval_id") is None:
+            raise ValidationError("pending tag approval id differs between intent and prepared object")
+        if prepared.get("approval_id") != original["approval_id"] or prepared.get("operator") != original["operator"]["login"]:
+            raise ValidationError("pending tag approval identity does not match the original approval")
+        message = request.tag_message or request.tag
+        message_sha = _sha256(message.encode("utf-8"))
+        if (
+            intent.get("tag_message_sha256") != message_sha
+            or prepared.get("message_sha256") != message_sha
+        ):
+            raise ValidationError("pending tag message does not match the requested tag message")
+        if prepared.get("release_manifest_sha256") != request.bundle["release_manifest_sha256"]:
+            raise ValidationError("pending tag manifest digest does not match the sealed bundle")
+        authorization = _validate_tag_authorization_document(
+            prepared.get("tag_authorization"),
+            repository=request.repository,
+            repository_id=request.repository_id,
+            tag=request.tag,
+            version=request.version,
+            commit=request.commit,
+            profile=request.profile,
+            bundle_digest=request.bundle["bundle_digest"],
+            release_manifest_sha256=request.bundle["release_manifest_sha256"],
+            tag_object_sha=tag_object,
+            ledger_patch=expected_patch,
+            original_approval_digest=original_digest,
+            original_approval=original,
+            label="prepared tag authorization",
+        )
+        return {
+            "tag": tag,
+            "patch": expected_patch,
+            "version": request.version,
+            "commit": request.commit,
+            "tag_object": tag_object,
+            "bundle_digest": bundle_digest,
+            "approval_id": original["approval_id"],
+            "operator": original["operator"]["login"],
+            "publisher": _publisher_dict(publisher),
+            "tagger": _tagger_dict(tagger),
+            "original_approval_digest": original_digest,
+            "original_approval": copy.deepcopy(original),
+            "current_approval_digest": current_digest,
+            "current_approval": copy.deepcopy(current),
+            "decision_digest": decision_digest,
+            "policy_digest": policy_digest,
+            "expires_at": expires_at,
+            "grant_digest": grant_digest,
+            "grant": copy.deepcopy(grant_payload),
+            "tag_authorization": authorization,
+            "tag_message_sha256": message_sha,
+            "release_manifest_sha256": request.bundle["release_manifest_sha256"],
+        }
+
+    def _complete_tag_from_intent(
+        self,
+        ledger: RepositoryLedger,
+        snapshot: LedgerSnapshot,
+        request: PromotionRequest,
+        intent: dict,
+        prepared: dict,
+        ref: dict,
+        remote_refs: list[dict],
+        *,
+        expected_patch: int,
+        recovered: bool,
+    ) -> tuple[LedgerSnapshot, dict]:
+        try:
+            details_common = self._pending_tag_details(
+                request, intent, prepared, ref, expected_patch=expected_patch
+            )
+            message = request.tag_message or request.tag
+            self._observe_authorized_tag_object(
+                request.repository,
+                details_common["tag_object"],
+                expected_repository_id=ledger.repository_id,
+                tag=request.tag,
+                message=message,
+                commit=request.commit,
+                tagger=_tagger_from_dict(details_common["tagger"], "prepared tagger"),
+                issued_at=details_common["tag_authorization"]["issued_at"],
+                expires_at=details_common["tag_authorization"]["expires_at"],
+                label="pending tag object",
+            )
+            candidate_entry = _new_ledger_entry(
+                patch=expected_patch,
+                tag=request.tag,
+                version=request.version,
+                commit=request.commit,
+                tag_object=details_common["tag_object"],
+                bundle_digest=details_common["bundle_digest"],
+                approval_digest=details_common["original_approval_digest"],
+            )
+        except (TransportError, GitHubServerError):
+            raise
+        except (TagObjectNotFound, TagObjectIdentityError):
+            raise
+        except GitHubClientError as error:
+            raise UncertainRemoteError(
+                "tag object observation is unavailable; no confirmed identity conflict was observed"
+            ) from error
+        except (ValidationError, AuthorityError, ReconciliationError) as error:
+            raise ReconciliationError(str(error)) from error
+        candidate = copy.deepcopy(snapshot.ledger)
+        candidate["entries"].append(candidate_entry)
+        try:
+            protocol.validate_ledger(candidate)
+            protocol.validate_ledger_transition(snapshot.ledger, candidate)
+            protocol.reconcile_ledger(candidate, remote_refs)
+        except protocol.Problem as error:
+            raise ReconciliationError(str(error)) from error
+        details = {**details_common, "recovered": recovered}
+        snapshot = self._append(ledger, snapshot, "tag_created", new_ledger=candidate, details=details)
+        entry = self._entry(snapshot, request.tag)
+        if entry is None:  # pragma: no cover - append just created the entry
+            raise ReconciliationError("completed tag entry is absent from the ledger")
+        return snapshot, entry
+
     def _reconcile_remote(
         self,
         ledger: RepositoryLedger,
         snapshot: LedgerSnapshot,
         request: PromotionRequest,
     ) -> LedgerSnapshot:
-        remote_refs = self._observed_remote_refs(
-            ledger,
-            snapshot,
-            request.repository,
-            self._expected_ledger_refs(snapshot),
-        )
         entries_by_tag = {entry["tag"]: entry for entry in snapshot.ledger["entries"]}
+        try:
+            remote_refs = self._observed_remote_refs(
+                ledger,
+                snapshot,
+                request.repository,
+                self._expected_ledger_refs(snapshot),
+            )
+        except (TransportError, GitHubServerError):
+            raise
+        except (TagObjectNotFound, TagObjectIdentityError, RemoteRefIdentityError) as error:
+            snapshot = self._record_remote_ref_quarantine(
+                ledger,
+                snapshot,
+                request,
+                [],
+                f"confirmed malformed or missing remote beta ref identity: {error}",
+            )
+            raise
+        except GitHubClientError:
+            raise
         remote_beta = {ref["name"]: ref for ref in remote_refs if "beta" in ref["name"]}
         unrecorded = sorted(name for name in remote_beta if name not in entries_by_tag)
         if unrecorded:
-            active = self._active_tag_intents(ledger)
-            if len(unrecorded) != 1:
-                raise ReconciliationError(f"multiple unrecorded remote beta tags: {unrecorded!r}")
-            name = unrecorded[0]
-            intent = active.get(name)
-            ref = remote_beta[name]
-            if intent is None:
-                raise ReconciliationError(f"remote beta ref {name!r} is unrecorded in the durable ledger")
-            if protocol.BETA_TAG.fullmatch(name) is None:
-                raise ReconciliationError(f"remote beta ref {name!r} is malformed")
-            if ref["object_type"] != "tag" or ref["tag_name"] != name:
-                raise ReconciliationError(f"remote beta ref {name!r} is not a matching annotated tag")
-            if ref["peeled_commit"] != intent.get("commit"):
-                raise ReconciliationError(f"remote beta ref {name!r} peels to a different commit than its intent")
-            if intent.get("tag") != name or intent.get("version") != protocol.format_version(protocol.beta_patch(name)):
-                raise ReconciliationError("pending tag intent does not match the remote tag")
-            expected_object = self._expected_tag_object(ledger, name)
-            if expected_object is None:
-                raise ReconciliationError(
-                    f"remote beta ref {name!r} has no recorded expected tag object OID and cannot be adopted"
-                )
-            if expected_object.get("tag_object") != ref["object_id"]:
-                raise ReconciliationError(
-                    f"remote beta ref {name!r} does not match the recorded expected tag object OID"
-                )
-            if (
-                expected_object.get("commit") != intent.get("commit")
-                or expected_object.get("tag") != name
-                or expected_object.get("version") != intent.get("version")
-                or expected_object.get("patch") != intent.get("patch")
-            ):
-                raise ReconciliationError("recorded tag object expectation does not match the pending intent")
-            patch = intent.get("patch")
-            if patch != len(snapshot.ledger["entries"]):
-                raise ReconciliationError("pending tag intent is not the next numeric patch")
+            unrecorded_refs = [remote_beta[name] for name in unrecorded]
             try:
-                expected_request = SimpleNamespace(
-                    repository=request.repository,
-                    repository_id=request.repository_id,
-                    tag=name,
-                    version=intent.get("version"),
-                    commit=intent.get("commit"),
-                    profile=(
-                        intent.get("profile")
-                        or (intent.get("approval") or {}).get("profile")
-                        if isinstance(intent.get("approval"), dict)
-                        else request.profile
-                    ),
-                    bundle={
-                        "bundle_digest": intent.get("bundle_digest"),
-                        "signing": {
-                            "disposition": (
-                                intent.get("approval", {}).get("signing_disposition")
-                                if isinstance(intent.get("approval"), dict)
-                                else None
-                            )
-                        },
-                    },
+                active = self._active_tag_intents(ledger)
+                if len(unrecorded) != 1:
+                    raise ReconciliationError(f"multiple unrecorded remote beta tags: {unrecorded!r}")
+                name = unrecorded[0]
+                if name != request.tag:
+                    raise ReconciliationError(
+                        f"unrecorded remote beta ref {name!r} does not match the requested tag {request.tag!r}"
+                    )
+                intent = active.get(name)
+                ref = remote_beta[name]
+                if intent is None:
+                    raise ReconciliationError(f"remote beta ref {name!r} is unrecorded in the durable ledger")
+                if protocol.BETA_TAG.fullmatch(name) is None:
+                    raise ReconciliationError(f"remote beta ref {name!r} is malformed")
+                if ref["object_type"] != "tag" or ref["tag_name"] != name:
+                    raise ReconciliationError(f"remote beta ref {name!r} is not a matching annotated tag")
+                if ref["peeled_commit"] != intent.get("commit"):
+                    raise ReconciliationError(f"remote beta ref {name!r} peels to a different commit than its intent")
+                if intent.get("tag") != name or intent.get("version") != protocol.format_version(protocol.beta_patch(name)):
+                    raise ReconciliationError("pending tag intent does not match the remote tag")
+                prepared = self._expected_tag_object(ledger, name)
+                if prepared is None:
+                    raise ReconciliationError(
+                        f"remote beta ref {name!r} has no recorded expected tag object OID and cannot be adopted"
+                    )
+                if prepared.get("tag_object") != ref["object_id"]:
+                    raise ReconciliationError(
+                        f"remote beta ref {name!r} does not match the recorded expected tag object OID"
+                    )
+                if prepared.get("tag_authorization") is None:
+                    raise ReconciliationError(
+                        f"remote beta ref {name!r} has no prewritten release_tag_authorization and cannot be adopted"
+                    )
+                patch = intent.get("patch")
+                if patch != len(snapshot.ledger["entries"]):
+                    raise ReconciliationError("pending tag intent is not the next numeric patch")
+                snapshot, _entry = self._complete_tag_from_intent(
+                    ledger,
+                    snapshot,
+                    request,
+                    intent,
+                    prepared,
+                    ref,
+                    remote_refs,
+                    expected_patch=patch,
+                    recovered=True,
                 )
-                approval = self._validate_approval_record(
-                    intent.get("approval"),
-                    intent.get("approval_digest"),
-                    expected_request,
+            except (TransportError, GitHubServerError) as error:
+                raise InterruptedResponse(
+                    "remote beta ref recovery was interrupted; retry after fresh observation"
+                ) from error
+            except (TagObjectNotFound, TagObjectIdentityError, RemoteRefIdentityError) as error:
+                snapshot = self._record_remote_ref_quarantine(
+                    ledger, snapshot, request, unrecorded_refs, str(error)
                 )
-                bundle_digest = _validate_hex64(intent.get("bundle_digest"), "intent bundle_digest")
-                if approval["bundle_digest"] != bundle_digest or approval["approved_commit"] != intent.get("commit"):
-                    raise ValidationError("pending tag intent approval does not match its candidate")
-                candidate_entry = _new_ledger_entry(
-                    patch=patch,
-                    tag=name,
-                    version=intent["version"],
-                    commit=intent["commit"],
-                    tag_object=ref["object_id"],
-                    bundle_digest=bundle_digest,
-                    approval_digest=intent["approval_digest"],
+                raise
+            except UncertainRemoteError:
+                raise
+            except (TagDriftError, LedgerConflict, LedgerCorrupt, QuarantineError, TagSpentError):
+                raise
+            except PromotionError as error:
+                snapshot = self._record_remote_ref_quarantine(
+                    ledger, snapshot, request, unrecorded_refs, str(error)
                 )
-            except ValidationError as error:
-                raise ReconciliationError(str(error)) from error
-            candidate = copy.deepcopy(snapshot.ledger)
-            candidate["entries"].append(candidate_entry)
-            try:
-                protocol.validate_ledger(candidate)
-                protocol.validate_ledger_transition(snapshot.ledger, candidate)
-                protocol.reconcile_ledger(candidate, remote_refs)
-            except protocol.Problem as error:
-                raise ReconciliationError(str(error)) from error
-            details = {
-                "tag": name,
-                "patch": patch,
-                "version": intent["version"],
-                "commit": intent["commit"],
-                "tag_object": ref["object_id"],
-                "bundle_digest": bundle_digest,
-                "approval_id": intent.get("approval_id"),
-                "operator": intent.get("operator"),
-                "approval_digest": intent.get("approval_digest"),
-                "approval": approval,
-                "recovered": True,
-            }
-            snapshot = self._append(ledger, snapshot, "tag_created", new_ledger=candidate, details=details)
+                raise
         try:
             protocol.reconcile_ledger(snapshot.ledger, remote_refs)
         except protocol.Problem as error:
@@ -3651,12 +5073,39 @@ class ReleasePromoter:
         return snapshot
 
     def _fresh_reconcile(self, ledger: RepositoryLedger, snapshot: LedgerSnapshot, request: PromotionRequest) -> SnapshotAndRefs:
-        remote_refs = self._observed_remote_refs(
-            ledger,
-            snapshot,
-            request.repository,
-            self._expected_ledger_refs(snapshot),
-        )
+        try:
+            remote_refs = self._observed_remote_refs(
+                ledger,
+                snapshot,
+                request.repository,
+                self._expected_ledger_refs(snapshot),
+            )
+        except (TagObjectNotFound, TagObjectIdentityError, RemoteRefIdentityError) as error:
+            snapshot = self._record_remote_ref_quarantine(
+                ledger,
+                snapshot,
+                request,
+                [],
+                f"confirmed malformed or missing remote ref identity during fresh reconciliation: {error}",
+            )
+            raise ReconciliationError(
+                f"confirmed malformed or missing remote ref identity during fresh reconciliation: {error}"
+            ) from error
+        entries_by_tag = {entry["tag"]: entry for entry in snapshot.ledger["entries"]}
+        remote_beta = {ref["name"]: ref for ref in remote_refs if "beta" in ref["name"]}
+        unrecorded = sorted(name for name in remote_beta if name not in entries_by_tag)
+        if unrecorded:
+            unrecorded_refs = [remote_beta[name] for name in unrecorded]
+            snapshot = self._record_remote_ref_quarantine(
+                ledger,
+                snapshot,
+                request,
+                unrecorded_refs,
+                f"newly appeared unrecorded remote beta refs during fresh reconciliation: {unrecorded!r}",
+            )
+            raise ReconciliationError(
+                f"newly appeared unrecorded remote beta refs during fresh reconciliation: {unrecorded!r}"
+            )
         try:
             protocol.reconcile_ledger(snapshot.ledger, remote_refs)
         except protocol.Problem as error:
@@ -3716,13 +5165,13 @@ class ReleasePromoter:
             if isinstance(stored_bundle, dict):
                 expected_profile = stored_bundle.get("profile")
                 expected_repository = stored_bundle.get("repository")
-            approval = intent.get("approval")
-            if isinstance(approval, dict):
-                expected_approval = approval
+            grant_payload = intent.get("grant")
+            if isinstance(grant_payload, dict):
+                expected_approval = grant_payload
                 if expected_profile is None:
-                    expected_profile = approval.get("profile")
+                    expected_profile = grant_payload.get("profile")
                 if expected_repository is None:
-                    expected_repository = approval.get("repository")
+                    expected_repository = grant_payload.get("repository")
         problems: list[str] = []
         if request.tag != entry.get("tag"):
             problems.append("tag")
@@ -3866,6 +5315,15 @@ class ReleasePromoter:
             )
         try:
             self._fresh_reconcile(ledger, snapshot, recovery_request)
+        except (TagObjectNotFound, TagObjectIdentityError, RemoteRefIdentityError) as error:
+            snapshot = self._record_remote_ref_quarantine(
+                ledger,
+                snapshot,
+                recovery_request,
+                [],
+                f"confirmed malformed or missing remote ref identity during durable reconciliation: {error}",
+            )
+            raise ReconciliationError(str(error)) from error
         except (TransportError, GitHubServerError) as error:
             raise InterruptedResponse(
                 "durable publication reconciliation was interrupted; retry verification"
@@ -3885,14 +5343,220 @@ class ReleasePromoter:
             action="resumed",
         )
 
-    # -- entry point ----------------------------------------------------------
+    # -- entry points ---------------------------------------------------------
 
-    def promote(self, request: PromotionRequest) -> PromotionResult:
+    def _check_existing_entry(
+        self,
+        ledger: RepositoryLedger,
+        snapshot: LedgerSnapshot,
+        request: PromotionRequest,
+    ) -> dict | None:
+        entry = self._entry(snapshot, request.tag)
+        if entry is None:
+            return None
+        if entry["state"] == "quarantined":
+            reason = self._latest_quarantine_reason(ledger, request.tag)
+            raise QuarantineError(
+                f"tag {request.tag!r} is quarantined ({reason or 'no reason'}); a new approved patch is required"
+            )
+        if entry["state"] == "abandoned":
+            raise TagSpentError(
+                f"tag {request.tag!r} is abandoned and spent; a new approved patch is required"
+            )
+        if entry["version"] != request.version or entry["commit"] != request.commit:
+            raise StaleRequestError(
+                "request tag, version or commit does not match the durable ledger entry"
+            )
+        if entry["bundle_digest"] != request.bundle["bundle_digest"]:
+            if (
+                entry["state"] in ("tagged", "staged")
+                and not self._publish_intents(ledger, request.tag)
+            ):
+                snapshot = self._replace_entry(
+                    ledger,
+                    snapshot,
+                    request.tag,
+                    "abandoned",
+                    state="abandoned",
+                    release_id=None,
+                    details={
+                        "tag": request.tag,
+                        "commit": request.commit,
+                        "bundle_digest": entry["bundle_digest"],
+                        "reason": "sealed candidate changed after tagging; patch spent",
+                    },
+                )
+                raise TagSpentError(
+                    f"tag {request.tag!r} is spent: the sealed candidate changed after tagging"
+                )
+            raise StaleRequestError(
+                "request bundle differs from the immutable ledger bundle_digest"
+            )
+        self._validate_entry_evidence(ledger, entry, request)
+        return entry
+
+    def allocate(self, request: PromotionRequest) -> "AllocationResult":
+        """Allocator-only entry point: create or recover the approved annotated tag and stop before staging."""
         ledger = self.store.open(request.repository, request.repository_id)
         phase = "validate"
         try:
             with self.store.promotion_lock(), ledger.lock():
                 snapshot = ledger.read()
+                self._assert_not_remotely_quarantined(ledger)
+                phase = "validate"
+                _validate_documents(request)
+                if request.files is None:
+                    raise ValidationError("bundle files are missing")
+                phase = "verify-local"
+                try:
+                    verify_local_bundle(request, self.signature_verifier)
+                except BundleIntegrityError as error:
+                    entry = self._entry(snapshot, request.tag)
+                    if (
+                        entry is not None
+                        and entry["state"] in ("tagged", "staged")
+                        and not self._publish_intents(ledger, request.tag)
+                    ):
+                        snapshot = self._replace_entry(
+                            ledger,
+                            snapshot,
+                            request.tag,
+                            "abandoned",
+                            state="abandoned",
+                            release_id=None,
+                            details={
+                                "tag": request.tag,
+                                "commit": request.commit,
+                                "bundle_digest": request.bundle.get("bundle_digest"),
+                                "reason": "sealed bundle bytes are missing or changed after tagging; patch spent",
+                                "error": str(error),
+                            },
+                        )
+                        raise TagSpentError(
+                            f"tag {request.tag!r} is spent: sealed bundle bytes changed after tagging; start the next approved patch"
+                        ) from error
+                    raise
+                phase = "reconcile-tags"
+                # Pre-authority reconciliation completes a lost tag response from the durable matching
+                # intent and the actual remote ref, even after the original approval has expired.
+                snapshot = self._reconcile_remote(ledger, snapshot, request)
+                entry = self._check_existing_entry(ledger, snapshot, request)
+                if entry is not None:
+                    if entry["state"] not in ("tagged", "staged", "published", "verified"):
+                        raise ValidationError(f"unknown ledger state {entry['state']!r}")
+                    created = [
+                        record["details"]
+                        for record in ledger.history()
+                        if record["event"] == "tag_created"
+                        and record["details"].get("tag") == request.tag
+                    ]
+                    if created and created[-1].get("recovered") is True:
+                        action = "recovered"
+                    elif entry["state"] in ("tagged", "staged"):
+                        action = "existing"
+                    else:
+                        action = "existing"
+                    stored_authorization = self._validate_stored_tag_authorization(ledger, entry, request)
+                    return AllocationResult(
+                        repository=request.repository,
+                        repository_id=request.repository_id,
+                        tag=request.tag,
+                        version=request.version,
+                        commit=request.commit,
+                        profile=request.profile,
+                        patch=entry["patch"],
+                        tag_object=entry["tag_object"],
+                        state=entry["state"],
+                        action=action,
+                        revision=snapshot.revision,
+                        tag_authorization=copy.deepcopy(stored_authorization),
+                    )
+                phase = "prerequisites"
+                unresolved = [item["tag"] for item in snapshot.ledger["entries"] if item["state"] in UNRESOLVED_STATES]
+                if unresolved:
+                    raise ReconciliationError(
+                        f"cannot allocate a new tag while {unresolved!r} is unresolved"
+                    )
+                prerequisites = self._load_prerequisites(request)
+                phase = "authorize-tag"
+                grant = self._authorize(
+                    ledger,
+                    snapshot,
+                    request,
+                    PHASE_TAG,
+                    prerequisites,
+                    entry=None,
+                )
+                phase = "plan-tag"
+                try:
+                    plan = protocol.plan_tag(
+                        snapshot.ledger,
+                        self._observed_remote_refs(
+                            ledger,
+                            snapshot,
+                            request.repository,
+                            self._expected_ledger_refs(snapshot),
+                        ),
+                        tag=request.tag,
+                        version=request.version,
+                        commit=request.commit,
+                        approved_commit=grant.approved_commit,
+                        default_tip=grant.default_tip,
+                        bundle=request.bundle,
+                        as_of=request.as_of,
+                    )
+                except protocol.Problem as error:
+                    raise ValidationError(str(error)) from error
+                if plan["action"] != "allocate":
+                    raise ValidationError("plan_tag did not allocate the requested new tag")
+                if plan.get("bundle_digest") != request.bundle["bundle_digest"]:
+                    raise ValidationError("plan_tag returned a different sealed bundle_digest")
+                phase = "create-tag"
+                snapshot = self._cancel_stale_tag_intents(ledger, snapshot, request)
+                snapshot, entry, recovered = self._create_tag(ledger, snapshot, request, grant, plan)
+                stored_authorization = self._validate_stored_tag_authorization(ledger, entry, request)
+                return AllocationResult(
+                    repository=request.repository,
+                    repository_id=request.repository_id,
+                    tag=request.tag,
+                    version=request.version,
+                    commit=request.commit,
+                    profile=request.profile,
+                    patch=entry["patch"],
+                    tag_object=entry["tag_object"],
+                    state=entry["state"],
+                    action="recovered" if recovered else "allocated",
+                    revision=snapshot.revision,
+                    tag_authorization=copy.deepcopy(stored_authorization),
+                )
+        except (QuarantineError, TagSpentError):
+            raise
+        except TagDriftError as error:
+            try:
+                latest = ledger.read()
+                entry = self._entry(latest, error.tag)
+                if entry is not None and entry["state"] in ("verified", "published"):
+                    ledger.revoke_on_drift(error.tag, str(error))
+            except PromotionError:
+                pass
+            self._record_error(ledger, phase, error)
+            raise
+        except PromotionError as error:
+            self._record_error(ledger, phase, error)
+            raise
+        except protocol.Problem as error:
+            wrapped = ValidationError(str(error))
+            self._record_error(ledger, phase, wrapped)
+            raise wrapped from error
+
+    def promote(self, request: PromotionRequest) -> PromotionResult:
+        """Existing-tag promotion entry point: the allocator must have created the ledger entry first."""
+        ledger = self.store.open(request.repository, request.repository_id)
+        phase = "validate"
+        try:
+            with self.store.promotion_lock(), ledger.lock():
+                snapshot = ledger.read()
+                self._assert_not_remotely_quarantined(ledger)
                 phase = "reconcile-publication-intent"
                 recovered = self._reconcile_durable_publication(ledger, snapshot, request)
                 if recovered is not None:
@@ -3949,104 +5613,22 @@ class ReleasePromoter:
                     raise
                 phase = "reconcile-tags"
                 snapshot = self._reconcile_remote(ledger, snapshot, request)
-                entry = self._entry(snapshot, request.tag)
-                if entry is not None:
-                    if entry["state"] == "quarantined":
-                        reason = self._latest_quarantine_reason(ledger, request.tag)
-                        raise QuarantineError(
-                            f"tag {request.tag!r} is quarantined ({reason or 'no reason'}); a new approved patch is required"
-                        )
-                    if entry["state"] == "abandoned":
-                        raise TagSpentError(f"tag {request.tag!r} is abandoned and spent; a new approved patch is required")
-                    if entry["version"] != request.version or entry["commit"] != request.commit:
-                        raise StaleRequestError(
-                            "request tag, version or commit does not match the durable ledger entry"
-                        )
-                    if entry["bundle_digest"] != request.bundle["bundle_digest"]:
-                        if (
-                            entry["state"] in ("tagged", "staged")
-                            and not self._publish_intents(ledger, request.tag)
-                        ):
-                            snapshot = self._replace_entry(
-                                ledger,
-                                snapshot,
-                                request.tag,
-                                "abandoned",
-                                state="abandoned",
-                                release_id=None,
-                                details={
-                                    "tag": request.tag,
-                                    "commit": request.commit,
-                                    "bundle_digest": entry["bundle_digest"],
-                                    "reason": "sealed candidate changed after tagging; patch spent",
-                                },
-                            )
-                            raise TagSpentError(
-                                f"tag {request.tag!r} is spent: the sealed candidate changed after tagging"
-                            )
-                        raise StaleRequestError(
-                            "request bundle differs from the immutable ledger bundle_digest"
-                        )
-                    self._validate_entry_evidence(ledger, entry, request)
-                    if entry["state"] == "verified":
-                        phase = "verify-published"
-                        return self._verify_existing_verified(ledger, snapshot, request, entry, notes_body)
-                    if entry["state"] == "published":
-                        phase = "verify-published"
-                        return self._verify_published(ledger, snapshot, request, entry, notes_body)
-                    if entry["state"] in ("tagged", "staged"):
-                        phase = "stage"
-                        snapshot = self._resume_tagged_or_staged(ledger, snapshot, request, entry, notes_body)
-                        return snapshot
-                    raise ValidationError(f"unknown ledger state {entry['state']!r}")
-                # No entry yet: pre-tag prerequisites, authority, allocation and tag creation.
-                phase = "prerequisites"
-                unresolved = [item["tag"] for item in snapshot.ledger["entries"] if item["state"] in UNRESOLVED_STATES]
-                if unresolved:
-                    raise ReconciliationError(
-                        f"cannot allocate a new tag while {unresolved!r} is unresolved"
+                entry = self._check_existing_entry(ledger, snapshot, request)
+                if entry is None:
+                    raise ValidationError(
+                        "no allocated tag entry exists for this tag; run the allocator before existing-tag promotion"
                     )
-                self._load_prerequisites(request)
-                phase = "authorize-tag"
-                context = {"ledger_state": None, "revision": snapshot.revision, "release_id": None}
-                grant = self._authorize(request, PHASE_TAG, context)
-                phase = "plan-tag"
-                try:
-                    plan = protocol.plan_tag(
-                        snapshot.ledger,
-                        self._observed_remote_refs(
-                            ledger,
-                            snapshot,
-                            request.repository,
-                            self._expected_ledger_refs(snapshot),
-                        ),
-                        tag=request.tag,
-                        version=request.version,
-                        commit=request.commit,
-                        approved_commit=grant.approved_commit,
-                        default_tip=grant.default_tip,
-                        bundle=request.bundle,
-                        as_of=request.as_of,
-                    )
-                except protocol.Problem as error:
-                    raise ValidationError(str(error)) from error
-                if plan["action"] != "allocate":
-                    raise ValidationError("plan_tag did not allocate the requested new tag")
-                if plan.get("bundle_digest") != request.bundle["bundle_digest"]:
-                    raise ValidationError("plan_tag returned a different sealed bundle_digest")
-                phase = "create-tag"
-                snapshot = self._cancel_stale_tag_intents(ledger, snapshot, request)
-                snapshot, entry = self._create_tag(ledger, snapshot, request, grant, plan)
-                phase = "stage"
-                result = self._stage_and_publish(
-                    ledger,
-                    snapshot,
-                    request,
-                    entry,
-                    notes_body,
-                    action="allocated",
-                )
-                return result
+                if entry["state"] == "verified":
+                    phase = "verify-published"
+                    return self._verify_existing_verified(ledger, snapshot, request, entry, notes_body)
+                if entry["state"] == "published":
+                    phase = "verify-published"
+                    return self._verify_published(ledger, snapshot, request, entry, notes_body)
+                if entry["state"] in ("tagged", "staged"):
+                    phase = "stage"
+                    snapshot = self._resume_tagged_or_staged(ledger, snapshot, request, entry, notes_body)
+                    return snapshot
+                raise ValidationError(f"unknown ledger state {entry['state']!r}")
         except (QuarantineError, TagSpentError):
             raise
         except TagDriftError as error:
@@ -4080,6 +5662,7 @@ class ReleasePromoter:
                     "tag": request.tag,
                     "version": request.version,
                     "commit": request.commit,
+                    "profile": request.profile,
                     "bundle_digest": request.bundle["bundle_digest"],
                     "tag_message_sha256": _sha256((request.tag_message or request.tag).encode("utf-8")),
                 }
@@ -4103,40 +5686,51 @@ class ReleasePromoter:
         request: PromotionRequest,
         grant: AuthorityGrant,
         plan: dict,
-    ) -> tuple[LedgerSnapshot, dict]:
+    ) -> tuple[LedgerSnapshot, dict, bool]:
         tag = request.tag
         patch = plan["patch"]
         message = request.tag_message or request.tag
         message_sha = _sha256(message.encode("utf-8"))
-        approval_digest = _grant_digest(grant)
+        original_digest = _validate_hex64(grant.original_approval_digest, "authority original_approval_digest")
+        current_digest = _validate_hex64(grant.current_approval_digest, "authority current_approval_digest")
+        if current_digest != original_digest:
+            raise AuthorityError("a new tag allocation must use the original non-resume approval")
+        decision_digest = _validate_digest(grant.decision_digest, "authority decision_digest")
+        policy_digest = _validate_digest(grant.policy_digest, "authority policy_digest")
+        expires_at = _validate_timestamp(grant.expires_at, "authority expires_at")
+        tagger = _validate_tagger_identity(grant.tagger)
         publisher = _validate_publisher_identity(grant.publisher)
+        grant_payload = _grant_payload(grant)
+        grant_digest = _grant_digest(grant)
         active = self._active_tag_intents(ledger)
         existing_intent = active.get(tag)
         expected_intent = {
             "tag": tag,
             "version": request.version,
             "commit": request.commit,
+            "profile": request.profile,
             "patch": patch,
             "bundle_digest": request.bundle["bundle_digest"],
             "tag_message_sha256": message_sha,
             "release_manifest_sha256": request.bundle["release_manifest_sha256"],
+            "original_approval_digest": original_digest,
+            "current_approval_digest": current_digest,
+            "decision_digest": decision_digest,
+            "policy_digest": policy_digest,
+            "expires_at": expires_at,
+            "grant_digest": grant_digest,
+            "tagger": _tagger_dict(tagger),
+            "publisher": _publisher_dict(publisher),
         }
-        approval_payload = _grant_approval_payload(grant)
         if existing_intent is not None:
-            existing_approval = existing_intent.get("approval")
-            if (
-                all(existing_intent.get(key) == value for key, value in expected_intent.items())
-                and existing_intent.get("approval_digest") == approval_digest
-                and isinstance(existing_approval, dict)
-                and _approval_payload_digest(existing_approval) == approval_digest
-            ):
+            if all(existing_intent.get(key) == value for key, value in expected_intent.items()):
                 intent = existing_intent
             else:
                 snapshot = self._append(
                     ledger,
                     snapshot,
                     "tag_intent_cancelled",
-                    details={"tag": tag, "reason": "superseded before tag creation"},
+                    details={"tag": tag, "reason": "superseded before tag creation by fresh authority"},
                 )
                 existing_intent = None
         if existing_intent is None:
@@ -4144,9 +5738,11 @@ class ReleasePromoter:
                 **expected_intent,
                 "approval_id": grant.approval_id,
                 "operator": grant.operator,
-                "publisher": _publisher_dict(publisher),
-                "approval_digest": approval_digest,
-                "approval": approval_payload,
+                "original_approval": copy.deepcopy(grant.original_approval),
+                "current_approval": copy.deepcopy(
+                    grant.current_approval if grant.current_approval is not None else grant.original_approval
+                ),
+                "grant": copy.deepcopy(grant_payload),
                 "recorded_reason": "pre-tag checks and approval complete",
             }
             snapshot = self._append(ledger, snapshot, "tag_intent", details=intent_details)
@@ -4157,17 +5753,61 @@ class ReleasePromoter:
                 prepared.get("tag") != tag
                 or prepared.get("version") != request.version
                 or prepared.get("commit") != request.commit
+                or prepared.get("profile") != request.profile
                 or prepared.get("patch") != patch
                 or prepared.get("message_sha256") != message_sha
-                or prepared.get("approval_digest") != approval_digest
+                or prepared.get("original_approval_digest") != original_digest
+                or prepared.get("current_approval_digest") != current_digest
+                or prepared.get("grant_digest") != grant_digest
+                or prepared.get("decision_digest") != decision_digest
+                or prepared.get("policy_digest") != policy_digest
+                or prepared.get("expires_at") != expires_at
+                or prepared.get("tagger") != _tagger_dict(tagger)
+                or prepared.get("publisher") != _publisher_dict(publisher)
             ):
                 raise ReconciliationError(
                     "an existing prepared tag object expectation does not match the current intent and approval"
                 )
             expected_tag_object = _validate_commit(prepared.get("tag_object"), "prepared tag object id")
-        else:
+            expected_ref = {
+                "name": tag,
+                "object_type": "tag",
+                "object_id": expected_tag_object,
+                "peeled_commit": request.commit,
+                "tag_name": tag,
+            }
+            # Revalidate the exact prewritten authorization and independently observed tag object
+            # before any ref creation.
+            details_common = self._pending_tag_details(
+                request, intent, prepared, expected_ref, expected_patch=patch
+            )
             try:
-                created_object = self.client.create_tag_object(request.repository, tag, message, request.commit)
+                self._observe_authorized_tag_object(
+                    request.repository,
+                    expected_tag_object,
+                    expected_repository_id=ledger.repository_id,
+                    tag=tag,
+                    message=message,
+                    commit=request.commit,
+                    tagger=_tagger_from_dict(details_common["tagger"], "prepared tagger"),
+                    issued_at=details_common["tag_authorization"]["issued_at"],
+                    expires_at=details_common["tag_authorization"]["expires_at"],
+                    label="prepared tag object",
+                )
+            except (TransportError, GitHubServerError) as error:
+                raise InterruptedResponse(
+                    "prepared tag object observation was interrupted before any ref write"
+                ) from error
+        else:
+            self._require_grant_active(ledger, grant, "annotated tag object creation")
+            try:
+                created_object = self.client.create_tag_object(
+                    request.repository,
+                    tag,
+                    message,
+                    request.commit,
+                    tagger=_tagger_dict(tagger),
+                )
             except (TransportError, GitHubServerError) as error:
                 try:
                     remote_refs = self._observed_remote_refs(
@@ -4176,11 +5816,32 @@ class ReleasePromoter:
                         request.repository,
                         self._expected_ledger_refs(snapshot),
                     )
+                except (TagObjectNotFound, TagObjectIdentityError, RemoteRefIdentityError) as lookup_error:
+                    snapshot = self._record_remote_ref_quarantine(
+                        ledger,
+                        snapshot,
+                        request,
+                        [],
+                        f"lost tag object creation response observed a confirmed remote ref or tag object conflict: {lookup_error}",
+                    )
+                    raise ReconciliationError(
+                        f"lost tag object creation response observed a confirmed remote ref or tag object conflict: {lookup_error}"
+                    ) from lookup_error
+                except (TagDriftError, LedgerConflict, LedgerCorrupt, QuarantineError, TagSpentError, ReconciliationError):
+                    raise
                 except PromotionError as lookup_error:
                     raise InterruptedResponse(
-                        "tag object creation response was interrupted and remote reconciliation failed"
+                        "tag object creation response was interrupted and remote reconciliation is temporarily unavailable"
                     ) from lookup_error
-                if any(ref["name"] == tag for ref in remote_refs):
+                offending = [ref for ref in remote_refs if ref["name"] == tag]
+                if offending:
+                    snapshot = self._record_remote_ref_quarantine(
+                        ledger,
+                        snapshot,
+                        request,
+                        offending,
+                        f"remote tag {tag!r} appeared without a recorded expected tag object OID and cannot be adopted",
+                    )
                     raise ReconciliationError(
                         f"remote tag {tag!r} appeared without a recorded expected tag object OID and cannot be adopted"
                     ) from error
@@ -4190,97 +5851,153 @@ class ReleasePromoter:
             if not isinstance(created_object, dict):
                 raise GitHubApiError(0, "tag object creation returned an invalid object")
             expected_tag_object = _validate_commit(created_object.get("sha"), "created tag object id")
-            target = created_object.get("object")
-            if (
-                created_object.get("tag") != tag
-                or not isinstance(target, dict)
-                or target.get("sha") != request.commit
-                or target.get("type") != "commit"
-            ):
-                raise GitHubApiError(0, "created tag object does not match the requested tag and commit")
+            try:
+                self._observe_authorized_tag_object(
+                    request.repository,
+                    expected_tag_object,
+                    expected_repository_id=ledger.repository_id,
+                    tag=tag,
+                    message=message,
+                    commit=request.commit,
+                    tagger=tagger,
+                    issued_at=grant.original_approval["issued_at"],
+                    expires_at=grant.original_approval["expires_at"],
+                    label="created tag object",
+                )
+            except (TransportError, GitHubServerError) as error:
+                raise InterruptedResponse(
+                    "created tag object observation was interrupted before any evidence or ref write"
+                ) from error
+            authorization = _build_tag_authorization(grant, request, expected_tag_object, patch)
             prepared_details = {
                 "tag": tag,
                 "tag_object": expected_tag_object,
                 "version": request.version,
                 "commit": request.commit,
+                "profile": request.profile,
                 "patch": patch,
                 "message_sha256": message_sha,
+                "release_manifest_sha256": request.bundle["release_manifest_sha256"],
+                "bundle_digest": request.bundle["bundle_digest"],
                 "approval_id": grant.approval_id,
                 "operator": grant.operator,
                 "publisher": _publisher_dict(publisher),
-                "approval_digest": approval_digest,
-                "approval": approval_payload,
+                "tagger": _tagger_dict(tagger),
+                "original_approval_digest": original_digest,
+                "original_approval": copy.deepcopy(grant.original_approval),
+                "current_approval_digest": current_digest,
+                "current_approval": copy.deepcopy(
+                    grant.current_approval if grant.current_approval is not None else grant.original_approval
+                ),
+                "decision_digest": decision_digest,
+                "policy_digest": policy_digest,
+                "expires_at": expires_at,
+                "grant_digest": grant_digest,
+                "grant": copy.deepcopy(grant_payload),
+                "tag_authorization": authorization,
             }
             snapshot = self._append(ledger, snapshot, "tag_object_prepared", details=prepared_details)
+            prepared = prepared_details
+        self._require_grant_active(ledger, grant, "tag reference creation")
         try:
             self.client.create_tag_ref(request.repository, tag, expected_tag_object)
         except (TransportError, GitHubServerError, GitHubConflict) as error:
-            snapshot, recovered = self._recover_or_interrupt_tag(
+            snapshot, recovered_entry = self._recover_or_interrupt_tag(
                 ledger,
                 snapshot,
                 request,
                 intent,
+                prepared,
                 expected_tag_object,
                 error,
             )
-            return snapshot, recovered
-        remote_refs = self._observed_remote_refs(
-            ledger,
-            snapshot,
-            request.repository,
-            self._expected_ledger_refs(snapshot),
-        )
+            return snapshot, recovered_entry, True
+        try:
+            remote_refs = self._observed_remote_refs(
+                ledger,
+                snapshot,
+                request.repository,
+                self._expected_ledger_refs(snapshot),
+            )
+        except (TagObjectNotFound, TagObjectIdentityError, RemoteRefIdentityError) as observation_error:
+            snapshot = self._record_remote_ref_quarantine(
+                ledger,
+                snapshot,
+                request,
+                [],
+                f"post-write observation reported a confirmed remote ref or tag object conflict: {observation_error}",
+            )
+            raise ReconciliationError(
+                f"post-write observation reported a confirmed remote ref or tag object conflict: {observation_error}"
+            ) from observation_error
+        except (TransportError, GitHubServerError, UncertainRemoteError, GitHubApiError, GitHubClientError) as observation_error:
+            raise InterruptedResponse(
+                "post-write tag observation is temporarily unavailable; retry recovery without a new authority"
+            ) from observation_error
+        except (TagDriftError, LedgerConflict, LedgerCorrupt, QuarantineError, TagSpentError, ReconciliationError):
+            raise
+        except PromotionError:
+            raise
         live = next((ref for ref in remote_refs if ref["name"] == tag), None)
         if live is None:
-            snapshot, recovered = self._recover_or_interrupt_tag(
+            snapshot, recovered_entry = self._recover_or_interrupt_tag(
                 ledger,
                 snapshot,
                 request,
                 intent,
+                prepared,
                 expected_tag_object,
                 InterruptedResponse("tag ref creation has no visible remote ref yet"),
             )
-            return snapshot, recovered
+            return snapshot, recovered_entry, True
         if live["object_type"] != "tag" or live["tag_name"] != tag or live["peeled_commit"] != request.commit:
+            snapshot = self._record_remote_ref_quarantine(
+                ledger,
+                snapshot,
+                request,
+                [live],
+                f"created remote tag {tag!r} is not the approved annotated tag",
+            )
             raise ReconciliationError(f"created remote tag {tag!r} is not the approved annotated tag")
         if live["object_id"] != expected_tag_object:
-            raise ReconciliationError(f"created remote tag {tag!r} points to a different tag object")
-        candidate = copy.deepcopy(snapshot.ledger)
-        candidate["entries"].append(
-            _new_ledger_entry(
-                patch=patch,
-                tag=tag,
-                version=request.version,
-                commit=request.commit,
-                tag_object=live["object_id"],
-                bundle_digest=request.bundle["bundle_digest"],
-                approval_digest=approval_digest,
+            snapshot = self._record_remote_ref_quarantine(
+                ledger,
+                snapshot,
+                request,
+                [live],
+                f"created remote tag {tag!r} points to a different tag object",
             )
-        )
+            raise ReconciliationError(f"created remote tag {tag!r} points to a different tag object")
+        patch = plan["patch"]
         try:
-            protocol.validate_ledger(candidate)
-            protocol.validate_ledger_transition(snapshot.ledger, candidate)
-            protocol.reconcile_ledger(candidate, remote_refs)
-        except protocol.Problem as error_message:
-            raise ReconciliationError(str(error_message)) from error_message
-        details = {
-            "tag": tag,
-            "patch": patch,
-            "version": request.version,
-            "commit": request.commit,
-            "tag_object": live["object_id"],
-            "bundle_digest": request.bundle["bundle_digest"],
-            "approval_id": grant.approval_id,
-            "operator": grant.operator,
-            "publisher": _publisher_dict(publisher),
-            "approval_digest": approval_digest,
-            "approval": approval_payload,
-            "recovered": False,
-        }
-        snapshot = self._append(ledger, snapshot, "tag_created", new_ledger=candidate, details=details)
-        entry = self._entry(snapshot, tag)
-        assert entry is not None
-        return snapshot, entry
+            snapshot, entry = self._complete_tag_from_intent(
+                ledger,
+                snapshot,
+                request,
+                intent,
+                prepared,
+                live,
+                remote_refs,
+                expected_patch=patch,
+                recovered=False,
+            )
+        except (TagObjectNotFound, TagObjectIdentityError, RemoteRefIdentityError) as error:
+            snapshot = self._record_remote_ref_quarantine(
+                ledger, snapshot, request, [live], str(error)
+            )
+            raise ReconciliationError(str(error)) from error
+        except (TransportError, GitHubServerError, UncertainRemoteError, GitHubApiError, GitHubClientError) as error:
+            raise InterruptedResponse(
+                "created remote tag object verification is temporarily unavailable; retry recovery"
+            ) from error
+        except (TagDriftError, LedgerConflict, LedgerCorrupt, QuarantineError, TagSpentError):
+            raise
+        except PromotionError as error:
+            snapshot = self._record_remote_ref_quarantine(
+                ledger, snapshot, request, [live], str(error)
+            )
+            raise
+        return snapshot, entry, False
 
     def _recover_or_interrupt_tag(
         self,
@@ -4288,6 +6005,7 @@ class ReleasePromoter:
         snapshot: LedgerSnapshot,
         request: PromotionRequest,
         intent: dict,
+        prepared: dict,
         expected_tag_sha: str,
         error: BaseException,
     ) -> tuple[LedgerSnapshot, dict]:
@@ -4300,8 +6018,23 @@ class ReleasePromoter:
                 request.repository,
                 self._expected_ledger_refs(snapshot),
             )
-        except PromotionError as lookup_error:
-            raise InterruptedResponse("tag creation response was interrupted and remote reconciliation failed") from lookup_error
+        except (TagObjectNotFound, TagObjectIdentityError, RemoteRefIdentityError) as lookup_error:
+            snapshot = self._record_remote_ref_quarantine(
+                ledger,
+                snapshot,
+                request,
+                [],
+                f"lost-response recovery observed a confirmed remote ref or tag object conflict: {lookup_error}",
+            )
+            raise ReconciliationError(
+                f"lost-response recovery observed a confirmed remote ref or tag object conflict: {lookup_error}"
+            ) from lookup_error
+        except (TransportError, GitHubServerError, UncertainRemoteError, GitHubApiError, GitHubClientError) as lookup_error:
+            raise InterruptedResponse("tag creation response was interrupted and remote reconciliation is temporarily unavailable") from lookup_error
+        except (TagDriftError, LedgerConflict, LedgerCorrupt, QuarantineError, TagSpentError, ReconciliationError):
+            raise
+        except PromotionError:
+            raise
         live = next((ref for ref in remote_refs if ref["name"] == tag), None)
         if live is None:
             raise InterruptedResponse(
@@ -4312,80 +6045,63 @@ class ReleasePromoter:
             or live["tag_name"] != tag
             or live["peeled_commit"] != intent.get("commit")
         ):
+            snapshot = self._record_remote_ref_quarantine(
+                ledger,
+                snapshot,
+                request,
+                [live],
+                f"remote tag {tag!r} does not match its pending intent",
+            )
             raise ReconciliationError(f"remote tag {tag!r} does not match its pending intent")
         if live["object_id"] != expected_tag_sha:
+            snapshot = self._record_remote_ref_quarantine(
+                ledger,
+                snapshot,
+                request,
+                [live],
+                f"remote tag {tag!r} points to a different tag object than the recorded expected OID",
+            )
             raise ReconciliationError(
                 f"remote tag {tag!r} points to a different tag object than the recorded expected OID"
             )
+        patch = intent.get("patch")
+        if not isinstance(patch, int) or isinstance(patch, bool) or patch < 0:
+            snapshot = self._record_remote_ref_quarantine(
+                ledger,
+                snapshot,
+                request,
+                [live],
+                "pending tag intent has an invalid patch",
+            )
+            raise ReconciliationError("pending tag intent has an invalid patch")
         try:
-            expected_request = SimpleNamespace(
-                repository=request.repository,
-                repository_id=request.repository_id,
-                tag=tag,
-                version=intent.get("version"),
-                commit=intent.get("commit"),
-                profile=(
-                    intent.get("profile")
-                    or (intent.get("approval") or {}).get("profile")
-                    if isinstance(intent.get("approval"), dict)
-                    else request.profile
-                ),
-                bundle={
-                    "bundle_digest": intent.get("bundle_digest"),
-                    "signing": {
-                        "disposition": (
-                            intent.get("approval", {}).get("signing_disposition")
-                            if isinstance(intent.get("approval"), dict)
-                            else None
-                        )
-                    },
-                },
+            return self._complete_tag_from_intent(
+                ledger,
+                snapshot,
+                request,
+                intent,
+                prepared,
+                live,
+                remote_refs,
+                expected_patch=patch,
+                recovered=True,
             )
-            approval = self._validate_approval_record(
-                intent.get("approval"),
-                intent.get("approval_digest"),
-                expected_request,
+        except (TagObjectNotFound, TagObjectIdentityError, RemoteRefIdentityError) as error:
+            snapshot = self._record_remote_ref_quarantine(
+                ledger, snapshot, request, [live], str(error)
             )
-            bundle_digest = _validate_hex64(intent.get("bundle_digest"), "intent bundle_digest")
-            if approval["bundle_digest"] != bundle_digest or approval["approved_commit"] != intent.get("commit"):
-                raise ValidationError("pending tag intent approval does not match its candidate")
-            candidate_entry = _new_ledger_entry(
-                patch=intent["patch"],
-                tag=tag,
-                version=intent["version"],
-                commit=intent["commit"],
-                tag_object=live["object_id"],
-                bundle_digest=bundle_digest,
-                approval_digest=intent["approval_digest"],
+            raise ReconciliationError(str(error)) from error
+        except (TransportError, GitHubServerError, UncertainRemoteError, GitHubApiError, GitHubClientError) as error:
+            raise InterruptedResponse(
+                "recovered remote tag object observation is temporarily unavailable; retry recovery"
+            ) from error
+        except (TagDriftError, LedgerConflict, LedgerCorrupt, QuarantineError, TagSpentError):
+            raise
+        except PromotionError as error:
+            snapshot = self._record_remote_ref_quarantine(
+                ledger, snapshot, request, [live], str(error)
             )
-        except ValidationError as validation_error:
-            raise ReconciliationError(str(validation_error)) from validation_error
-        candidate = copy.deepcopy(snapshot.ledger)
-        candidate["entries"].append(candidate_entry)
-        try:
-            protocol.validate_ledger(candidate)
-            protocol.validate_ledger_transition(snapshot.ledger, candidate)
-            protocol.reconcile_ledger(candidate, remote_refs)
-        except protocol.Problem as validation_error:
-            raise ReconciliationError(str(validation_error)) from validation_error
-        details = {
-            "tag": tag,
-            "patch": intent["patch"],
-            "version": intent["version"],
-            "commit": intent["commit"],
-            "tag_object": live["object_id"],
-            "bundle_digest": bundle_digest,
-            "approval_id": intent.get("approval_id"),
-            "operator": intent.get("operator"),
-            "publisher": intent.get("publisher"),
-            "approval_digest": intent.get("approval_digest"),
-            "approval": approval,
-            "recovered": True,
-        }
-        snapshot = self._append(ledger, snapshot, "tag_created", new_ledger=candidate, details=details)
-        entry = self._entry(snapshot, tag)
-        assert entry is not None
-        return snapshot, entry
+            raise
 
     def _resume_tagged_or_staged(
         self,
@@ -4395,11 +6111,17 @@ class ReleasePromoter:
         entry: dict,
         notes_body: str,
     ) -> PromotionResult:
-        snapshot = self._require_prerequisites(ledger, snapshot, request)
+        snapshot, prerequisite_documents = self._require_prerequisites_documents(ledger, snapshot, request)
+        entry = self._entry(snapshot, request.tag)
+        assert entry is not None
         grant = self._authorize(
+            ledger,
+            snapshot,
             request,
             PHASE_STAGE,
-            {"ledger_state": entry["state"], "revision": snapshot.revision, "release_id": None},
+            prerequisite_documents,
+            entry=entry,
+            release_id=None,
         )
         try:
             plan = protocol.plan_tag(
@@ -4465,13 +6187,17 @@ class ReleasePromoter:
     ) -> PromotionResult:
         tag = request.tag
         if stage_grant is None:
-            snapshot = self._require_prerequisites(ledger, snapshot, request)
+            snapshot, prerequisite_documents = self._require_prerequisites_documents(ledger, snapshot, request)
             entry = self._entry(snapshot, tag)
             assert entry is not None
             stage_grant = self._authorize(
+                ledger,
+                snapshot,
                 request,
                 PHASE_STAGE,
-                {"ledger_state": entry["state"], "revision": snapshot.revision, "release_id": None},
+                prerequisite_documents,
+                entry=entry,
+                release_id=None,
             )
             snapshot = self._ensure_candidate_bound(ledger, snapshot, request, stage_grant)
             entry = self._entry(snapshot, tag)
@@ -4601,7 +6327,10 @@ class ReleasePromoter:
                 },
             )
             raise TagSpentError(f"tag {tag!r} is spent: the staged draft is missing")
-        if journal_intent is not None and not self._draft_intent_matches_request(journal_intent, request, notes_body):
+        if journal_intent is not None and (
+            not self._draft_intent_matches_request(journal_intent, request, notes_body)
+            or journal_intent.get("grant_digest") != _grant_digest(stage_grant)
+        ):
             snapshot = self._append(
                 ledger,
                 snapshot,
@@ -4622,6 +6351,13 @@ class ReleasePromoter:
                 "publisher": _publisher_dict(publisher),
                 "approval_id": stage_grant.approval_id,
                 "operator": stage_grant.operator,
+                "tagger": _tagger_dict(stage_grant.tagger),
+                "original_approval_digest": stage_grant.original_approval_digest,
+                "current_approval_digest": stage_grant.current_approval_digest,
+                "decision_digest": stage_grant.decision_digest,
+                "policy_digest": stage_grant.policy_digest,
+                "expires_at": stage_grant.expires_at,
+                "grant_digest": _grant_digest(stage_grant),
             }
             snapshot = self._append(ledger, snapshot, "draft_intent", details=intent_details)
             journal_intent = intent_details
@@ -4632,6 +6368,7 @@ class ReleasePromoter:
             notes_body,
             journal_intent,
             publisher,
+            stage_grant,
         )
         release_id = self._valid_release_id(release)
         snapshot = self._append(
@@ -4645,6 +6382,13 @@ class ReleasePromoter:
                 "bundle_digest": request.bundle["bundle_digest"],
                 "notes_sha256": _sha256(notes_body.encode("utf-8")),
                 "publisher": _publisher_dict(publisher),
+                "tagger": _tagger_dict(stage_grant.tagger),
+                "original_approval_digest": stage_grant.original_approval_digest,
+                "current_approval_digest": stage_grant.current_approval_digest,
+                "decision_digest": stage_grant.decision_digest,
+                "policy_digest": stage_grant.policy_digest,
+                "expires_at": stage_grant.expires_at,
+                "grant_digest": _grant_digest(stage_grant),
                 "recovered": recovered,
             },
         )
@@ -4707,6 +6451,7 @@ class ReleasePromoter:
         notes_body: str,
         intent: dict,
         publisher: PublisherIdentity,
+        stage_grant: AuthorityGrant,
     ) -> tuple[dict, bool]:
         payload = {
             "tag_name": request.tag,
@@ -4717,6 +6462,7 @@ class ReleasePromoter:
             "prerelease": True,
             "make_latest": "false",
         }
+        self._require_grant_active(ledger, stage_grant, "release draft creation")
         try:
             release = self.client.create_release(request.repository, payload)
         except (TransportError, GitHubServerError) as error:
@@ -5116,6 +6862,7 @@ class ReleasePromoter:
                     {"asset": name, "recorded_asset_id": recorded_assets[name]["id"]},
                 )
             content = bytes(request.files[name])
+            self._require_grant_active(ledger, stage_grant, f"release asset upload {name!r}")
             try:
                 uploaded = self.client.upload_release_asset(request.repository, release_id, name, content)
             except (TransportError, GitHubServerError, GitHubConflict) as error:
@@ -5496,6 +7243,7 @@ class ReleasePromoter:
         valid_as_of: str,
     ) -> dict:
         publisher = _validate_publisher_identity(grant.publisher)
+        tagger = _validate_tagger_identity(grant.tagger)
         mutation = {"draft": False, "prerelease": True, "make_latest": "false"}
         return {
             "tag": request.tag,
@@ -5506,9 +7254,21 @@ class ReleasePromoter:
             "manifest_sha256": request.bundle["release_manifest_sha256"],
             "notes_sha256": _sha256(notes_body.encode("utf-8")),
             "staged_receipt_sha256": staged_sha,
-            "approval": _grant_approval_payload(grant),
-            "approval_digest": _grant_digest(grant),
+            "grant": _grant_payload(grant),
+            "grant_digest": _grant_digest(grant),
+            "original_approval_digest": _validate_hex64(
+                grant.original_approval_digest, "grant original_approval_digest"
+            ),
+            "current_approval_digest": _validate_hex64(
+                grant.current_approval_digest, "grant current_approval_digest"
+            ),
+            "approval_id": grant.approval_id,
+            "operator": grant.operator,
+            "decision_digest": _validate_digest(grant.decision_digest, "grant decision_digest"),
+            "policy_digest": _validate_digest(grant.policy_digest, "grant policy_digest"),
+            "expires_at": _validate_timestamp(grant.expires_at, "grant expires_at"),
             "publisher": _publisher_dict(publisher),
+            "tagger": _tagger_dict(tagger),
             "mutation": mutation,
             "mutation_digest": _sha256(_canonical(mutation)),
             "sealed_bundle": copy.deepcopy(request.bundle),
@@ -5549,47 +7309,46 @@ class ReleasePromoter:
             or intent.get("mutation_digest") != _sha256(_canonical(mutation))
         ):
             raise PromotionError("publication intent mutation does not match the exact approved publish payload")
-        approval = intent.get("approval")
-        if not isinstance(approval, dict):
-            raise PromotionError("publication intent has no approval record")
-        if intent.get("approval_digest") != _sha256(_canonical(approval)):
-            raise PromotionError("publication intent approval digest is invalid")
-        publisher = _publisher_from_dict(approval.get("publisher"), "publication intent publisher")
+        grant_payload = intent.get("grant")
+        if not isinstance(grant_payload, dict) or set(grant_payload) != GRANT_PAYLOAD_FIELDS:
+            raise PromotionError("publication intent has no complete operation grant record")
+        grant_digest = _validate_hex64(intent.get("grant_digest"), "publication intent grant_digest")
+        if _sha256(_canonical(grant_payload)) != grant_digest:
+            raise PromotionError("publication intent grant digest is invalid")
+        publisher = _publisher_from_dict(grant_payload.get("publisher"), "publication intent publisher")
         if intent.get("publisher") != _publisher_dict(publisher):
-            raise PromotionError("publication intent publisher does not match its approval")
+            raise PromotionError("publication intent publisher does not match its grant")
+        tagger = _tagger_from_dict(grant_payload.get("tagger"), "publication intent tagger")
+        if intent.get("tagger") != _tagger_dict(tagger):
+            raise PromotionError("publication intent tagger does not match its grant")
+        if (
+            intent.get("original_approval_digest") != grant_payload.get("original_approval_digest")
+            or intent.get("current_approval_digest") != grant_payload.get("current_approval_digest")
+            or intent.get("decision_digest") != grant_payload.get("decision_digest")
+            or intent.get("policy_digest") != grant_payload.get("policy_digest")
+            or intent.get("expires_at") != grant_payload.get("expires_at")
+            or intent.get("approval_id") != grant_payload.get("approval_id")
+            or intent.get("operator") != grant_payload.get("operator")
+        ):
+            raise PromotionError("publication intent recorded grant digests or identities disagree with its grant")
         if grant is not None:
-            if intent.get("approval_digest") != _grant_digest(grant):
-                raise PromotionError("publication intent is bound to a different current approval")
-            if approval != _grant_approval_payload(grant):
-                raise PromotionError("publication intent approval does not match the current authority grant")
+            if intent.get("grant_digest") != _grant_digest(grant):
+                raise PromotionError("publication intent is bound to a different current authority grant")
+            if grant_payload != _grant_payload(grant):
+                raise PromotionError("publication intent grant does not match the current authority grant")
         else:
-            required_approval = {
-                "operator",
-                "approval_id",
-                "approved_commit",
-                "default_tip",
-                "repository",
-                "repository_id",
-                "tag",
-                "version",
-                "profile",
-                "bundle_digest",
-                "signing_disposition",
-                "publisher",
-            }
-            if set(approval) != required_approval:
-                raise PromotionError("publication intent approval record is incomplete")
             if (
-                approval.get("repository") != request.repository
-                or approval.get("repository_id") != request.repository_id
-                or approval.get("tag") != request.tag
-                or approval.get("version") != request.version
-                or approval.get("profile") != request.profile
-                or approval.get("approved_commit") != request.commit
-                or approval.get("bundle_digest") != request.bundle["bundle_digest"]
-                or approval.get("signing_disposition") != request.bundle["signing"]["disposition"]
+                grant_payload.get("repository") != request.repository
+                or grant_payload.get("repository_id") != request.repository_id
+                or grant_payload.get("tag") != request.tag
+                or grant_payload.get("version") != request.version
+                or grant_payload.get("profile") != request.profile
+                or grant_payload.get("approved_commit") != request.commit
+                or grant_payload.get("default_tip") != request.commit
+                or grant_payload.get("bundle_digest") != request.bundle["bundle_digest"]
+                or grant_payload.get("signing_disposition") != request.bundle["signing"]["disposition"]
             ):
-                raise PromotionError("publication intent approval does not match the sealed candidate")
+                raise PromotionError("publication intent grant does not match the sealed candidate")
         return intent
 
     def _publish_and_verify(
@@ -5691,21 +7450,21 @@ class ReleasePromoter:
                 "complete draft verification before publication failed",
                 {"error": str(error)},
             )
-        # Reconcile the tag and recheck prerequisites and approval immediately before publish.
+        # Reconcile the tag and recheck prerequisites and fresh approval immediately before publish.
         self._fresh_reconcile(ledger, snapshot, request)
-        snapshot = self._require_prerequisites(ledger, snapshot, request)
-        if self._entry(snapshot, tag)["state"] == "abandoned":
+        snapshot, publish_prerequisites = self._require_prerequisites_documents(ledger, snapshot, request)
+        publish_entry = self._entry(snapshot, tag)
+        if publish_entry is None or publish_entry["state"] == "abandoned":
             raise PrerequisiteError("prerequisite changed before publication; the tagged candidate is abandoned")
         publish_grant = self._authorize(
+            ledger,
+            snapshot,
             request,
             PHASE_PUBLISH,
-            {
-                "ledger_state": self._entry(snapshot, tag)["state"],
-                "revision": snapshot.revision,
-                "release_id": release_id,
-                "staged_receipt_sha256": staged_sha,
-                "operator": stage_grant.operator,
-            },
+            publish_prerequisites,
+            entry=publish_entry,
+            release_id=release_id,
+            staged_receipt_sha256=staged_sha,
         )
         publish_publisher = _validate_publisher_identity(publish_grant.publisher)
         if publish_publisher != publisher:
@@ -5739,6 +7498,7 @@ class ReleasePromoter:
         else:
             intent = existing_intent
         payload = {"draft": False, "prerelease": True, "make_latest": "false"}
+        self._require_grant_active(ledger, publish_grant, "release publication")
         try:
             response = self.client.update_release(request.repository, release_id, payload)
         except (TransportError, GitHubServerError) as error:
@@ -5866,7 +7626,7 @@ class ReleasePromoter:
                 "published release has no durable approved publication intent",
                 {"release_id": release_id},
             )
-        publisher = _publisher_from_dict(intent["approval"]["publisher"], "publication intent publisher")
+        publisher = _publisher_from_dict(intent["publisher"], "publication intent publisher")
         try:
             release = self.client.get_release(request.repository, release_id)
         except GitHubNotFound:
@@ -6082,7 +7842,7 @@ class ReleasePromoter:
         try:
             if publish_intent is not None:
                 publisher = _publisher_from_dict(
-                    publish_intent["approval"]["publisher"],
+                    publish_intent["publisher"],
                     "publication intent publisher",
                 )
             else:
@@ -6169,6 +7929,15 @@ class ReleasePromoter:
         # The remote tag and all beta refs must still reconcile exactly with the ledger.
         try:
             self._fresh_reconcile(ledger, snapshot, request)
+        except (TagObjectNotFound, TagObjectIdentityError, RemoteRefIdentityError) as error:
+            snapshot = self._record_remote_ref_quarantine(
+                ledger,
+                snapshot,
+                request,
+                [],
+                f"confirmed malformed or missing remote ref identity during published verification: {error}",
+            )
+            raise ReconciliationError(str(error)) from error
         except (InterruptedResponse, UncertainRemoteError):
             raise
         except (TransportError, GitHubServerError) as error:
@@ -6178,6 +7947,7 @@ class ReleasePromoter:
                 "published verification received an uncertain remote error during tag reconciliation"
             ) from error
         except PromotionError as error:
+            snapshot = ledger.read()
             self._quarantine(
                 ledger,
                 snapshot,
@@ -6386,10 +8156,10 @@ class ReleasePromoter:
             "verification_digest": verification_digest,
         }
         operator = publish_grant.operator if publish_grant else (
-            publish_intent["approval"]["operator"] if publish_intent is not None else None
+            publish_intent["operator"] if publish_intent is not None else None
         )
         approval_id = publish_grant.approval_id if publish_grant else (
-            publish_intent["approval"]["approval_id"] if publish_intent is not None else None
+            publish_intent["approval_id"] if publish_intent is not None else None
         )
         intent_digest = _sha256(_canonical(publish_intent)) if publish_intent is not None else None
         details = {
@@ -6408,6 +8178,37 @@ class ReleasePromoter:
             "operator": operator,
             "approval_id": approval_id,
             "approval_digest": approval_digest,
+            "original_approval_digest": approval_digest,
+            "current_approval_digest": (
+                publish_grant.current_approval_digest
+                if publish_grant is not None
+                else (publish_intent.get("current_approval_digest") if publish_intent is not None else None)
+            ),
+            "decision_digest": (
+                publish_grant.decision_digest
+                if publish_grant is not None
+                else (publish_intent.get("decision_digest") if publish_intent is not None else None)
+            ),
+            "policy_digest": (
+                publish_grant.policy_digest
+                if publish_grant is not None
+                else (publish_intent.get("policy_digest") if publish_intent is not None else None)
+            ),
+            "expires_at": (
+                publish_grant.expires_at
+                if publish_grant is not None
+                else (publish_intent.get("expires_at") if publish_intent is not None else None)
+            ),
+            "grant_digest": (
+                _grant_digest(publish_grant)
+                if publish_grant is not None
+                else (publish_intent.get("grant_digest") if publish_intent is not None else None)
+            ),
+            "tagger": (
+                _tagger_dict(publish_grant.tagger)
+                if publish_grant is not None
+                else (publish_intent.get("tagger") if publish_intent is not None else None)
+            ),
         }
         snapshot = self._replace_entry(
             ledger,
