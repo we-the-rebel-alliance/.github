@@ -1,0 +1,68 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/we-the-rebel-alliance/.github/blob/master/scripts/release-contract/staged-dependency.schema.json",
+  "title": "Staged dependency lock v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "repository",
+    "tag",
+    "version",
+    "commit",
+    "release_manifest_sha256",
+    "assets"
+  ],
+  "properties": {
+    "schema": {
+      "const": "staged-dependency.v1"
+    },
+    "repository": {
+      "type": "string",
+      "pattern": "^(?:[a-z0-9](?:[a-z0-9]|-[a-z0-9])*/(?!\\.+(?![\\s\\S]))[a-z0-9._-]+)(?![\\s\\S])"
+    },
+    "tag": {
+      "type": "string",
+      "pattern": "^(?:beta-v0\\.0\\.(0|[1-9][0-9]*))(?![\\s\\S])"
+    },
+    "version": {
+      "type": "string",
+      "pattern": "^(?:0\\.0\\.(0|[1-9][0-9]*)-beta)(?![\\s\\S])"
+    },
+    "commit": {
+      "type": "string",
+      "pattern": "^(?:[0-9a-f]{40})(?![\\s\\S])"
+    },
+    "release_manifest_sha256": {
+      "type": "string",
+      "pattern": "^(?:[0-9a-f]{64})(?![\\s\\S])"
+    },
+    "assets": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "name",
+          "bytes",
+          "sha256"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "pattern": "^(?:[A-Za-z0-9][A-Za-z0-9._+-]*)(?![\\s\\S])"
+          },
+          "bytes": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "sha256": {
+            "type": "string",
+            "pattern": "^(?:[0-9a-f]{64})(?![\\s\\S])"
+          }
+        }
+      },
+      "minItems": 2
+    }
+  }
+}

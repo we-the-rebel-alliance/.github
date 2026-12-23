@@ -35,7 +35,10 @@ jobs:
 
 The runner is `boxd` in a private repository and `boxd-public` in a public one. Every action inside a reusable workflow
 is pinned by a 40-character commit SHA with a version comment, and `actionlint` checks that in this repository's own
-`ci`. The caller examples are [on the reusable workflows page](../reference/reusable-workflows.md).
+`ci`. The caller examples are [on the reusable workflows page](../reference/reusable-workflows.md). The closed
+schemas, beta grammar, profile requirements, inventory interface and immutable ledger rules for the shared release
+workflow are on [the release contract page](../reference/release-contract.md). Publication stays disabled until the
+separate `#31` to `#34` gates are complete.
 
 ## What this repository never holds
 

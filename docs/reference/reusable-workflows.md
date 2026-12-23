@@ -242,16 +242,29 @@ workflow that calls one of these needs the setting for the actions of its own jo
 
 ## `reusable-release.yml`
 
-The shared release control plane for every non-legacy repository: plugins, services, the platform, apps, tools and
-contracts. A `beta-v0.0.<patch>` annotated tag on a `master` ancestor whose exact commit passed `ci` starts the release.
-The manifest version (`package.json`, `Cargo.toml` or `VERSION`) must be `0.0.<patch>-beta`. The first release is
-`beta-v0.0.0` and every next release is exactly one patch above the highest beta tag; legacy `v*` tags are ignored.
+The disabled beta protocol guard for every non-legacy repository: plugins, services, the platform, apps, tools and
+contracts. A `beta-v0.0.N` annotated tag on a `master` ancestor is the intended release trigger, but publication is
+disabled. `N` is ASCII `0` or `[1-9][0-9]*`; the manifest version (`package.json`, `Cargo.toml` or `VERSION`) must
+be `0.0.N-beta`. Leading zeros, aliases, non-ASCII digits, malformed beta tags, contradictory version sources and
+non-numeric ordering are rejected; patch 10 follows 9. The first release is `beta-v0.0.0` and every next release is
+exactly one numeric patch above the highest beta tag; legacy `v*` tags are ignored.
 
-The build job holds `contents: read` and `checks: read`, runs the kind profile's build and gates, writes `release.json`
-and bare-name `SHA256SUMS`, and writes a CycloneDX SBOM for the service, platform, app and tool kinds. The publish job
-runs no repository code, holds `contents: write`, verifies every file and any minisign signature, stages a draft
-prerelease and publishes it once with `--draft=false`. It never uses `--clobber`, and signing happens only in the
-publish job.
+The disabled workflow has one `guard` job holding only `contents: read`, with no secrets, no publish job, no write
+scope, no signing or cleanup, no artifact upload or download and no `gh release` commands. It validates the beta
+protocol with the shared validator and then explicitly fails at the final publication gate before any upload or
+publication effect. The closed release, profile, inventory, staged dependency, bundle, receipt and ledger schemas
+and vectors live in `scripts/release-contract/`; their rules, profile requirements, immutable ledger checks,
+sealed-bundle evidence links and handoff to `#31` to `#34` are in [the release contract](release-contract.md).
+Publication is disabled in this tree; no live workflow or check has been run.
+
+The `kind` input must be one of `plugin`, `service`, `platform`, `app`, `tool` or `contract`. The validator enforces
+the closed profile requirements for required roles, per-target outputs, independent required check categories,
+plugin conformance, special plugin-contract and plugin-template guards, and CycloneDX SBOMs with typed components.
+A caller cannot remove required outputs or checks by changing the profile or target set; the protected workflow
+must supply the central authoritative inventory. The workflow embeds the shared validator byte for byte in short
+ordered append steps after one truncation step, each below 6,500 run bytes so actionlint and shellcheck complete
+normally. `scripts/check.py` fails when any chunk is out of order or oversized or when the reassembled copy differs
+from `scripts/release_protocol.py`.
 
 ```yaml
 name: release
@@ -265,32 +278,18 @@ permissions:
 jobs:
   release:
     permissions:
-      contents: write
-      checks: read
+      contents: read
     uses: we-the-rebel-alliance/.github/.github/workflows/reusable-release.yml@<40-character commit sha>
     with:
       runner: boxd-public
       kind: plugin
-    secrets: inherit
-```
-
-A service, platform or app passes its build command, artefact globs and image digests:
-
-```yaml
-      with:
-        runner: boxd
-        kind: service
-        build: npm ci --ignore-scripts && npm run build
-        artifacts: |
-          dist/*.tgz
-          dist/*.json
-        image-digests: |
-          ghcr.io/we-the-rebel-alliance/messaging@sha256:0000000000000000000000000000000000000000000000000000000000000000
 ```
 
 The kind is `plugin`, `service`, `platform`, `app`, `tool` or `contract`. `manifest-file` overrides the detected
-version source. `extra-artifact` and `extra-build` add files before `release.json` and the sums are written, and fail on
-a duplicate or reserved bare name. `secrets: inherit` passes the optional `RELEASE_MINISIGN_KEY`.
+version source. There are no build, artifact, SBOM, image or signing inputs in the disabled guard: the workflow
+holds no secret, no write permission and no upload or release step, and fails at the publication gate after the
+protocol check. The historical `reusable-plugin-release.yml` and `reusable-service-release.yml` are untouched
+legacy workflows.
 
 ## `reusable-plugin-release.yml`
 
@@ -416,7 +415,7 @@ bare name. `build` is optional: leave it empty when the files are already in the
 | `reusable-tear.yml` | `boxd` or `boxd-public` | none | `private-git-ssh-key`, optional |
 | `reusable-tear-nightly.yml` | `boxd` or `boxd-public` | `issues: write` | `private-git-ssh-key`, optional |
 | `reusable-plugin-ci.yml` | `boxd` or `boxd-public` | none | none |
-| `reusable-release.yml` | `boxd` or `boxd-public` | `contents: write`, `checks: read` | `RELEASE_MINISIGN_KEY`, optional |
+| `reusable-release.yml` | `boxd` or `boxd-public` | none (disabled guard, `contents: read`) | none |
 | `reusable-plugin-release.yml` | `boxd` or `boxd-public` | `contents: write` | none |
 | `reusable-service-release.yml` | `boxd` or `boxd-public` | `contents: write` | `RELEASE_MINISIGN_KEY`, optional |
 

@@ -4,6 +4,35 @@ Every change to the organisation's defaults, newest first.
 
 ## 2026-12-22
 
+- Defines the closed release contract in `scripts/release-contract/` (`release.v1`, `release-profile.v1`,
+  `release-inventory.v1`, `staged-dependency.v1`, `sealed-bundle.v1`, `publication-receipt.v1` and
+  `release-ledger.v1`) with shared positive and negative vectors. `scripts/release_protocol.py` now enforces exact
+  ASCII `beta-v0.0.N` and `0.0.N-beta` grammar including 9 to 10 numeric ordering, the six canonical profiles and
+  their required artefacts, targets and independent check categories, authoritative inventory policy, plugin
+  conformance, typed CycloneDX SBOM requirements, special plugin-contract tarball/module/packed-exports and
+  plugin-template generator checks, safe unique bare file names, image digest equality, canonical `release.json`
+  bytes and byte-count binding to sealed bundles and payload metadata, self-checking receipt bundle digests,
+  staged dependency and receipt chains, immutable ledger reconciliation, unresolved-tag allocation refusal and
+  append-only transitions. Exported schema patterns are full-string and newline-safe for standard JSON Schema
+  consumers and are checked by an independent evaluator. Ledger transitions require a resolved unchanged prefix,
+  a single append starting in `tagged`, linear gap checks, unique Release IDs and no unresolved non-last entry;
+  inventory entries bind the exact approved `{name, role, target}` output set, including uneven mappings, cover
+  approved image-only target joins and allow shared SBOM/documentation files; repository names use canonical
+  lowercase GitHub owner/repo grammar rejecting case aliases and `.`/`..` components across every schema;
+  dependency receipts use a one-to-one lock and full receipt bijection per repository with multiple members as
+  distinct exact assets. Ledger entries record an immutable unique approved `bundle_digest` plus nullable
+  append-only evidence digest references without circular links; standalone validation and transitions enforce
+  seal uniqueness, mandatory immutable original approval at append on every allocated entry, evidence location,
+  chronology and dependencies (`verified` receipt plus verification, prepublication draft quarantine from
+  tagged/staged with an observed unique draft release_id preserving approval alone and implying no publication,
+  postpublication quarantine preserving evidence, no late approval on abandonment and no fabricated quarantine
+  evidence). `plan_tag` requires the exact sealed bundle for both allocation and resume and returns the original
+  approval digest on resume. The disabled beta workflow is now a single read-only guard job with no publish job, write
+  scope, secrets, signing, cleanup, release commands or artifact upload/download; it fails closed before any
+  publication effect. The workflow embeds the validator in bounded ordered chunks with a truncation step so
+  actionlint and shellcheck run normally; publication remains disabled pending issues `#31` to `#34`, which own the
+  seal, trusted promotion identity, recovery and canary work. No live workflow, provider, registry or canary check
+  was run.
 - Adds the shared release control plane `reusable-release.yml` and `scripts/release_protocol.py` for every non-legacy
   repository: the `beta-v0.0.<patch>` annotated tag and `0.0.<patch>-beta` manifest rule, exact-commit `ci` check,
   build and publish separation, `release.json`, bare-name `SHA256SUMS`, optional minisign signing in the publish job,
