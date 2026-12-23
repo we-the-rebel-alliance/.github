@@ -140,6 +140,68 @@ against the authenticated candidate, sealed payloads against that candidate on b
 canonical sorted LF `SHA256SUMS`, detached signature or exception bytes and policy deadline, policy, inventory and
 exception digests, and the current lock. The manifest and seal record are never accepted as self-asserted proof.
 
+## Immutable verified snapshot
+
+`scripts/release_seal.py` exposes a library snapshot for protected consumers such as the `#33` promotion adapter. It
+is the only supported way to pass sealed bytes from this adapter without reopening caller-visible paths:
+
+```python
+verify_staged_snapshot(
+    *,
+    staged_dir,
+    candidate_dir,
+    expectations,
+    policy,
+    bundle_digest,
+    dependency_lock="",
+    inventory="",
+    exception="",
+) -> VerifiedStagedSnapshot
+```
+
+The call captures the staged directory through no-follow directory descriptors into immutable `bytes`. It refuses
+symlinks, non-regular entries, unsafe names, short reads and observed changes to file or directory identity, size or
+change times. This walk cannot detect every concurrent write or provide a single filesystem transaction. Use
+immutable staging storage. The verifier writes the captured bytes to a private temporary directory and applies the same full
+staged release validation that `check_bundle` uses, including every producer and verifier signature, evidence file,
+canonical `SHA256SUMS`, bundle, manifest, candidate binding, policy, inventory, lock and exception rule. The private
+copy is read back and must equal the captured bytes before it is removed. The returned snapshot is built from the
+captured verified bytes, and the original staged path is never reopened after capture. Replacing, deleting or linking
+that path after capture, or mutating the private copy after validation, cannot change the snapshot. The protected
+publisher must call `verify_staged_snapshot` itself with independently trusted inputs. A caller can construct a
+`VerifiedStagedSnapshot` value, so its type alone proves nothing about the bytes.
+
+The snapshot accepts no caller clock, date, public key, verifier or trust override. It uses the current UTC date
+internally for exception deadlines, and the supplied trusted policy is the only source of keys and trust. The snapshot
+contains no source path, temporary path or clock value. Its fields are:
+
+- `staged_files`: read-only mapping from staged relative path to exact verified bytes.
+- `bundle_files`: read-only mapping from bare bundle file name to exact verified bytes, ready for `#33`.
+- `verification_files`: read-only mapping from verification package relative path, including `evidence/`, to exact
+  verified bytes.
+- `seal_bytes` and `seal_record_bytes`: the exact verified `seal.json` bytes.
+- `release_bytes`: the exact verified canonical `release.json` bytes.
+- `seal_record`, `sealed_bundle`, `release`, `package` and `verification_identity`: fresh deep copies parsed from
+  immutable verified bytes. Mutating a returned copy cannot alter the snapshot.
+- `canonical_sealed_bundle_bytes`: the canonical UTF-8 JSON bytes of the validated `sealed-bundle.v1` record.
+- `seal_record_digest`: `sha256:` plus the SHA-256 of `canonical_sealed_bundle_bytes`, equal to the `#32` approval
+  `seal_record_digest` computed by `release_authority.digest_json` over the validated sealed bundle.
+- `bundle_digest` and `release_manifest_sha256`: the canonical bundle digest and manifest SHA-256.
+- `policy_sha256`, `expectations_sha256`, `candidate_manifest_sha256`, `inventory_sha256` and `exception_sha256`: the
+  verified independent digests, with `null` where the seal records no inventory or exception.
+- `evidence_digest` and `verification_file_digests`: the verified package evidence digest and per-file digests.
+- `verification_identity`: the signed verification identity fields, file digests and evidence metadata.
+
+The object is frozen, its mappings are read-only and every value is immutable bytes or text; JSON accessors return
+fresh dictionaries. A protected adapter builds a `#33` promotion request only from these verified bytes and records,
+never from a worker-supplied path, and must require an externally approved `bundle_digest` for every fresh decision.
+Workers receive no parser, clock, key, policy path or trust override from the snapshot.
+
+The existing `check` CLI and `check_bundle` function retain their previous path-based behaviour and `--today` option for
+local checks. The snapshot does not create approvals, tags, releases or publication receipts, does not activate any
+workflow, and does not fetch remote GitHub evidence. The reviewed exception file remains an external trusted input;
+the snapshot exposes its verified digest but does not return a copy of its bytes.
+
 ## Test prerequisite
 
 The release seal tests require the established `minisign` 0.11 binary and do not skip signing cases when it is
@@ -151,6 +213,7 @@ secret, live key, credential, network service, provider account or GitHub workfl
 
 - This work performs no tag, approval, publication, Release upload, registry call, remote execution or live workflow
   run. The shared release workflow keeps its publication guard until `.github` issues `#31` to `#34` are complete.
+  The immutable snapshot is the `#31` join point for `#33`; no protected adapter or workflow wiring is installed here.
 - Authoritative expectations issuance, trusted central policy and inventory assembly, exact caller and callee identity,
   checks and approvals belong to `.github` issue `#32`. In production, that trusted policy must name the real CI
   authority, isolated adapter and evidence storage.

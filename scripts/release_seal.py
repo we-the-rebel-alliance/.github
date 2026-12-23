@@ -28,8 +28,11 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+from collections.abc import Mapping
+from dataclasses import dataclass, field
 from datetime import date, datetime, timezone
 from pathlib import Path
+from types import MappingProxyType
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
@@ -229,6 +232,151 @@ def copy_regular_nofollow(source: Path | str, target: Path | str, label: str) ->
     data, _ = read_bytes_nofollow(source, label)
     write_regular_nofollow(target, data, f"{label} target")
     return digest_bytes(data)
+
+
+def _read_fd_all(fd: int) -> bytes:
+    chunks = []
+    while True:
+        chunk = os.read(fd, 1024 * 1024)
+        if not chunk:
+            break
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
+def _open_directory_nofollow(raw: Path, label: str) -> int:
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    parts = raw.parts
+    if not parts:
+        raise Problem(f"{label} cannot be opened as a directory")
+    descriptor: int | None = None
+    try:
+        descriptor = os.open(parts[0], flags)
+        for part in parts[1:]:
+            next_descriptor = os.open(part, flags, dir_fd=descriptor)
+            os.close(descriptor)
+            descriptor = next_descriptor
+        return descriptor
+    except OSError as error:
+        if descriptor is not None:
+            os.close(descriptor)
+        raise Problem(f"{label} cannot be opened as a directory without following a symlink: {error}") from error
+
+
+def _capture_stamp(info: os.stat_result) -> tuple[int, ...]:
+    # Reading an entry can update its access time. Never use that as a change signal.
+    return (info.st_dev, info.st_ino, info.st_mode, info.st_nlink, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+
+def _capture_tree_bytes(path: Path | str, label: str) -> tuple[dict[str, bytes], tuple[str, ...]]:
+    """Read one complete directory tree through directory file descriptors into immutable byte strings.
+
+    The path is checked once, then every directory and file is opened relative to its parent descriptor with
+    O_NOFOLLOW. Compare identity and change metadata around each read. These checks detect observed changes;
+    only full verification against independent evidence can establish the identity of the captured bytes.
+    """
+    raw = check_path(path, label)
+    info = os.lstat(raw)
+    if not stat.S_ISDIR(info.st_mode):
+        raise Problem(f"{label} is not a directory")
+    root_fd = _open_directory_nofollow(raw, label)
+    files: dict[str, bytes] = {}
+    directories: set[str] = set()
+    try:
+        def visit(directory_fd: int, prefix: str, expected: os.stat_result) -> None:
+            if _capture_stamp(os.fstat(directory_fd)) != _capture_stamp(expected):
+                raise Problem(f"{label} changed while opening directory {prefix!r}")
+            try:
+                names = sorted(os.listdir(directory_fd))
+            except OSError as error:
+                raise Problem(f"{label} cannot be listed: {error}") from error
+            for name in names:
+                if not name or name in (".", "..") or "/" in name or "\x00" in name:
+                    raise Problem(f"{label} contains an unsafe entry name")
+                relative = prefix + name
+                try:
+                    entry_info = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
+                except OSError as error:
+                    raise Problem(f"{label} changed while reading {relative!r}: {error}") from error
+                if stat.S_ISLNK(entry_info.st_mode):
+                    raise Problem(f"{label} contains a symlink")
+                if stat.S_ISDIR(entry_info.st_mode):
+                    directories.add(relative)
+                    sub_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+                    try:
+                        sub_fd = os.open(name, sub_flags, dir_fd=directory_fd)
+                    except OSError as error:
+                        raise Problem(f"{label} changed while reading {relative!r}: {error}") from error
+                    try:
+                        visit(sub_fd, relative + "/", entry_info)
+                    finally:
+                        os.close(sub_fd)
+                elif stat.S_ISREG(entry_info.st_mode):
+                    try:
+                        file_fd = os.open(
+                            name,
+                            os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0),
+                            dir_fd=directory_fd,
+                        )
+                    except OSError as error:
+                        raise Problem(f"{label} changed while reading {relative!r}: {error}") from error
+                    try:
+                        file_info = os.fstat(file_fd)
+                        if not stat.S_ISREG(file_info.st_mode) or _capture_stamp(file_info) != _capture_stamp(entry_info):
+                            raise Problem(f"{label} changed while reading {relative!r}")
+                        content = _read_fd_all(file_fd)
+                        if len(content) != file_info.st_size or _capture_stamp(os.fstat(file_fd)) != _capture_stamp(file_info):
+                            raise Problem(f"{label} changed while reading {relative!r}")
+                        files[relative] = content
+                    finally:
+                        os.close(file_fd)
+                else:
+                    raise Problem(f"{label} contains non-regular entry {relative!r}")
+
+            if _capture_stamp(os.fstat(directory_fd)) != _capture_stamp(expected):
+                raise Problem(f"{label} changed while reading directory {prefix!r}")
+
+        visit(root_fd, "", info)
+    finally:
+        os.close(root_fd)
+    return files, tuple(sorted(directories))
+
+
+def _materialise_tree_bytes(files: Mapping[str, bytes], directories: tuple[str, ...]) -> Path:
+    """Write captured bytes into a private temporary directory and return its path."""
+    root = Path(tempfile.mkdtemp(prefix=".release-snapshot-"))
+    try:
+        for relative in sorted(directories, key=lambda item: (item.count("/"), item)):
+            parts = relative.split("/")
+            if any(part in ("", ".", "..") for part in parts):
+                raise Problem("captured directory name is unsafe")
+            (root.joinpath(*parts)).mkdir()
+        for relative in sorted(files):
+            parts = relative.split("/")
+            if any(part in ("", ".", "..") for part in parts):
+                raise Problem("captured file name is unsafe")
+            target = root.joinpath(*parts)
+            if not target.parent.is_dir():
+                raise Problem("captured file has no captured parent directory")
+            data = files[relative]
+            if not isinstance(data, bytes):
+                raise Problem("captured file bytes are not immutable")
+            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+            try:
+                fd = os.open(target, flags, 0o600)
+            except OSError as error:
+                raise Problem(f"cannot write private snapshot copy: {error}") from error
+            try:
+                view = memoryview(data)
+                while view:
+                    written = os.write(fd, view)
+                    view = view[written:]
+            finally:
+                os.close(fd)
+        return root
+    except BaseException:
+        shutil.rmtree(root, ignore_errors=True)
+        raise
 
 
 def _unique_object(pairs):
@@ -2423,7 +2571,7 @@ def create_seal(args: argparse.Namespace) -> str:
             shutil.rmtree(work)
 
 
-def check_bundle(args: argparse.Namespace) -> str:
+def _verify_staged_release(args: argparse.Namespace) -> dict:
     today = resolve_today(args.today)
     if not args.bundle_digest:
         raise Problem("an externally required trusted bundle digest is required")
@@ -2540,7 +2688,232 @@ def check_bundle(args: argparse.Namespace) -> str:
             raise Problem("the external seal records no exception; refusing an unexpected exception file")
         if expectations["signing"]["disposition"] != "minisign":
             raise Problem("expectations require an exception but the external seal records none")
-    return bundle_digest
+    return {
+        "bundle_digest": bundle_digest,
+        "seal_record": seal,
+        "sealed_bundle": bundle,
+        "manifest": manifest,
+        "release_bytes": release_bytes,
+        "package": package,
+        "policy_sha256": policy_sha256,
+        "expectations_sha256": expectations_sha256,
+        "inventory_sha256": inventory_sha256,
+        "candidate_manifest_sha256": manifest_sha,
+    }
+
+
+def check_bundle(args: argparse.Namespace) -> str:
+    return _verify_staged_release(args)["bundle_digest"]
+
+
+@dataclass(frozen=True)
+class VerifiedStagedSnapshot:
+    """Immutable verified bytes and records from one complete #31 staged release verification.
+
+    All byte maps are read-only mappings of immutable bytes. JSON accessors return fresh deep copies, so mutating a
+    returned object cannot alter the snapshot. No source path or clock value is retained.
+    """
+
+    staged_files: Mapping[str, bytes]
+    bundle_files: Mapping[str, bytes]
+    verification_files: Mapping[str, bytes]
+    seal_bytes: bytes
+    release_bytes: bytes
+    seal_record_digest: str
+    bundle_digest: str
+    release_manifest_sha256: str
+    policy_sha256: str
+    expectations_sha256: str
+    candidate_manifest_sha256: str
+    inventory_sha256: str | None
+    exception_sha256: str | None
+    evidence_digest: str
+    verification_file_digests: Mapping[str, str]
+    _seal_record_json: bytes = field(repr=False)
+    _sealed_bundle_json: bytes = field(repr=False)
+    _package_json: bytes = field(repr=False)
+    _verification_identity_json: bytes = field(repr=False)
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "staged_files", MappingProxyType(dict(self.staged_files)))
+        object.__setattr__(self, "bundle_files", MappingProxyType(dict(self.bundle_files)))
+        object.__setattr__(self, "verification_files", MappingProxyType(dict(self.verification_files)))
+        object.__setattr__(
+            self,
+            "verification_file_digests",
+            MappingProxyType(dict(self.verification_file_digests)),
+        )
+
+    def _json(self, raw: bytes) -> dict:
+        return json.loads(raw.decode("utf-8"))
+
+    @property
+    def seal_record_bytes(self) -> bytes:
+        return self.seal_bytes
+
+    @property
+    def canonical_sealed_bundle_bytes(self) -> bytes:
+        return self._sealed_bundle_json
+
+    @property
+    def seal_record(self) -> dict:
+        return self._json(self._seal_record_json)
+
+    @property
+    def sealed_bundle(self) -> dict:
+        return self._json(self._sealed_bundle_json)
+
+    @property
+    def release(self) -> dict:
+        return self._json(self.release_bytes)
+
+    @property
+    def package(self) -> dict:
+        return self._json(self._package_json)
+
+    @property
+    def verification_identity(self) -> dict:
+        return self._json(self._verification_identity_json)
+
+
+def verify_staged_snapshot(
+    *,
+    staged_dir: Path | str,
+    candidate_dir: Path | str,
+    expectations: Path | str,
+    policy: Path | str,
+    bundle_digest: str,
+    dependency_lock: Path | str = "",
+    inventory: Path | str = "",
+    exception: Path | str = "",
+) -> VerifiedStagedSnapshot:
+    """Verify one complete #31 staged directory once and return its immutable verified snapshot.
+
+    The staged tree is captured through no-follow descriptors into immutable bytes, written to a private temporary
+    directory, and validated exclusively by the shared full staged release verifier. The verified bytes are compared
+    with the captured bytes before the temp copy is removed. The returned snapshot never contains a source path, accepts
+    no caller clock or trust override, and keeps the exact bundle, seal record, verification package and digests for
+    protected consumption.
+    """
+    if not bundle_digest:
+        raise Problem("an externally required trusted bundle digest is required")
+    if not isinstance(bundle_digest, str) or HEX64_RE.fullmatch(bundle_digest) is None:
+        raise Problem("expected bundle digest must be 64 lowercase hex characters")
+    captured_files, captured_directories = _capture_tree_bytes(staged_dir, "staged release directory")
+    today = datetime.now(timezone.utc).date()
+    private_root = _materialise_tree_bytes(captured_files, captured_directories)
+    try:
+        args = argparse.Namespace(
+            staged_dir=str(private_root),
+            candidate_dir=str(candidate_dir),
+            expectations=str(expectations),
+            policy=str(policy),
+            dependency_lock=str(dependency_lock or ""),
+            inventory=str(inventory or ""),
+            exception=str(exception or ""),
+            bundle_digest=bundle_digest,
+            today=today.isoformat(),
+        )
+        verified = _verify_staged_release(args)
+        verified_files, verified_directories = _capture_tree_bytes(private_root, "verified staged release copy")
+        if verified_files != captured_files or verified_directories != captured_directories:
+            raise Problem("staged release bytes changed while verifying")
+    finally:
+        shutil.rmtree(private_root, ignore_errors=True)
+
+    staged_files = {name: data for name, data in captured_files.items()}
+    bundle_files = {
+        name[len("bundle/"):]: data
+        for name, data in staged_files.items()
+        if name.startswith("bundle/") and "/" not in name[len("bundle/"):]
+    }
+    verification_files = {
+        name[len("verification/"):]: data
+        for name, data in staged_files.items()
+        if name.startswith("verification/")
+    }
+    seal_bytes = staged_files["seal.json"]
+    release_bytes = staged_files["bundle/release.json"]
+    seal_record = verified["seal_record"]
+    sealed_bundle = verified["sealed_bundle"]
+    package = verified["package"]
+    if json.loads(seal_bytes.decode("utf-8")) != seal_record:
+        raise Problem("verified seal record does not match the captured seal bytes")
+    if release_bytes != verified["release_bytes"]:
+        raise Problem("verified release manifest does not match the captured bundle bytes")
+    expected_bundle_names = {entry["name"] for entry in sealed_bundle["files"]}
+    if set(bundle_files) != expected_bundle_names:
+        raise Problem("verified bundle file bytes do not match the sealed bundle record")
+    for entry in sealed_bundle["files"]:
+        content = bundle_files[entry["name"]]
+        if len(content) != entry["bytes"] or sha256_hex(content) != entry["sha256"]:
+            raise Problem(f"verified bundle file {entry['name']} does not match the sealed bundle record")
+    file_digests = package["file_digests"]
+    if set(verification_files) != set(file_digests) | {
+        f"evidence/{entry['name']}" for entry in package["evidence_entries"]
+    }:
+        raise Problem("verified verification package bytes do not match the verification package record")
+    for filename, expected_digest in file_digests.items():
+        if sha256_hex(verification_files[filename]) != expected_digest:
+            raise Problem(f"verified {filename} bytes do not match the verification package digests")
+    evidence_digest = protocol.bundle_digest(
+        [
+            {
+                "name": entry["name"],
+                "bytes": len(verification_files[f"evidence/{entry['name']}"]),
+                "sha256": sha256_hex(verification_files[f"evidence/{entry['name']}"]),
+            }
+            for entry in package["evidence_entries"]
+        ]
+    )
+    if evidence_digest != package["evidence_digest"]:
+        raise Problem("verified evidence bytes do not match the verification package evidence digest")
+
+    verification_record = package["verification"]
+    identity = {
+        "schema": verification_record["schema"],
+        "repository": verification_record["repository"],
+        "repository_id": verification_record["repository_id"],
+        "tag": verification_record["tag"],
+        "version": verification_record["version"],
+        "commit": verification_record["commit"],
+        "profile": verification_record["profile"],
+        "workflow": verification_record["workflow"],
+        "builder": verification_record["builder"],
+        "verifier": verification_record["verifier"],
+        "candidate_digest": verification_record["candidate_digest"],
+        "candidate_manifest_sha256": verification_record["candidate_manifest_sha256"],
+        "expectations_sha256": verification_record["expectations_sha256"],
+        "policy_sha256": verification_record["policy_sha256"],
+        "run_id": verification_record["run_id"],
+        "attempt": verification_record["attempt"],
+        "evidence_digest": package["evidence_digest"],
+        "file_digests": package["file_digests"],
+        "evidence": package["evidence_entries"],
+    }
+    canonical_bundle_bytes = canonical_bytes(sealed_bundle)
+    seal_record_digest = "sha256:" + sha256_hex(canonical_bundle_bytes)
+    return VerifiedStagedSnapshot(
+        staged_files=staged_files,
+        bundle_files=bundle_files,
+        verification_files=verification_files,
+        seal_bytes=seal_bytes,
+        release_bytes=release_bytes,
+        seal_record_digest=seal_record_digest,
+        bundle_digest=verified["bundle_digest"],
+        release_manifest_sha256=sealed_bundle["release_manifest_sha256"],
+        policy_sha256=verified["policy_sha256"],
+        expectations_sha256=verified["expectations_sha256"],
+        candidate_manifest_sha256=verified["candidate_manifest_sha256"],
+        inventory_sha256=seal_record["inventory_sha256"],
+        exception_sha256=seal_record["exception_sha256"],
+        evidence_digest=package["evidence_digest"],
+        verification_file_digests=package["file_digests"],
+        _seal_record_json=canonical_bytes(seal_record),
+        _sealed_bundle_json=canonical_bundle_bytes,
+        _package_json=canonical_bytes(package),
+        _verification_identity_json=canonical_bytes(identity),
+    )
 
 
 def build_parser() -> argparse.ArgumentParser:
