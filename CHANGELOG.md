@@ -4,6 +4,17 @@ Every change to the organisation's defaults, newest first.
 
 ## 2026-12-22
 
+- Adds `scripts/release_seal.py`, `scripts/test_release_seal.py`, an uninstalled safe example at
+  `examples/release-staging.yml` and the sealing reference docs for `.github` #31 on the shared #30 release contract:
+  independent expectations, separately signed CI authority receipts and isolated installed-test evidence with reviewed
+  exit codes, digests and storage, rejection of static or synthetic fixture proofs, no caller scripts or package code in
+  the verifier, persisted signed observations/verification/evidence packages, candidate metadata and exact current lock
+  binding, externally required trusted bundle digest, canonical release bytes and canonical sorted LF `SHA256SUMS`,
+  detached minisign signatures or reviewed unexpired exceptions, separately approved CI workflow, exact job IDs,
+  names, categories and issuing App ID, coordinator allocated installed-test run and attempt with superseded receipt
+  refusal, atomic no-replace staged publication without racy fallback, copied digest revalidation at seal, symlink
+  refusal and focused regression tests. Publication stays disabled and no callable staging workflow is installed
+  pending the #32 and #33 joins. CI installs pinned minisign 0.11 by SHA-256 so the signing tests never skip.
 - Defines the closed release contract in `scripts/release-contract/` (`release.v1`, `release-profile.v1`,
   `release-inventory.v1`, `staged-dependency.v1`, `sealed-bundle.v1`, `publication-receipt.v1` and
   `release-ledger.v1`) with shared positive and negative vectors. `scripts/release_protocol.py` now enforces exact

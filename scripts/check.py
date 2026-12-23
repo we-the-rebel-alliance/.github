@@ -800,6 +800,59 @@ def release_workflow_failures(workflow) -> list[str]:
     return found
 
 
+def staging_example_failures(workflow, text: str) -> list[str]:
+    """The uninstalled staging example stays outside .github/workflows and carries no elevated path.
+
+    It is a safe build-boundary illustration only: manual dispatch, read permission, pinned actions, clean staged and
+    unstaged tree checks, no workflow_call, no environment, no secrets and no publication or key handling. Real
+    verification and sealing stay with the locally tested scripts/release_seal.py adapter until #32 and #33 join.
+    """
+    found: list[str] = []
+    if not isinstance(workflow, dict):
+        return ["the staging example is not a YAML mapping"]
+    on = workflow.get("on", workflow.get(True))
+    if not isinstance(on, dict):
+        found.append("the staging example has no trigger mapping")
+    else:
+        if "workflow_call" in on:
+            found.append("the staging example is callable as a reusable workflow")
+        if set(on) != {"workflow_dispatch"}:
+            found.append("the staging example must expose workflow_dispatch only")
+    if "secrets." in text:
+        found.append("the staging example references secrets")
+    if "environment:" in text:
+        found.append("the staging example declares an environment")
+    if "contents: write" in text:
+        found.append("the staging example requests a write permission")
+    if "--clobber" in text or "gh release" in text:
+        found.append("the staging example contains publication or rewrite commands")
+    if "git diff --exit-code" not in text or "git diff --cached --exit-code" not in text:
+        found.append("the staging example does not reject staged and unstaged input changes")
+    found.extend(action_pin_failures(text))
+    jobs = workflow.get("jobs")
+    if not isinstance(jobs, dict) or not jobs:
+        found.append("the staging example has no jobs")
+        return found
+    for job_id, job in jobs.items():
+        if not isinstance(job, dict):
+            found.append(f"staging example job {job_id} is not a mapping")
+            continue
+        if job.get("environment") is not None:
+            found.append(f"staging example job {job_id} declares an environment")
+        permissions = job.get("permissions")
+        if permissions != {"contents": "read"}:
+            found.append(f"staging example job {job_id} does not hold contents: read alone")
+        for step in job.get("steps") or []:
+            if not isinstance(step, dict):
+                continue
+            uses = str(step.get("uses") or "")
+            if uses.startswith("actions/checkout") and (step.get("with") or {}).get("persist-credentials") is not False:
+                found.append(f"staging example job {job_id} persists checkout credentials")
+            if "secrets." in str(step.get("env") or ""):
+                found.append(f"staging example job {job_id} references secrets")
+    return found
+
+
 def tear_private_git_failures(workflow) -> list[str]:
     """The Tear workflows take an optional private Cargo git dependency, and grant nothing beyond it.
 
@@ -957,6 +1010,17 @@ def check_plugin_release() -> None:
         return
     for problem in plugin_release_failures(workflow):
         fail(f"{where}: {problem}")
+
+
+def check_staging_example() -> None:
+    path = ROOT / "examples" / "release-staging.yml"
+    text = read(path)
+    workflow = load_yaml(path)
+    if isinstance(workflow, dict):
+        for problem in staging_example_failures(workflow, text):
+            fail(f"{path.relative_to(ROOT)}: {problem}")
+    if (WORKFLOWS / "reusable-release-staging.yml").exists():
+        fail("a callable release staging workflow is installed before the #32 and #33 trusted joins")
 
 
 def check_ca_certificate() -> None:
@@ -1157,6 +1221,7 @@ def main() -> int:
     if isinstance(release, dict):
         for problem in release_workflow_failures(release):
             fail(f".github/workflows/reusable-release.yml: {problem}")
+    check_staging_example()
     check_tear_private_git()
     check_ca_certificate()
     check_calling_ci()

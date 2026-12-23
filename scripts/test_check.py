@@ -703,5 +703,61 @@ class ReleaseControlPlane(unittest.TestCase):
         self.assertEqual(check.release_protocol_embedding(workflow, source), [])
 
 
+class ReleaseStagingExample(unittest.TestCase):
+    """The uninstalled staging example is safe and carries no callable elevated path."""
+
+    def example_path(self) -> Path:
+        return check.ROOT / "examples" / "release-staging.yml"
+
+    def text(self) -> str:
+        return self.example_path().read_text(encoding="utf-8")
+
+    def workflow(self):
+        return yaml.safe_load(self.text())
+
+    def problems(self, workflow=None, text: str | None = None) -> list[str]:
+        return check.staging_example_failures(self.workflow() if workflow is None else workflow, self.text() if text is None else text)
+
+    def test_the_real_example_passes_and_no_callable_staging_workflow_is_installed(self):
+        self.assertEqual(self.problems(), [])
+        self.assertFalse((check.WORKFLOWS / "reusable-release-staging.yml").exists())
+
+    def test_a_callable_or_elevated_example_fails(self):
+        workflow = self.workflow()
+        trigger_key = "on" if "on" in workflow else True
+        workflow[trigger_key]["workflow_call"] = {}
+        self.assertTrue(any("callable" in problem for problem in self.problems(workflow=workflow)))
+        workflow = self.workflow()
+        workflow["jobs"]["build"]["environment"] = "release-seal"
+        self.assertTrue(any("environment" in problem for problem in self.problems(workflow=workflow)))
+        workflow = self.workflow()
+        workflow["jobs"]["build"]["permissions"]["contents"] = "write"
+        self.assertTrue(any("contents: read alone" in problem for problem in self.problems(workflow=workflow)))
+        self.assertTrue(any("secrets" in problem for problem in self.problems(text=self.text() + "\n# secrets.X\n")) )
+        self.assertTrue(any("secrets" in problem for problem in self.problems(text=self.text() + "\n# secrets.RELEASE\n")))
+        workflow = self.workflow()
+        workflow["jobs"]["build"]["steps"][0]["with"]["persist-credentials"] = True
+        self.assertTrue(any("persist" in problem or "persists" in problem for problem in self.problems(workflow=workflow)))
+        workflow = self.workflow()
+        del workflow["jobs"]["build"]["steps"][0]["with"]["persist-credentials"]
+        self.assertTrue(any("persists" in problem for problem in self.problems(workflow=workflow)))
+
+    def test_example_requires_clean_staged_and_unstaged_tree_and_pinned_actions(self):
+        text = self.text().replace("git diff --cached --exit-code", "true")
+        self.assertTrue(any("staged and unstaged" in problem for problem in self.problems(text=text)))
+        text = self.text().replace(
+            "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1",
+            "actions/checkout@v4",
+        )
+        self.assertTrue(any("40-character commit SHA" in problem for problem in self.problems(text=text)))
+
+    def test_ci_installs_pinned_minisign_before_the_seal_tests(self):
+        text = (check.ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+        self.assertIn("minisign_0.11-1_amd64.deb", text)
+        self.assertIn("854c5f9dddaa99a02915f8cacd41e03442cb6cda25f7bbc53c0a3d297bcd064f", text)
+        self.assertIn("minisign 0.11", text)
+        self.assertLess(text.index("Install the pinned minisign requirement"), text.index("test_*.py"))
+
+
 if __name__ == "__main__":
     unittest.main()

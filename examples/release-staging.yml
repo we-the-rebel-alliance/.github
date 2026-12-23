@@ -1,0 +1,32 @@
+# Uninstalled safe example for issue #31. This file is deliberately outside .github/workflows, has no workflow_call
+# trigger, no environment, no secret-bearing path and no write permission. It must not be copied or enabled until
+# issues #32 and #33 supply trusted caller and callee identity, central policy, approvals, ledger and protected storage.
+# The candidate, verify, seal and check commands are exercised locally with synthetic keys in temporary directories.
+
+name: release staging example uninstalled
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: example build boundary only
+    runs-on: boxd-public
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Preserve exact inputs and reject staged or unstaged changes
+        run: |
+          set -euo pipefail
+          git diff --exit-code
+          git diff --cached --exit-code
+      - name: Note the local staged join
+        run: |
+          echo "This uninstalled example stops at the build boundary."
+          echo "Run scripts/release_seal.py candidate, verify, seal and check locally with synthetic keys in temp."

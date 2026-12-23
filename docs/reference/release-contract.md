@@ -181,6 +181,9 @@ Publication is disabled in this change. `GATE_IMPLEMENTATION` marks `#31` (seale
 signature verification), `#32` (trusted promotion identity, exact checks and approval), `#33` (recoverable
 promotion and remote draft verification) and `#34` (disposable public and private canaries) as incomplete.
 `validate_publication_preconditions` and the workflow's `publication` subcommand fail closed with those gate names.
+The `#31` staging adapter validates every release, bundle, dependency lock, profile, SBOM and inventory document
+with this shared validator, and its uninstalled example stays outside `.github/workflows`; see
+[sealing a beta candidate](release-sealing.md). Publication remains blocked.
 
 The disabled beta workflow contains one read-only `guard` job with `contents: read` only. It declares no secrets,
 no publish job, no write scope, no signing or cleanup, no `gh release` commands and no artifact upload or download.
