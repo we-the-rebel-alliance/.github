@@ -41,17 +41,108 @@ verified fresh at publication.
 
 For an existing tag, the original tag authorization is a separate closed record binding the repository, tag,
 version, commit, master commit, profile, exact tag object, ledger patch, candidate seal digests, embedded full
-original approval record, its 64-hex `original_approval_digest`, operator and original issuance window. It is not a
-free caller document: the embedded original approval must validate and hash to the immutable
-`ledger.entries[patch].evidence.approval_digest` of the trusted accepted `#30` `release-ledger.v1` document passed by
-`--ledger` (`ledger_value`), whose exact fields (`patch`, `tag`, `version`, `commit`, `tag_object`, `bundle_digest`,
-`state`, `release_id`, `evidence`) and invariants are validated. The ledger entry must be `tagged` or `staged`, carry
-no Release ID or publication/verification evidence, and match the fresh resume approval's tag object, bundle digest
-and `original_approval_digest`. The tagger identity and creation time must fall inside the original approval's
-issuance window. A current fresh resume approval may be issued after the tag was created and must still be current at
-verification. A pre-tag approval with `resume: false` may also be used at promotion while it remains current, in which
-case the tagger window is checked against that same approval. New-tag approval decisions expose `approval_digest`, the
-same 64-hex canonical approval hash used for `#30` ledger evidence.
+original approval record, its 64-hex `original_approval_digest`, operator, required exact `tagger` name and email and
+original issuance window. It is not a free caller document: the embedded original approval must validate and hash to
+the immutable `ledger.entries[patch].evidence.approval_digest` of the trusted accepted `#30` `release-ledger.v1`
+document passed by `--ledger` (`ledger_value`), whose exact fields (`patch`, `tag`, `version`, `commit`,
+`tag_object`, `bundle_digest`, `state`, `release_id`, `evidence`) and invariants are validated. The ledger entry must
+be `tagged` or `staged`, carry no Release ID or publication/verification evidence, and match the fresh resume
+approval's tag object, bundle digest and `original_approval_digest`. The required tagger identity must match an
+eligible operator and the exact tagger creation time must be at or after `issued_at` and strictly before
+`expires_at` in the original approval's issuance window. The
+actual annotated tag metadata must match the recorded tagger exactly apart from email case. A current fresh resume
+approval may be issued after the tag was created and must still be current at verification. A pre-tag approval with
+`resume: false` may also be used at promotion while it remains current, in which case the tagger window is checked
+against that same approval. New-tag approval decisions expose `approval_digest`, the same 64-hex canonical approval
+hash used for `#30` ledger evidence.
+
+## Versioned policy and decision records
+
+The protected policy is closed `release_authority_policy` schema `2`. Each repository entry requires a pinned
+`run_actor` object with exactly `id` and `login`, and the publisher workflow policy requires its own distinct `id`
+and `login` release author and uploader identity alongside the environment, runner, caller and callee pins. The
+existing `operators` list remains the human operator source. An operator entry may also pin an exact `tagger`
+object with `name` and `email`; when present both values must already belong to that operator's `git_names` and
+`git_emails`, and annotated tag metadata must equal it. When it is absent, tag metadata must still belong to the
+approved operator's git identities and active designation window, and a new-tag approval decision requires a
+unique git name and email pair. The tagger is never taken from the run actor or the release publisher. Schema `1`
+policies, missing `run_actor`, missing publisher `id` or `login` and unknown fields fail closed. Existing
+`release_approval`, `release_tag_authorization` and CI authority receipt records keep schema `1`; approval and
+resume checks are unchanged.
+
+Every `verify` decision is a closed `release_authority_decision` schema `2` validated by
+`validate_decision(value, *, policy=None, approval=None)`. Besides the existing evidence it carries exact
+top-level `original_approval_digest`, `current_approval_digest`, `policy_digest`, `expires_at`, `default_tip`,
+`tagger` (`name` and `email`), `run_actor` (`id` and `login`) and `publisher` (`id` and `login`). For a non-resume
+approval the original and current approval digests both equal the canonical 64-hex `approval_digest(approval)`. For
+a resume approval the original digest is the authenticated original approval digest anchored by the tag
+authorization and immutable ledger entry, while the current digest is the fresh resume approval digest; a fresh
+resume never overwrites the original digest. `policy_digest` equals the current `digest_json(policy)`, `expires_at`
+equals the current approval expiry, `default_tip` equals the approved `master_commit` rather than a later moving
+branch tip, `tagger` is the exact tag metadata name and email (or the selected operator tagger for a pre-tag
+approval decision), and `run_actor` and `publisher` are copied only from the protected policy. Every nested
+evidence object is closed, including the approval summary and dependencies, tag authorization summary, annotated
+tag evidence, caller, callee, build, seal, family attestation, branch protection and every check, job, run, receipt
+and token evidence entry. `validate_decision` rechecks the operator, tagger, run actor and publisher identities and
+the evidence identities and digests against the supplied policy and approval even when `decision_digest` is
+recomputed. It also revalidates every CI receipt authority id through the current policy trusted authority table
+and revocations, and requires every publication check workflow blob OID to match the approved caller workflow blob
+at the same path and commit. Missing, extra, malformed or mismatched fields fail closed, and `decision_digest`
+covers the whole record except itself.
+
+Both signed branch OIDC tokens, the signed publication OIDC callee token, every live resolved workflow run actor
+and every durable CI authority receipt actor must match the policy-pinned `run_actor` login and id. The approval
+operator and tagger are checked separately against the operator policy and tag metadata, so an automated tag push
+actor is never confused with the human tagger or with the release author and uploader.
+
+The helper `build_tag_authorization(policy_value, original_approval_value, prepared_object, window, tagger,
+*, authorization_id=None)` builds and validates the existing `release_tag_authorization` record from an approved
+full non-resume original approval, independently fetched complete annotated tag object evidence, the original
+approval window object or two-item `(issued_at, expires_at)` sequence, and the exact tagger object. `prepared_object`
+must be the complete tag object evidence returned by GitHub `GET /repos/{owner}/{repo}/git/tags/{sha}` through a
+trusted reader, either directly or under a `tag_object` wrapper that may carry matching `tag`, `version`, `commit`
+or `patch` corroboration. It must contain the tag object `sha`, the exact tag `tag` name, the exact target `object`
+with `type: commit` and the approved `commit` `sha`, and the operator `tagger` with `name`, `email` and `date`
+inside the approval window and operator designation window. A bare tag object OID, a nested bare OID and any
+incomplete or unknown prepared object fail closed. The returned record embeds the full original approval, its exact
+digest, the tag object OID, ledger patch, original operator, required exact tagger, window and exact target
+evidence; it validates standalone through `validate_tag_authorization(value, policy, repo)` with no current
+approval or ledger, while the resume and promotion paths still require the current resume approval and trusted
+durable ledger. Verification requires the actual annotated tag metadata to match the recorded tagger.
+
+### Exact API handoff for issue 33
+
+The protected promotion adapter in issue 33 is the only caller of this library. It owns policy, approval, ledger,
+reader, clock and protected storage, and it passes no caller-selected authority through worker arguments.
+
+1. After creating the annotated tag object and before creating the ref, fetch the object independently through
+   the trusted `GitHubReader.tag_object(repo, tag_object_sha)` path, which reads
+   `GET /repos/{owner}/{repo}/git/tags/{sha}` with GET only. Pass the complete object evidence to
+   `build_tag_authorization(policy_value, original_approval_value, prepared_object, window, tagger,
+   authorization_id=...)`, with `window` equal to the original approval issuance window object or two-item
+   sequence and `tagger` equal to the exact policy operator tagger. The returned
+   `release_tag_authorization` schema `1` record is the durable tag-object-prepared intent. It preserves
+   `original_approval` and `original_approval_digest` exactly as the original non-resume approval; it never
+   rewrites the digest. A resume original approval is refused. Persist this record before creating the ref so a
+   lost ref response can be reconciled from the original authorization without a new approval.
+2. Call `verify(policy_value, approval_value, seal_value, attestation_value, receipts_value, reader, phase=...,
+   tag_authorization_value=..., ledger_value=..., oidc_tokens=..., ci_authority_receipts=..., jwks=..., now=...)`
+   for the current phase with a fresh reader and trusted UTC clock. Use `phase="approval"` for a new tag or
+   `phase="approval"` with `tag_authorization_value` and `ledger_value` for a fresh resume before promotion, and
+   `phase="promotion"` for the tag-triggered publication job. The returned decision exposes
+   `original_approval_digest`, `current_approval_digest`, `policy_digest`, `expires_at`, `default_tip`, `tagger`,
+   `run_actor`, `publisher`, `operator`, `approval`, `tag_authorization`, `tag`, resolved checks and evidence.
+   Always call `validate_decision(decision, policy=current_policy, approval=current_approval)` before consuming
+   it, so nested closed schemas and all policy, approval and identity bindings are enforced again after any
+   transport or storage boundary. On resume, keep the original approval digest in ledger evidence and record the
+   fresh approval digest separately; the original digest is never replaced.
+3. Consume the decision for the next protected effect only while its exact approval, policy, digests, identities,
+   tag object, tagger window and fresh phase evidence remain current. Recovery of an existing tag ref or an
+   already published release uses the persisted original authorization or published ledger evidence and never
+   invents new tag or publication authority.
+
+No worker supplies a policy path, approval selector, tagger, run actor, publisher, repository id, tag object OID,
+clock or endpoint. The promotion lane uses this exact handoff without reimplementing or bypassing these validators.
 
 ## Trusted GitHub evidence
 
@@ -119,12 +210,15 @@ callee. The token claims must agree with the check run, job, workflow run attemp
 approval and policy pins. The raw token is never included in output or error text.
 
 The protected policy names the isolated runner label for the publishing job in `publisher.runner`, the protected
-environment in `publisher.environment` and the trusted operator list. The active publishing job labels must include
-that exact runner label. Its OIDC `runner_environment` must match `publisher.runner_environment`. The repository
-field `runner_environment` applies to branch CI, both at receipt staging and on a direct check. Each field is
-required and must be `self-hosted` or `github-hosted`. The approving worker cannot choose a
-runner, environment or actor through a command-line option or an approval field; those fields are closed and derived
-from protected policy and the policy-designated operator. The policy also pins a separate reviewed build workflow
+environment in `publisher.environment`, the release author and uploader in `publisher.id` and `publisher.login`, the
+workflow push and run actor in `run_actor` and the trusted operator list. The active publishing job labels must
+include that exact runner label. Its OIDC `runner_environment` must match `publisher.runner_environment`. The
+repository field `runner_environment` applies to branch CI, both at receipt staging and on a direct check. Each
+field is required and must be `self-hosted` or `github-hosted`. The approving worker cannot choose a runner,
+environment, run actor, tagger or publisher through a command-line option or an approval field; those fields are
+closed and derived from protected policy. The OIDC branch and publication actor claims, the live workflow run
+actor and the durable CI authority receipt actor must all match the pinned `run_actor`; tag metadata must match an
+eligible operator, not the run actor or publisher. The policy also pins a separate reviewed build workflow
 identity in `build` with its repository, repository id, workflow path, commit and file blob OID. `seal.workflow` must
 equal that build identity. It is never compared with the publisher callee workflow and does not inherit the publisher
 identity or runner.

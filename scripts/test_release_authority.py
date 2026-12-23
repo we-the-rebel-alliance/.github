@@ -132,7 +132,7 @@ def target_bundle() -> dict:
 
 def policy_document(allow_exception: bool = True) -> dict:
     return {
-        "schema": 1,
+        "schema": 2,
         "kind": "release_authority_policy",
         "revision": "test-rev-1",
         "oidc": {
@@ -151,6 +151,8 @@ def policy_document(allow_exception: bool = True) -> dict:
                 "runner_environment": "self-hosted",
                 "signing": {"allow_exception": allow_exception},
                 "publisher": {
+                    "id": 88,
+                    "login": "release-publisher",
                     "environment": "release",
                     "runner": PUBLISHER_RUNNER,
                     "runner_environment": "self-hosted",
@@ -167,6 +169,7 @@ def policy_document(allow_exception: bool = True) -> dict:
                         "blob_sha": CALLEE_BLOB,
                     },
                 },
+                "run_actor": {"id": 77, "login": "merger"},
                 "build": {
                     "repository": CENTRAL_REPO,
                     "repository_id": CENTRAL_REPO_ID,
@@ -203,6 +206,7 @@ def policy_document(allow_exception: bool = True) -> dict:
                         "role": "owner",
                         "git_names": ["Alice Example"],
                         "git_emails": ["alice@example.invalid"],
+                        "tagger": {"name": "Alice Example", "email": "alice@example.invalid"},
                     }
                 ],
                 "required_family_members": [],
@@ -346,6 +350,7 @@ def tag_authorization_document(
         "release_manifest_sha256": approval["release_manifest_sha256"],
         "seal_record_digest": approval["seal_record_digest"],
         "operator": recorded_operator,
+        "tagger": {"name": "Alice Example", "email": "alice@example.invalid"},
         "issued_at": issued_at,
         "expires_at": expires_at,
     }
@@ -464,8 +469,8 @@ def publish_token_claims(
         "repository_id": TARGET_REPO_ID,
         "repository_owner": "example",
         "repository_owner_id": OWNER_ID,
-        "actor": "alice",
-        "actor_id": 42,
+        "actor": "merger",
+        "actor_id": 77,
         "workflow": "release",
         "workflow_ref": f"{TARGET_REPO}/.github/workflows/release.yml@refs/tags/{tag}",
         "workflow_sha": commit,
@@ -586,6 +591,7 @@ class World:
                 "repository": copy.deepcopy(repo_field),
                 "head_repository_id": TARGET_REPO_ID,
                 "head_repository": copy.deepcopy(repo_field),
+                "actor": {"id": 77, "login": "merger"},
                 "referenced_workflows": [],
             },
             {
@@ -601,6 +607,7 @@ class World:
                 "repository": copy.deepcopy(repo_field),
                 "head_repository_id": TARGET_REPO_ID,
                 "head_repository": copy.deepcopy(repo_field),
+                "actor": {"id": 77, "login": "merger"},
                 "referenced_workflows": [
                     {
                         "path": f"{CENTRAL_REPO}/.github/workflows/reusable-release.yml@{CALLEE_SHA}",
@@ -1729,8 +1736,8 @@ class PublicationJobAuthorityTests(unittest.TestCase):
         self.assertEqual(evidence["ref_type"], "tag")
         self.assertEqual(evidence["environment"], "release")
         self.assertEqual(evidence["runner_environment"], "self-hosted")
-        self.assertEqual(evidence["actor"], "alice")
-        self.assertEqual(evidence["actor_id"], 42)
+        self.assertEqual(evidence["actor"], "merger")
+        self.assertEqual(evidence["actor_id"], 77)
         self.assertEqual(evidence["job_workflow_ref"], result["callee"]["workflow_ref"])
         self.assertEqual(evidence["job_workflow_sha"], CALLEE_SHA)
         approval_fixture = make_fixture(phase="approval")
@@ -2250,8 +2257,8 @@ class OidcTests(unittest.TestCase):
             "callee_sha": CALLEE_SHA,
             "environment": "release",
             "runner_environment": "self-hosted",
-            "actor_login": "alice",
-            "actor_id": 42,
+            "actor_login": "merger",
+            "actor_id": 77,
             "run_id": 3002,
             "run_attempt": 1,
             "check_run_id": 1002,
@@ -2280,8 +2287,8 @@ class OidcTests(unittest.TestCase):
             "callee_sha": CALLEE_SHA,
             "environment": "release",
             "runner_environment": "self-hosted",
-            "actor_login": "alice",
-            "actor_id": 42,
+            "actor_login": "merger",
+            "actor_id": 77,
             "run_id": 3002,
             "run_attempt": 1,
             "check_run_id": 1002,
@@ -2305,8 +2312,8 @@ class OidcTests(unittest.TestCase):
             "callee_sha": CALLEE_SHA,
             "environment": "release",
             "runner_environment": "self-hosted",
-            "actor_login": "alice",
-            "actor_id": 42,
+            "actor_login": "merger",
+            "actor_id": 77,
             "run_id": 3002,
             "run_attempt": 1,
             "check_run_id": 1002,
@@ -3021,6 +3028,9 @@ class TagAndMasterTests(unittest.TestCase):
         fixture["world"].tag_object["tagger"]["date"] = "2026-12-22T13:01:00Z"
         fixtures.append((fixture, "outside the approval validity window"))
         fixture = make_fixture()
+        fixture["world"].tag_object["tagger"]["date"] = "2026-12-22T13:00:00Z"
+        fixtures.append((fixture, "outside the approval validity window"))
+        fixture = make_fixture()
         fixture["world"].tag_object["sha"] = "e" * 40
         fixtures.append((fixture, "sha does not match"))
         for fixture, message in fixtures:
@@ -3140,7 +3150,7 @@ class ApprovalRecordTests(unittest.TestCase):
             ("seal extra", "bundle", lambda doc: doc.update({"extra": True}), "seal:"),
             ("attestation extra", "attestation", lambda doc: doc.update({"extra": True}), "unknown fields"),
             ("policy extra", "policy", lambda doc: doc.update({"extra": True}), "unknown fields"),
-            ("policy schema", "policy", lambda doc: doc.update({"schema": 2}), "schema"),
+            ("policy schema", "policy", lambda doc: doc.update({"schema": 1}), "schema"),
             ("oidc issuer", "policy", lambda doc: doc["oidc"].update({"issuer": "https://evil.example"}), "issuer"),
             ("policy repo missing inventory", "policy", lambda doc: doc["inventory"].update({"repositories": [entry for entry in doc["inventory"]["repositories"] if entry["repository"] != TARGET_REPO]}), "inventory"),
             ("non releasing repo", "policy", lambda doc: doc["repositories"].update({"example/docs": copy.deepcopy(doc["repositories"][TARGET_REPO])}), "not a releasing repository|no entry"),
@@ -3481,7 +3491,7 @@ class ResumeAuthorizationTests(unittest.TestCase):
         result = run_verify(fixture)
         self.assertEqual(result["operator"]["login"], "bob")
         self.assertEqual(result["tag"]["tagger"]["email"], "alice@example.invalid")
-        self.assertEqual(result["callee_evidence"][0]["actor"], "alice")
+        self.assertEqual(result["callee_evidence"][0]["actor"], "merger")
 
     def test_forged_resume_record_and_ledger_fail_closed(self):
         def resume_fixture() -> dict:
@@ -3555,6 +3565,713 @@ class ResumeAuthorizationTests(unittest.TestCase):
         self.assertTrue(hasattr(authority, "jwt"))
         for removed in ("_rsa_verify_rs256", "_jwt_json", "_b64url_decode"):
             self.assertFalse(hasattr(authority, removed))
+
+
+class ActorIdentityDecisionTests(unittest.TestCase):
+    def test_policy_v2_requires_distinct_run_actor_and_publisher_identity(self):
+        authority.validate_policy(policy_document())
+        mutations = [
+            ("old schema", lambda p: p.update({"schema": 1}), "schema"),
+            ("missing run_actor", lambda p: p["repositories"][TARGET_REPO].pop("run_actor"), "missing run_actor"),
+            (
+                "run_actor extra field",
+                lambda p: p["repositories"][TARGET_REPO]["run_actor"].update({"role": "owner"}),
+                "unknown fields",
+            ),
+            (
+                "run_actor bad id",
+                lambda p: p["repositories"][TARGET_REPO]["run_actor"].update({"id": 0}),
+                "below 1|integer",
+            ),
+            (
+                "run_actor bad login",
+                lambda p: p["repositories"][TARGET_REPO]["run_actor"].update({"login": "bad login"}),
+                "invalid format",
+            ),
+            (
+                "publisher missing id",
+                lambda p: p["repositories"][TARGET_REPO]["publisher"].pop("id"),
+                "missing id",
+            ),
+            (
+                "publisher missing login",
+                lambda p: p["repositories"][TARGET_REPO]["publisher"].pop("login"),
+                "missing login",
+            ),
+            (
+                "publisher bad id",
+                lambda p: p["repositories"][TARGET_REPO]["publisher"].update({"id": True}),
+                "integer",
+            ),
+            (
+                "publisher bad login",
+                lambda p: p["repositories"][TARGET_REPO]["publisher"].update({"login": "bad login"}),
+                "invalid format",
+            ),
+            (
+                "operator tagger outside git identity",
+                lambda p: p["repositories"][TARGET_REPO]["operators"][0]["tagger"].update(
+                    {"email": "other@example.invalid"}
+                ),
+                "tagger.email",
+            ),
+            (
+                "operator tagger extra field",
+                lambda p: p["repositories"][TARGET_REPO]["operators"][0]["tagger"].update(
+                    {"date": "2026-12-22T12:00:00Z"}
+                ),
+                "unknown fields",
+            ),
+        ]
+        for label, mutate, message in mutations:
+            with self.subTest(label=label):
+                policy = policy_document()
+                mutate(policy)
+                with self.assertRaisesRegex(authority.Problem, message):
+                    authority.validate_policy(policy)
+
+    def test_oidc_and_live_run_actors_use_the_pinned_run_actor(self):
+        fixture = make_fixture(phase="promotion")
+        operator_token = sign_jwt(publish_token_claims(now=NOW) | {"actor": "alice", "actor_id": 42})
+        with self.assertRaisesRegex(authority.Problem, "run_actor"):
+            run_verify(fixture, oidc_tokens=[fixture["branch_token"], operator_token])
+
+        fixture = make_fixture(phase="approval")
+        branch_operator_token = sign_jwt(
+            branch_token_claims(now=NOW) | {"actor": "alice", "actor_id": 42}
+        )
+        with self.assertRaisesRegex(authority.Problem, "run_actor"):
+            run_verify(fixture, phase="approval", oidc_tokens=[branch_operator_token])
+
+        fixture = make_fixture(phase="promotion")
+        fixture["world"].runs[1]["actor"] = {"id": 42, "login": "alice"}
+        with self.assertRaisesRegex(authority.Problem, "run_actor"):
+            run_verify(fixture)
+
+        fixture = make_fixture(phase="promotion")
+        fixture["world"].runs[0]["actor"] = {"id": 77, "login": "someone-else"}
+        with self.assertRaisesRegex(authority.Problem, "run_actor"):
+            run_verify(fixture)
+
+        fixture = make_fixture(phase="promotion")
+        fixture["world"].runs[0].pop("actor")
+        with self.assertRaisesRegex(authority.Problem, "run_actor"):
+            run_verify(fixture)
+
+        fixture = make_fixture(phase="approval")
+        add_ci_authority(fixture)
+        receipts = stage_receipts(fixture)
+        mutated = copy.deepcopy(receipts[0])
+        mutated["oidc_claims"]["actor"] = "alice"
+        mutated["oidc_claims"]["actor_id"] = 42
+        mutated = re_sign_receipt(mutated)
+        with self.assertRaisesRegex(authority.Problem, "run_actor"):
+            authority.validate_ci_authority_receipt(
+                mutated, fixture["policy"], TARGET_REPO, fixture["now"]
+            )
+
+    def test_tag_metadata_matches_the_actual_eligible_operator_not_the_run_actor(self):
+        fixture = make_fixture(phase="promotion")
+        fixture["world"].tag_object["tagger"]["name"] = "merger"
+        fixture["world"].tag_object["tagger"]["email"] = "release-publisher@example.invalid"
+        with self.assertRaisesRegex(authority.Problem, "tagger"):
+            run_verify(fixture)
+
+        fixture = make_fixture(phase="promotion")
+        operator = fixture["policy"]["repositories"][TARGET_REPO]["operators"][0]
+        operator["git_names"].append("Alice Alias")
+        operator["git_emails"].append("alice.alias@example.invalid")
+        fixture["approval"]["policy_digest"] = authority.digest_json(fixture["policy"])
+        fixture["world"].tag_object["tagger"]["name"] = "Alice Alias"
+        fixture["world"].tag_object["tagger"]["email"] = "alice.alias@example.invalid"
+        with self.assertRaisesRegex(authority.Problem, "exact approved operator tagger"):
+            run_verify(fixture)
+
+        fixture = make_fixture(phase="promotion")
+        fixture["world"].tag_object["tagger"]["name"] = "Alice Example"
+        fixture["world"].tag_object["tagger"]["email"] = "ALICE@example.invalid"
+        result = run_verify(fixture)
+        self.assertEqual(result["tagger"], {"name": "Alice Example", "email": "ALICE@example.invalid"})
+
+    def test_decisions_are_closed_and_bind_exact_digests_defaults_and_identities(self):
+        fixture = make_fixture(phase="promotion")
+        result = run_verify(fixture)
+        current_digest = authority.approval_digest(fixture["approval"])
+        self.assertEqual(result["schema"], authority.DECISION_SCHEMA)
+        self.assertEqual(result["original_approval_digest"], current_digest)
+        self.assertEqual(result["current_approval_digest"], current_digest)
+        self.assertEqual(result["approval"]["approval_digest"], current_digest)
+        self.assertEqual(result["policy_digest"], authority.digest_json(fixture["policy"]))
+        self.assertEqual(result["expires_at"], fixture["approval"]["expires_at"])
+        self.assertEqual(result["default_tip"], fixture["approval"]["master_commit"])
+        self.assertEqual(result["default_tip"], COMMIT)
+        self.assertEqual(result["tagger"], {"name": "Alice Example", "email": "alice@example.invalid"})
+        self.assertEqual(result["run_actor"], {"id": 77, "login": "merger"})
+        self.assertEqual(result["publisher"], {"id": 88, "login": "release-publisher"})
+        self.assertEqual(
+            authority.validate_decision(
+                result, policy=fixture["policy"], approval=fixture["approval"]
+            ),
+            result,
+        )
+
+        approval_fixture = make_fixture(phase="approval")
+        approval_result = run_verify(
+            approval_fixture, phase="approval", oidc_tokens=[approval_fixture["branch_token"]]
+        )
+        self.assertEqual(approval_result["schema"], authority.DECISION_SCHEMA)
+        self.assertEqual(
+            approval_result["current_approval_digest"],
+            authority.approval_digest(approval_fixture["approval"]),
+        )
+        self.assertEqual(approval_result["original_approval_digest"], approval_result["current_approval_digest"])
+        self.assertEqual(approval_result["default_tip"], COMMIT)
+        self.assertEqual(approval_result["tagger"], result["tagger"])
+        self.assertEqual(approval_result["run_actor"], result["run_actor"])
+        self.assertEqual(approval_result["publisher"], result["publisher"])
+
+        resume_fixture = make_fixture(
+            phase="promotion",
+            resume=True,
+            approval_issued_at="2026-12-22T12:25:00Z",
+            approval_expires_at="2026-12-22T13:00:00Z",
+            auth_issued_at="2026-12-22T11:55:00Z",
+            auth_expires_at="2026-12-22T12:20:00Z",
+        )
+        resume_result = run_verify(resume_fixture)
+        original_digest = authority.approval_digest(resume_fixture["tag_authorization"]["original_approval"])
+        fresh_digest = authority.approval_digest(resume_fixture["approval"])
+        self.assertNotEqual(original_digest, fresh_digest)
+        self.assertEqual(resume_result["original_approval_digest"], original_digest)
+        self.assertEqual(resume_result["current_approval_digest"], fresh_digest)
+        self.assertEqual(resume_result["approval"]["approval_digest"], fresh_digest)
+        self.assertEqual(resume_result["tagger"], {"name": "Alice Example", "email": "alice@example.invalid"})
+        authority.validate_decision(
+            resume_result, policy=resume_fixture["policy"], approval=resume_fixture["approval"]
+        )
+
+        mutations = [
+            ("extra field", lambda d: d.update({"extra": True}), "unknown fields"),
+            ("missing field", lambda d: d.pop("publisher"), "missing publisher"),
+            ("tagger extra", lambda d: d["tagger"].update({"date": "2026-12-22T12:10:00Z"}), "unknown fields"),
+            ("run_actor extra", lambda d: d["run_actor"].update({"role": "owner"}), "unknown fields"),
+            ("wrong original digest", lambda d: d.update({"original_approval_digest": "0" * 64}), "decision_digest"),
+        ]
+        for label, mutate, message in mutations:
+            with self.subTest(label=label):
+                mutated = copy.deepcopy(result)
+                mutate(mutated)
+                with self.assertRaisesRegex(authority.Problem, message):
+                    authority.validate_decision(mutated)
+
+        altered = copy.deepcopy(result)
+        altered["default_tip"] = "d" * 40
+        altered["master_commit"] = "d" * 40
+        altered["commit"] = "d" * 40
+        body = {key: value for key, value in altered.items() if key != "decision_digest"}
+        altered["decision_digest"] = authority.digest_json(body)
+        with self.assertRaisesRegex(authority.Problem, "peeled_commit|default_tip|does not match"):
+            authority.validate_decision(altered)
+        with self.assertRaisesRegex(authority.Problem, "default_tip"):
+            authority.validate_decision(
+                altered, policy=fixture["policy"], approval=fixture["approval"]
+            )
+
+    def _redigest(self, decision):
+        mutated = copy.deepcopy(decision)
+        body = {key: value for key, value in mutated.items() if key != "decision_digest"}
+        mutated["decision_digest"] = authority.digest_json(body)
+        return mutated
+
+    def test_decision_rejects_nested_open_schemas_and_unbound_identities(self):
+        fixture = make_fixture(phase="promotion")
+        result = run_verify(fixture)
+        policy = fixture["policy"]
+        approval = fixture["approval"]
+        mutations = [
+            ("operator login", lambda d: d["operator"].update({"login": "bob"})),
+            ("operator id", lambda d: d["operator"].update({"id": 99})),
+            ("operator role", lambda d: d["operator"].update({"role": "delegate"})),
+            ("operator extra", lambda d: d["operator"].update({"git_names": ["Alice Example"]})),
+            ("publisher login", lambda d: d["publisher"].update({"login": "merger"})),
+            ("publisher id", lambda d: d["publisher"].update({"id": 77})),
+            ("publisher extra", lambda d: d["publisher"].update({"role": "owner"})),
+            ("run_actor login", lambda d: d["run_actor"].update({"login": "alice"})),
+            ("run_actor id", lambda d: d["run_actor"].update({"id": 42})),
+            ("run_actor extra", lambda d: d["run_actor"].update({"role": "owner"})),
+            ("tagger name", lambda d: d["tagger"].update({"name": "Alice Alias"})),
+            ("tagger email", lambda d: d["tagger"].update({"email": "alice.alias@example.invalid"})),
+            ("tagger extra", lambda d: d["tagger"].update({"date": "2026-12-22T12:10:00Z"})),
+            ("approval extra", lambda d: d["approval"].update({"extra": True})),
+            ("approval bundle", lambda d: d["approval"].update({"bundle_digest": "f" * 64})),
+            (
+                "approval dependency extra",
+                lambda d: d["approval"]["dependencies"][0].update({"extra": True}),
+            ),
+            (
+                "approval dependency receipt",
+                lambda d: d["approval"]["dependencies"][0].update({"receipt_digest": "sha256:" + "f" * 64}),
+            ),
+            ("tag extra", lambda d: d["tag"].update({"extra": True})),
+            ("tag embedded name", lambda d: d["tag"].update({"embedded_name": "beta-v0.0.8"})),
+            ("tag peeled commit", lambda d: d["tag"].update({"peeled_commit": "e" * 40})),
+            ("tag tagger extra", lambda d: d["tag"]["tagger"].update({"extra": True})),
+            ("tag tagger date", lambda d: d["tag"]["tagger"].update({"date": "2026-12-22T13:01:00Z"})),
+            ("tag tagger at expiry", lambda d: d["tag"]["tagger"].update({"date": "2026-12-22T13:00:00Z"})),
+            ("caller extra", lambda d: d["caller"].update({"extra": True})),
+            ("caller blob", lambda d: d["caller"].update({"blob_sha": "e" * 40})),
+            ("caller workflow ref", lambda d: d["caller"].update({"workflow_ref": "example/contract/x.yml@refs/tags/x"})),
+            ("callee extra", lambda d: d["callee"].update({"extra": True})),
+            ("callee sha", lambda d: d["callee"].update({"sha": "e" * 40})),
+            ("build extra", lambda d: d["build"].update({"extra": True})),
+            ("build commit", lambda d: d["build"].update({"commit": "e" * 40})),
+            ("seal extra", lambda d: d["seal"].update({"extra": True})),
+            ("seal bundle", lambda d: d["seal"].update({"bundle_digest": "f" * 64})),
+            ("seal signature", lambda d: d["seal"].update({"signature": None})),
+            ("seal workflow extra", lambda d: d["seal"]["workflow"].update({"extra": True})),
+            ("family extra", lambda d: d["family_attestation"].update({"extra": True})),
+            (
+                "family digest",
+                lambda d: d["family_attestation"].update({"attestation_digest": "sha256:" + "f" * 64}),
+            ),
+            ("protection extra", lambda d: d["branch_protection"].update({"extra": True})),
+            (
+                "protection check extra",
+                lambda d: d["branch_protection"]["checks"][0].update({"extra": True}),
+            ),
+            (
+                "protection app",
+                lambda d: d["branch_protection"]["checks"][0].update({"app_id": 999}),
+            ),
+            ("check extra", lambda d: d["pre_tag_checks"][0].update({"extra": True})),
+            ("check run extra", lambda d: d["pre_tag_checks"][0]["run"].update({"extra": True})),
+            (
+                "check job extra",
+                lambda d: d["pre_tag_checks"][0]["jobs"][0].update({"extra": True}),
+            ),
+            (
+                "check run id",
+                lambda d: d["pre_tag_checks"][0].update({"run_id": 3999}),
+            ),
+            (
+                "check actor",
+                lambda d: d["pre_tag_checks"][0]["run"]["actor"].update({"login": "alice"}),
+            ),
+            (
+                "ref evidence extra",
+                lambda d: d["pre_tag_ref_evidence"][0].update({"extra": True}),
+            ),
+            (
+                "ref evidence sha",
+                lambda d: d["pre_tag_ref_evidence"][0].update({"sha": "e" * 40}),
+            ),
+            (
+                "publication caller blob",
+                lambda d: (
+                    d["publication_checks"][0].update({"workflow_blob_sha": "e" * 40}),
+                    d["checks"][1].update({"workflow_blob_sha": "e" * 40}),
+                ),
+            ),
+            (
+                "publication caller path",
+                lambda d: (
+                    d["publication_checks"][0].update(
+                        {"workflow_path": ".github/workflows/other.yml"}
+                    ),
+                    d["checks"][1].update({"workflow_path": ".github/workflows/other.yml"}),
+                ),
+            ),
+            (
+                "callee evidence extra",
+                lambda d: d["callee_evidence"][0].update({"extra": True}),
+            ),
+            (
+                "callee evidence actor",
+                lambda d: d["callee_evidence"][0].update({"actor_id": 42}),
+            ),
+            (
+                "callee evidence environment",
+                lambda d: d["callee_evidence"][0].update({"environment": "other"}),
+            ),
+            ("upstream extra", lambda d: d["upstream_receipts"][0].update({"extra": True})),
+            (
+                "upstream digest",
+                lambda d: d["upstream_receipts"][0].update({"digest": "sha256:" + "f" * 64}),
+            ),
+            (
+                "upstream state",
+                lambda d: d["upstream_receipts"][0].update({"state": "quarantined"}),
+            ),
+            (
+                "checks list mismatch",
+                lambda d: d.__setitem__("checks", list(reversed(d["checks"]))),
+            ),
+        ]
+        for label, mutate in mutations:
+            with self.subTest(label=label):
+                mutated = copy.deepcopy(result)
+                mutate(mutated)
+                mutated = self._redigest(mutated)
+                with self.assertRaises(authority.Problem):
+                    authority.validate_decision(
+                        mutated, policy=policy, approval=approval
+                    )
+
+        resume_fixture = make_fixture(
+            phase="promotion",
+            resume=True,
+            approval_issued_at="2026-12-22T12:25:00Z",
+            approval_expires_at="2026-12-22T13:00:00Z",
+        )
+        resume_result = run_verify(resume_fixture)
+        resume_mutations = [
+            (
+                "tag authorization extra",
+                lambda d: d["tag_authorization"].update({"extra": True}),
+            ),
+            (
+                "tag authorization operator",
+                lambda d: d["tag_authorization"]["operator"].update({"login": "bob"}),
+            ),
+            (
+                "tag authorization object",
+                lambda d: d["tag_authorization"].update({"tag_object_sha": "e" * 40}),
+            ),
+            (
+                "tag authorization digest",
+                lambda d: d["tag_authorization"].update({"original_approval_digest": "f" * 64}),
+            ),
+            (
+                "tag authorization window",
+                lambda d: d["tag_authorization"].update(
+                    {"expires_at": "2026-12-22T12:05:00Z"}
+                ),
+            ),
+        ]
+        for label, mutate in resume_mutations:
+            with self.subTest(label=label):
+                mutated = copy.deepcopy(resume_result)
+                mutate(mutated)
+                mutated = self._redigest(mutated)
+                with self.assertRaises(authority.Problem):
+                    authority.validate_decision(
+                        mutated,
+                        policy=resume_fixture["policy"],
+                        approval=resume_fixture["approval"],
+                    )
+
+        no_pin_fixture = make_fixture(phase="promotion")
+        no_pin_fixture["policy"]["repositories"][TARGET_REPO]["required_checks"][1].pop(
+            "workflow_blob_sha"
+        )
+        no_pin_fixture["approval"]["policy_digest"] = authority.digest_json(
+            no_pin_fixture["policy"]
+        )
+        no_pin_result = run_verify(no_pin_fixture)
+        no_pin_mutated = copy.deepcopy(no_pin_result)
+        no_pin_mutated["publication_checks"][0]["workflow_blob_sha"] = "e" * 40
+        no_pin_mutated["checks"][1]["workflow_blob_sha"] = "e" * 40
+        no_pin_mutated = self._redigest(no_pin_mutated)
+        with self.assertRaisesRegex(authority.Problem, "caller blob"):
+            authority.validate_decision(
+                no_pin_mutated,
+                policy=no_pin_fixture["policy"],
+                approval=no_pin_fixture["approval"],
+            )
+
+        receipt_fixture = make_fixture(phase="approval")
+        add_ci_authority(receipt_fixture)
+        receipts = stage_receipts(receipt_fixture)
+        receipt_result = run_verify(
+            receipt_fixture,
+            phase="approval",
+            oidc_tokens=[],
+            ci_authority_receipts=receipts,
+        )
+        rogue_authority = copy.deepcopy(receipt_result)
+        rogue_authority["ci_authority_receipts"][0]["authority_id"] = "rogue-authority"
+        rogue_authority["pre_tag_ref_evidence"][0]["authority_id"] = "rogue-authority"
+        rogue_authority = self._redigest(rogue_authority)
+        with self.assertRaisesRegex(authority.Problem, "does not trust CI authority|revoked"):
+            authority.validate_decision(
+                rogue_authority,
+                policy=receipt_fixture["policy"],
+                approval=receipt_fixture["approval"],
+            )
+        receipt_mutations = [
+            (
+                "ci receipt extra",
+                lambda d: d["ci_authority_receipts"][0].update({"extra": True}),
+            ),
+            (
+                "ci receipt digest",
+                lambda d: d["ci_authority_receipts"][0].update({"receipt_digest": "sha256:" + "f" * 64}),
+            ),
+            (
+                "ci receipt policy",
+                lambda d: d["ci_authority_receipts"][0].update({"policy_digest": "sha256:" + "f" * 64}),
+            ),
+            (
+                "receipt ref extra",
+                lambda d: d["pre_tag_ref_evidence"][0].update({"receipt_id": "other-receipt"}),
+            ),
+        ]
+        for label, mutate in receipt_mutations:
+            with self.subTest(label=label):
+                mutated = copy.deepcopy(receipt_result)
+                mutate(mutated)
+                mutated = self._redigest(mutated)
+                with self.assertRaises(authority.Problem):
+                    authority.validate_decision(
+                        mutated,
+                        policy=receipt_fixture["policy"],
+                        approval=receipt_fixture["approval"],
+                    )
+
+    def test_build_tag_authorization_returns_a_validated_existing_record(self):
+        fixture = make_fixture(phase="approval")
+        original = fixture["approval"]
+        tagger = {"name": "Alice Example", "email": "alice@example.invalid"}
+        window = {"issued_at": original["issued_at"], "expires_at": original["expires_at"]}
+        prepared = {
+            "sha": TAG_OBJECT_SHA,
+            "tag": TAG,
+            "object": {"type": "commit", "sha": COMMIT},
+            "tagger": {**tagger, "date": "2026-12-22T12:10:00Z"},
+        }
+        authorization = authority.build_tag_authorization(
+            fixture["policy"], original, prepared, window, tagger
+        )
+        self.assertEqual(authorization["schema"], 1)
+        self.assertEqual(authorization["kind"], "release_tag_authorization")
+        self.assertEqual(authorization["tag_object_sha"], TAG_OBJECT_SHA)
+        self.assertEqual(authorization["original_approval"], original)
+        self.assertEqual(authorization["original_approval_digest"], authority.approval_digest(original))
+        self.assertEqual(authorization["tagger"], tagger)
+        self.assertEqual(authorization["operator"], original["operator"])
+        self.assertEqual(authorization["ledger_patch"], protocol.beta_patch(TAG))
+        self.assertEqual(
+            authority.validate_tag_authorization(authorization, fixture["policy"], TARGET_REPO),
+            authorization,
+        )
+        self.assertEqual(
+            authority.build_tag_authorization(
+                fixture["policy"],
+                original,
+                prepared,
+                (window["issued_at"], window["expires_at"]),
+                tagger,
+                authorization_id="authorization-1",
+            )["authorization_id"],
+            "authorization-1",
+        )
+        fixture["world"].set_tag()
+        nested_complete = authority.build_tag_authorization(
+            fixture["policy"],
+            original,
+            {"tag_object": fixture["world"].tag_object, "version": VERSION, "commit": COMMIT},
+            window,
+            tagger,
+        )
+        self.assertEqual(nested_complete["tag_object_sha"], TAG_OBJECT_SHA)
+        with self.assertRaisesRegex(authority.Problem, "complete|bare|OID"):
+            authority.build_tag_authorization(
+                fixture["policy"], original, TAG_OBJECT_SHA, window, tagger
+            )
+        with self.assertRaisesRegex(authority.Problem, "complete|bare|OID"):
+            authority.build_tag_authorization(
+                fixture["policy"],
+                original,
+                {"tag_object": TAG_OBJECT_SHA, "tag": TAG, "object": {"type": "commit", "sha": COMMIT}},
+                window,
+                tagger,
+            )
+        built_without_tagger = copy.deepcopy(authorization)
+        built_without_tagger.pop("tagger")
+        with self.assertRaisesRegex(authority.Problem, "missing tagger"):
+            authority.validate_tag_authorization(built_without_tagger, fixture["policy"], TARGET_REPO)
+
+        resume_fixture = make_fixture(
+            phase="promotion",
+            resume=True,
+            approval_issued_at="2026-12-22T12:25:00Z",
+            approval_expires_at="2026-12-22T13:00:00Z",
+        )
+        built = authority.build_tag_authorization(
+            resume_fixture["policy"],
+            resume_fixture["tag_authorization"]["original_approval"],
+            resume_fixture["world"].tag_object,
+            {
+                "issued_at": resume_fixture["tag_authorization"]["issued_at"],
+                "expires_at": resume_fixture["tag_authorization"]["expires_at"],
+            },
+            tagger,
+            authorization_id="authorization-1",
+        )
+        resume_fixture["tag_authorization"] = built
+        resumed = run_verify(resume_fixture)
+        self.assertEqual(resumed["tag"]["authorization_id"], "authorization-1")
+        self.assertEqual(resumed["original_approval_digest"], built["original_approval_digest"])
+
+        failure_cases = [
+            (
+                "ineligible tagger",
+                lambda f: authority.build_tag_authorization(
+                    f["policy"], f["approval"], prepared, window,
+                    {"name": "Merger", "email": "merger@example.invalid"},
+                ),
+                "eligible operator",
+            ),
+            (
+                "tagger extra field",
+                lambda f: authority.build_tag_authorization(
+                    f["policy"], f["approval"], prepared, window,
+                    {**tagger, "date": "2026-12-22T12:10:00Z"},
+                ),
+                "unknown fields",
+            ),
+            (
+                "window mismatch",
+                lambda f: authority.build_tag_authorization(
+                    f["policy"], f["approval"], prepared,
+                    {"issued_at": "2026-12-22T11:56:00Z", "expires_at": window["expires_at"]},
+                    tagger,
+                ),
+                "window",
+            ),
+            (
+                "conflicting prepared OID",
+                lambda f: authority.build_tag_authorization(
+                    f["policy"], f["approval"],
+                    {"sha": TAG_OBJECT_SHA, "tag_object_sha": "e" * 40}, window, tagger,
+                ),
+                "conflicting",
+            ),
+            (
+                "bare prepared OID",
+                lambda f: authority.build_tag_authorization(
+                    f["policy"], f["approval"], TAG_OBJECT_SHA, window, tagger,
+                ),
+                "complete|bare|OID",
+            ),
+            (
+                "incomplete prepared object",
+                lambda f: authority.build_tag_authorization(
+                    f["policy"], f["approval"], {"sha": TAG_OBJECT_SHA, "tag": TAG}, window, tagger,
+                ),
+                "missing|complete",
+            ),
+            (
+                "missing prepared target type",
+                lambda f: authority.build_tag_authorization(
+                    f["policy"], f["approval"],
+                    {**prepared, "object": {"sha": COMMIT}}, window, tagger,
+                ),
+                "missing type|target",
+            ),
+            (
+                "wrong prepared target type",
+                lambda f: authority.build_tag_authorization(
+                    f["policy"], f["approval"],
+                    {**prepared, "object": {"type": "tag", "sha": COMMIT}}, window, tagger,
+                ),
+                "target type must be commit",
+            ),
+            (
+                "missing prepared target sha",
+                lambda f: authority.build_tag_authorization(
+                    f["policy"], f["approval"],
+                    {**prepared, "object": {"type": "commit"}}, window, tagger,
+                ),
+                "missing sha|target",
+            ),
+            (
+                "wrong prepared tag",
+                lambda f: authority.build_tag_authorization(
+                    f["policy"], f["approval"], {**prepared, "tag": "beta-v0.0.8"}, window, tagger,
+                ),
+                "tag does not match",
+            ),
+            (
+                "wrong prepared commit",
+                lambda f: authority.build_tag_authorization(
+                    f["policy"], f["approval"],
+                    {**prepared, "object": {"type": "commit", "sha": "d" * 40}}, window, tagger,
+                ),
+                "approved commit",
+            ),
+            (
+                "missing prepared tagger date",
+                lambda f: authority.build_tag_authorization(
+                    f["policy"], f["approval"],
+                    {**prepared, "tagger": {
+                        "name": "Alice Example", "email": "alice@example.invalid"
+                    }},
+                    window, tagger,
+                ),
+                "missing date|complete",
+            ),
+            (
+                "prepared object extra field",
+                lambda f: authority.build_tag_authorization(
+                    f["policy"], f["approval"], {**prepared, "extra": True}, window, tagger,
+                ),
+                "unknown fields",
+            ),
+            (
+                "prepared tagger mismatch",
+                lambda f: authority.build_tag_authorization(
+                    f["policy"], f["approval"],
+                    {**prepared, "tagger": {**tagger, "email": "other@example.invalid", "date": "2026-12-22T12:10:00Z"}},
+                    window, tagger,
+                ),
+                "tagger does not match",
+            ),
+            (
+                "prepared tagger outside window",
+                lambda f: authority.build_tag_authorization(
+                    f["policy"], f["approval"],
+                    {**prepared, "tagger": {**tagger, "date": "2026-12-22T13:01:00Z"}},
+                    window, tagger,
+                ),
+                "outside the approval window",
+            ),
+            (
+                "prepared tagger at expiry",
+                lambda f: authority.build_tag_authorization(
+                    f["policy"], f["approval"],
+                    {**prepared, "tagger": {**tagger, "date": "2026-12-22T13:00:00Z"}},
+                    window, tagger,
+                ),
+                "outside the approval window",
+            ),
+            (
+                "resume original approval",
+                lambda f: authority.build_tag_authorization(
+                    f["policy"],
+                    {
+                        **f["approval"],
+                        "resume": True,
+                        "tag_object_sha": TAG_OBJECT_SHA,
+                        "original_approval_digest": "0" * 64,
+                    },
+                    prepared, window, tagger,
+                ),
+                "unknown fields|non-resume",
+            ),
+            (
+                "old policy schema",
+                lambda f: authority.build_tag_authorization(
+                    {**f["policy"], "schema": 1}, f["approval"], prepared, window, tagger,
+                ),
+                "schema",
+            ),
+        ]
+        for label, action, message in failure_cases:
+            with self.subTest(label=label):
+                fresh = make_fixture(phase="approval")
+                with self.assertRaisesRegex(authority.Problem, message):
+                    action(fresh)
 
 
 class CliAndProofTests(unittest.TestCase):
@@ -3659,6 +4376,9 @@ class CliAndProofTests(unittest.TestCase):
         ):
             self.assertIn(url, text)
         self.assertIn("pending", text.lower())
+        self.assertIn("Exact API handoff for issue 33", text)
+        self.assertIn("build_tag_authorization", text)
+        self.assertIn("validate_decision", text)
         self.assertIn("real operator canary", text.lower())
         self.assertIn("beta-release-ci-receipt/v1", text)
         self.assertIn("scripts/release_seal.py", text)

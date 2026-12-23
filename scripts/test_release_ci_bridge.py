@@ -372,6 +372,7 @@ class World:
                 "repository": copy.deepcopy(repo_field),
                 "head_repository_id": REPO_ID,
                 "head_repository": copy.deepcopy(repo_field),
+                "actor": {"id": 77, "login": "merger"},
                 "referenced_workflows": [],
             }
         ]
@@ -477,7 +478,7 @@ def branch_policy_document(
     authority_public: str = BRANCH_AUTHORITY_PUBLIC,
 ) -> dict:
     policy = {
-        "schema": 1,
+        "schema": 2,
         "kind": "release_authority_policy",
         "revision": "test-rev-1",
         "oidc": {
@@ -504,6 +505,8 @@ def branch_policy_document(
                 "runner_environment": "self-hosted",
                 "signing": {"allow_exception": True},
                 "publisher": {
+                    "id": 88,
+                    "login": "release-publisher",
                     "environment": "release",
                     "caller": {
                         "repository": REPO,
@@ -520,6 +523,7 @@ def branch_policy_document(
                     "runner": "boxd",
                     "runner_environment": "self-hosted",
                 },
+                "run_actor": {"id": 77, "login": "merger"},
                 "build": {
                     "repository": REPO,
                     "repository_id": REPO_ID,
@@ -646,6 +650,54 @@ def re_sign_receipt(receipt: dict, changes: dict) -> dict:
         BRANCH_AUTHORITY_PRIVATE,
         {"id": BRANCH_AUTHORITY_ID, "public_key": BRANCH_AUTHORITY_PUBLIC},
     )
+
+
+class BridgeActorPolicyTests(unittest.TestCase):
+    """The bridge consumes the versioned #32 branch policy and pinned run actor without conversion."""
+
+    def test_branch_policy_requires_versioned_run_actor_and_publisher_identity(self):
+        policy = branch_policy_document()
+        authority.validate_policy(policy)
+        mutations = [
+            ("old schema", lambda p: p.update({"schema": 1}), "schema"),
+            ("missing run_actor", lambda p: p["repositories"][REPO].pop("run_actor"), "missing run_actor"),
+            (
+                "missing publisher identity",
+                lambda p: p["repositories"][REPO]["publisher"].pop("login"),
+                "missing login",
+            ),
+            (
+                "malformed run_actor",
+                lambda p: p["repositories"][REPO].update({"run_actor": {"id": 77, "login": "bad login"}}),
+                "invalid format",
+            ),
+        ]
+        for label, mutate, message in mutations:
+            with self.subTest(label=label):
+                broken = branch_policy_document()
+                mutate(broken)
+                with self.assertRaisesRegex(authority.Problem, message):
+                    authority.validate_policy(broken)
+
+    def test_branch_oidc_and_live_run_actors_are_pinned_to_run_actor(self):
+        policy = branch_policy_document()
+        world, reader, receipts = stage_branch_receipts(policy)
+        observation = observe_branch_checks(policy, reader, receipts)
+        self.assertEqual(observation["policy_digest"], authority.digest_json(policy))
+        self.assertEqual(observation["branch_checks"][0]["run"]["actor"], {"id": 77, "login": "merger"})
+        self.assertEqual(receipts[0]["oidc_claims"]["actor"], "merger")
+
+        world, reader, receipts = stage_branch_receipts(branch_policy_document())
+        world.runs[0]["actor"] = {"id": 42, "login": "alice"}
+        with self.assertRaisesRegex(authority.Problem, "run_actor"):
+            observe_branch_checks(policy, reader, receipts)
+
+        mutated = copy.deepcopy(receipts[0])
+        mutated["oidc_claims"]["actor"] = "alice"
+        mutated["oidc_claims"]["actor_id"] = 42
+        mutated = re_sign_receipt(mutated, {})
+        with self.assertRaisesRegex(authority.Problem, "run_actor"):
+            authority.validate_ci_authority_receipt(mutated, policy, REPO, NOW)
 
 
 class Scenario:

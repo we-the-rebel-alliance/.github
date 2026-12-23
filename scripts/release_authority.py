@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import copy
 import hashlib
 import json
 import re
@@ -44,6 +45,8 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey,
 import release_protocol as protocol
 
 SCHEMA = 1
+POLICY_SCHEMA = 2
+DECISION_SCHEMA = 2
 API_VERSION = "2022-11-28"
 DEFAULT_API_URL = "https://api.github.com"
 OIDC_ISSUER = "https://token.actions.githubusercontent.com"
@@ -225,6 +228,20 @@ def _digest(value: Any, where: str) -> str:
 
 def _repo(value: Any, where: str) -> str:
     return _string(value, where, pattern=REPO_NAME)
+
+
+def _identity(value: Any, where: str) -> dict[str, Any]:
+    identity = _dict(value, where, ("id", "login"), ("id", "login"))
+    _int(identity["id"], f"{where}.id", minimum=1)
+    _string(identity["login"], f"{where}.login", pattern=LOGIN)
+    return identity
+
+
+def _tagger_identity(value: Any, where: str) -> dict[str, Any]:
+    tagger = _dict(value, where, ("name", "email"), ("name", "email"))
+    _string(tagger["name"], f"{where}.name", maximum=256)
+    _string(tagger["email"], f"{where}.email", pattern=EMAIL, maximum=320)
+    return tagger
 
 
 def parse_timestamp(value: Any, where: str) -> datetime:
@@ -485,9 +502,11 @@ def _validate_publisher_policy(value: Any, repo: str, where: str) -> dict[str, A
     publisher = _dict(
         value,
         where,
-        ("environment", "runner", "runner_environment", "caller", "callee"),
-        ("environment", "runner", "runner_environment", "caller", "callee"),
+        ("id", "login", "environment", "runner", "runner_environment", "caller", "callee"),
+        ("id", "login", "environment", "runner", "runner_environment", "caller", "callee"),
     )
+    _int(publisher["id"], f"{where}.id", minimum=1)
+    _string(publisher["login"], f"{where}.login", pattern=LOGIN)
     _string(publisher["environment"], f"{where}.environment", maximum=255)
     _string(publisher["runner"], f"{where}.runner", pattern=SAFE_NAME, maximum=128)
     _enum(publisher["runner_environment"], f"{where}.runner_environment", RUNNER_ENVIRONMENTS)
@@ -536,7 +555,7 @@ def _validate_operator_policy(value: Any, where: str):  # type: ignore[no-untype
     operator = _dict(
         value,
         where,
-        ("login", "id", "role", "git_names", "git_emails", "not_before", "expires_at"),
+        ("login", "id", "role", "git_names", "git_emails", "tagger", "not_before", "expires_at"),
         ("login", "id", "role", "git_names", "git_emails"),
     )
     _string(operator["login"], f"{where}.login", pattern=LOGIN)
@@ -552,6 +571,12 @@ def _validate_operator_policy(value: Any, where: str):  # type: ignore[no-untype
         _string(item, f"{where}.git_emails[{index}]", pattern=EMAIL, maximum=320)
     if len({item.casefold() for item in emails}) != len(emails):
         raise Problem(f"{where}.git_emails has duplicates")
+    if "tagger" in operator:
+        tagger = _tagger_identity(operator["tagger"], f"{where}.tagger")
+        if tagger["name"] not in names:
+            raise Problem(f"{where}.tagger.name is not one of the operator git_names")
+        if tagger["email"].casefold() not in {item.casefold() for item in emails}:
+            raise Problem(f"{where}.tagger.email is not one of the operator git_emails")
     for field in ("not_before", "expires_at"):
         if field in operator:
             _timestamp(operator[field], f"{where}.{field}")
@@ -579,8 +604,8 @@ def validate_policy(value: Any) -> dict[str, Any]:
         ),
         ("schema", "kind", "revision", "oidc", "revocations", "inventory", "repositories"),
     )
-    if policy["schema"] != SCHEMA:
-        raise Problem(f"policy.schema must be {SCHEMA}")
+    if policy["schema"] != POLICY_SCHEMA:
+        raise Problem(f"policy.schema must be {POLICY_SCHEMA}")
     if policy["kind"] != "release_authority_policy":
         raise Problem("policy.kind must be release_authority_policy")
     _string(policy["revision"], "policy.revision", maximum=256)
@@ -607,6 +632,7 @@ def validate_policy(value: Any) -> dict[str, Any]:
                 "runner_environment",
                 "signing",
                 "publisher",
+                "run_actor",
                 "build",
                 "required_checks",
                 "operators",
@@ -622,6 +648,7 @@ def validate_policy(value: Any) -> dict[str, Any]:
                 "runner_environment",
                 "signing",
                 "publisher",
+                "run_actor",
                 "build",
                 "required_checks",
                 "operators",
@@ -649,6 +676,7 @@ def validate_policy(value: Any) -> dict[str, Any]:
         _enum(item["runner_environment"], f"{repo_where}.runner_environment", RUNNER_ENVIRONMENTS)
         _validate_signing_policy(item["signing"], f"{repo_where}.signing")
         publisher = _validate_publisher_policy(item["publisher"], repo, f"{repo_where}.publisher")
+        _identity(item["run_actor"], f"{repo_where}.run_actor")
         build = _validate_build_policy(item["build"], f"{repo_where}.build")
         if (
             build["repository"] == publisher["callee"]["repository"]
@@ -1044,11 +1072,268 @@ def validate_resume_ledger(
     return entry
 
 
+def _validate_tagger_against_operator(
+    value: Any,
+    operator_policy: dict[str, Any],
+    where: str,
+) -> dict[str, Any]:
+    tagger = _tagger_identity(value, where)
+    if tagger["name"] not in operator_policy["git_names"]:
+        raise Problem(f"the {where} name does not match the eligible operator")
+    if tagger["email"].casefold() not in {
+        item.casefold() for item in operator_policy["git_emails"]
+    }:
+        raise Problem(f"the {where} email does not match the eligible operator")
+    if "tagger" in operator_policy:
+        exact = operator_policy["tagger"]
+        if (
+            tagger["name"] != exact["name"]
+            or tagger["email"].casefold() != exact["email"].casefold()
+        ):
+            raise Problem(f"the {where} does not match the exact policy operator tagger")
+    return tagger
+
+
+def _selected_operator_tagger(operator_policy: dict[str, Any], where: str) -> dict[str, str]:
+    if "tagger" in operator_policy:
+        return {
+            "name": operator_policy["tagger"]["name"],
+            "email": operator_policy["tagger"]["email"],
+        }
+    if len(operator_policy["git_names"]) == 1 and len(operator_policy["git_emails"]) == 1:
+        return {
+            "name": operator_policy["git_names"][0],
+            "email": operator_policy["git_emails"][0],
+        }
+    raise Problem(f"the {where} policy must select an exact tagger name and email")
+
+
+def _prepared_tag_object_sha(
+    prepared_object: Any,
+    approval: dict[str, Any],
+    tagger: dict[str, Any],
+    operator_policy: dict[str, Any],
+    issued_at: datetime,
+    expires_at: datetime,
+) -> str:
+    if isinstance(prepared_object, str):
+        raise Problem(
+            "prepared object must be the complete independently fetched annotated tag object evidence, "
+            "not a bare tag object OID"
+        )
+    if not isinstance(prepared_object, dict):
+        raise Problem("prepared object must be the complete independently fetched annotated tag object evidence")
+    candidates: list[str] = []
+    if "sha" in prepared_object:
+        candidates.append(_oid(prepared_object["sha"], "prepared_object.sha"))
+    if "tag_object_sha" in prepared_object:
+        candidates.append(_oid(prepared_object["tag_object_sha"], "prepared_object.tag_object_sha"))
+    nested_tag_object: dict[str, Any] | None = None
+    if "tag_object" in prepared_object:
+        raw = prepared_object["tag_object"]
+        if isinstance(raw, str):
+            raise Problem(
+                "prepared_object.tag_object must be complete annotated tag object evidence, "
+                "not a bare tag object OID"
+            )
+        if not isinstance(raw, dict):
+            raise Problem("prepared_object.tag_object is not an object")
+        nested_tag_object = raw
+        if "sha" not in raw:
+            raise Problem("prepared_object.tag_object is missing sha")
+        candidates.append(_oid(raw["sha"], "prepared_object.tag_object.sha"))
+    if not candidates:
+        raise Problem("prepared object has no tag object OID")
+    if len(set(candidates)) != 1:
+        raise Problem("prepared object carries conflicting tag object OIDs")
+    tag_object_sha = candidates[0]
+    if nested_tag_object is not None:
+        _dict(
+            nested_tag_object,
+            "prepared_object.tag_object",
+            ("sha", "tag", "message", "node_id", "url", "verification", "object", "tagger"),
+            ("sha", "tag", "object", "tagger"),
+        )
+        allowed_wrapper = (
+            "sha",
+            "tag_object_sha",
+            "tag_object",
+            "tag",
+            "version",
+            "commit",
+            "patch",
+        )
+        wrapper = _dict(prepared_object, "prepared_object", allowed_wrapper, ("tag_object",))
+        evidence = nested_tag_object
+        if "tag" in wrapper and wrapper["tag"] != approval["tag"]:
+            raise Problem("prepared object tag does not match the original approval")
+    else:
+        evidence = _dict(
+            prepared_object,
+            "prepared_object",
+            (
+                "sha",
+                "tag_object_sha",
+                "tag",
+                "message",
+                "node_id",
+                "url",
+                "verification",
+                "object",
+                "tagger",
+                "version",
+                "commit",
+                "patch",
+            ),
+            ("tag", "object", "tagger"),
+        )
+        wrapper = evidence
+
+    missing = [field for field in ("tag", "object", "tagger") if field not in evidence]
+    if missing:
+        raise Problem(
+            "prepared object must be complete annotated tag object evidence; missing "
+            + ", ".join(missing)
+        )
+    if evidence["tag"] != approval["tag"]:
+        raise Problem("prepared object tag does not match the original approval")
+    if "version" in wrapper and wrapper["version"] != approval["version"]:
+        raise Problem("prepared object version does not match the original approval")
+    if "commit" in wrapper and wrapper["commit"] != approval["commit"]:
+        raise Problem("prepared object commit does not match the original approval")
+    if "patch" in wrapper and wrapper["patch"] != protocol.beta_patch(approval["tag"]):
+        raise Problem("prepared object patch does not match the original approval")
+    target = _dict(
+        evidence["object"],
+        "prepared object target",
+        ("type", "sha", "url"),
+        ("type", "sha"),
+    )
+    if _string(target["type"], "prepared object target type") != "commit":
+        raise Problem("prepared object target type must be commit")
+    if _oid(target["sha"], "prepared object target sha") != approval["commit"]:
+        raise Problem("prepared object does not peel to the approved commit")
+    if "url" in target:
+        _string(target["url"], "prepared object target url", minimum=1, maximum=1024)
+    raw_tagger = _dict(
+        evidence["tagger"],
+        "prepared object tagger",
+        ("name", "email", "date"),
+        ("name", "email", "date"),
+    )
+    name = _string(raw_tagger["name"], "prepared_object.tagger.name", maximum=256)
+    email = _string(
+        raw_tagger["email"], "prepared_object.tagger.email", pattern=EMAIL, maximum=320
+    )
+    if name != tagger["name"] or email.casefold() != tagger["email"].casefold():
+        raise Problem("prepared object tagger does not match the supplied tagger")
+    tagged_at = _timestamp(raw_tagger["date"], "prepared_object.tagger.date")
+    if tagged_at < issued_at or tagged_at >= expires_at:
+        raise Problem("prepared object tagger date is outside the approval window")
+    if "not_before" in operator_policy and tagged_at < _timestamp(
+        operator_policy["not_before"], "operator.not_before"
+    ):
+        raise Problem("prepared object tagger was not an active operator when the tag was created")
+    if "expires_at" in operator_policy and tagged_at >= _timestamp(
+        operator_policy["expires_at"], "operator.expires_at"
+    ):
+        raise Problem(
+            "prepared object tagger operator designation had expired when the tag was created"
+        )
+    return tag_object_sha
+
+
+def build_tag_authorization(
+    policy_value: Any,
+    original_approval_value: Any,
+    prepared_object: Any,
+    window: Any,
+    tagger: Any,
+    *,
+    authorization_id: str | None = None,
+) -> dict[str, Any]:
+    """Build and validate an original release_tag_authorization from the approved original approval."""
+    policy = validate_policy(policy_value)
+    if not isinstance(original_approval_value, dict):
+        raise Problem("the original approval record must be a JSON object")
+    repo = original_approval_value.get("repository")
+    if not isinstance(repo, str):
+        raise Problem("original approval.repository is missing")
+    original_approval = validate_approval(original_approval_value, policy, repo)
+    if original_approval["resume"] is not False:
+        raise Problem("tag authorization requires a non-resume original approval")
+    repo_policy = policy["repositories"][repo]
+    if repo.casefold() in {item.casefold() for item in policy["revocations"]["repositories"]}:
+        raise Problem(f"repository {repo!r} is revoked by policy")
+    if original_approval["callee"]["sha"] in policy["revocations"]["workflow_shas"]:
+        raise Problem("the publisher callee workflow OID is revoked by policy")
+    if repo_policy["build"]["commit"] in policy["revocations"]["workflow_shas"]:
+        raise Problem("the build workflow OID is revoked by policy")
+    operator_policy = _policy_operator(repo_policy, policy, original_approval["operator"], "approval")
+    tagger_value = _validate_tagger_against_operator(
+        tagger, operator_policy, "tag authorization tagger"
+    )
+    if isinstance(window, dict):
+        normalized_window = _dict(
+            window, "window", ("issued_at", "expires_at"), ("issued_at", "expires_at")
+        )
+        issued_text = normalized_window["issued_at"]
+        expires_text = normalized_window["expires_at"]
+    elif isinstance(window, (list, tuple)) and len(window) == 2:
+        issued_text, expires_text = window
+    else:
+        raise Problem("window must be an object with issued_at and expires_at or a two-item sequence")
+    issued_at = _timestamp(issued_text, "window.issued_at")
+    expires_at = _timestamp(expires_text, "window.expires_at")
+    approval_issued = _timestamp(original_approval["issued_at"], "approval.issued_at")
+    approval_expires = _timestamp(original_approval["expires_at"], "approval.expires_at")
+    if issued_at != approval_issued or expires_at != approval_expires:
+        raise Problem("tag authorization window does not match the original approval")
+    if expires_at <= issued_at:
+        raise Problem("tag authorization.expires_at must be after issued_at")
+    if _seconds_between(issued_at, expires_at) > repo_policy["approval_max_age_seconds"]:
+        raise Problem("tag authorization lifetime exceeds the policy maximum")
+    tag_object_sha = _prepared_tag_object_sha(
+        prepared_object, original_approval, tagger_value, operator_policy, issued_at, expires_at
+    )
+    if authorization_id is None:
+        authorization_id = f"tag-authorization-{original_approval['tag']}"
+    else:
+        _string(authorization_id, "tag authorization.authorization_id", pattern=IDENTIFIER)
+    record = {
+        "schema": SCHEMA,
+        "kind": "release_tag_authorization",
+        "authorization_id": authorization_id,
+        "repository": original_approval["repository"],
+        "repository_id": original_approval["repository_id"],
+        "tag": original_approval["tag"],
+        "version": original_approval["version"],
+        "commit": original_approval["commit"],
+        "master_commit": original_approval["master_commit"],
+        "profile": original_approval["profile"],
+        "tag_object_sha": tag_object_sha,
+        "ledger_patch": protocol.beta_patch(original_approval["tag"]),
+        "original_approval": copy.deepcopy(original_approval),
+        "original_approval_digest": approval_digest(original_approval),
+        "caller": copy.deepcopy(original_approval["caller"]),
+        "callee": copy.deepcopy(original_approval["callee"]),
+        "environment": original_approval["environment"],
+        "bundle_digest": original_approval["bundle_digest"],
+        "release_manifest_sha256": original_approval["release_manifest_sha256"],
+        "seal_record_digest": original_approval["seal_record_digest"],
+        "operator": copy.deepcopy(original_approval["operator"]),
+        "tagger": copy.deepcopy(tagger_value),
+        "issued_at": original_approval["issued_at"],
+        "expires_at": original_approval["expires_at"],
+    }
+    return validate_tag_authorization(record, policy, repo)
+
+
 def validate_tag_authorization(
     value: Any,
     policy: dict[str, Any],
     repo: str,
-    approval: dict[str, Any],
+    approval: dict[str, Any] | None = None,
     ledger_value: Any = None,
 ) -> dict[str, Any]:
     """Validate the authenticated original authorization separately from a current fresh resume approval."""
@@ -1077,6 +1362,7 @@ def validate_tag_authorization(
             "release_manifest_sha256",
             "seal_record_digest",
             "operator",
+            "tagger",
             "issued_at",
             "expires_at",
         ),
@@ -1102,6 +1388,7 @@ def validate_tag_authorization(
             "release_manifest_sha256",
             "seal_record_digest",
             "operator",
+            "tagger",
             "issued_at",
             "expires_at",
         ),
@@ -1130,7 +1417,7 @@ def validate_tag_authorization(
     if authorization["profile"] != inventory_entry["profile"]:
         raise Problem("tag_authorization.profile does not match the authoritative inventory")
     tag_object_sha = _oid(authorization["tag_object_sha"], "tag_authorization.tag_object_sha")
-    if approval.get("tag_object_sha") != tag_object_sha:
+    if approval is not None and approval.get("tag_object_sha") != tag_object_sha:
         raise Problem("tag_authorization.tag_object_sha does not match the current approval tag object")
     ledger_patch = _int(authorization["ledger_patch"], "tag_authorization.ledger_patch", minimum=0)
     if ledger_patch != protocol.beta_patch(authorization["tag"]):
@@ -1145,9 +1432,9 @@ def validate_tag_authorization(
         raise Problem("tag_authorization.original_approval must be a pre-tag non-resume approval")
     if approval_digest(original_approval) != original_approval_digest:
         raise Problem("tag_authorization.original_approval_digest does not match the original approval record")
-    if approval.get("original_approval_digest") != original_approval_digest:
+    if approval is not None and approval.get("original_approval_digest") != original_approval_digest:
         raise Problem("approval.original_approval_digest does not match the original approval record")
-    for field in (
+    compared_fields = (
         "repository",
         "repository_id",
         "tag",
@@ -1161,11 +1448,21 @@ def validate_tag_authorization(
         "bundle_digest",
         "release_manifest_sha256",
         "seal_record_digest",
-    ):
-        if authorization[field] != approval[field]:
-            raise Problem(f"tag_authorization.{field} does not match the current approval")
-        if original_approval[field] != approval[field]:
-            raise Problem(f"tag_authorization.original_approval.{field} does not match the current approval")
+    )
+    if approval is not None:
+        for field in compared_fields:
+            if authorization[field] != approval[field]:
+                raise Problem(f"tag_authorization.{field} does not match the current approval")
+            if original_approval[field] != approval[field]:
+                raise Problem(
+                    f"tag_authorization.original_approval.{field} does not match the current approval"
+                )
+    else:
+        for field in compared_fields:
+            if authorization[field] != original_approval[field]:
+                raise Problem(
+                    f"tag_authorization.{field} does not match the original approval record"
+                )
     for field in ("operator", "issued_at", "expires_at"):
         if authorization[field] != original_approval[field]:
             raise Problem(f"tag_authorization.{field} does not match the original approval record")
@@ -1179,7 +1476,9 @@ def validate_tag_authorization(
     _int(caller["repository_id"], "tag_authorization.caller.repository_id", minimum=1)
     _validate_workflow_path(caller["path"], "tag_authorization.caller.path")
     _oid(caller["blob_sha"], "tag_authorization.caller.blob_sha")
-    if caller != approval["caller"]:
+    if caller != original_approval["caller"]:
+        raise Problem("tag_authorization.caller does not match the original approval record")
+    if approval is not None and caller != approval["caller"]:
         raise Problem("tag_authorization.caller does not match the current approval")
     callee = _dict(
         authorization["callee"],
@@ -1188,10 +1487,14 @@ def validate_tag_authorization(
         ("repository", "repository_id", "path", "sha", "blob_sha"),
     )
     _validate_callee_policy(callee, "tag_authorization.callee")
-    if callee != approval["callee"]:
+    if callee != original_approval["callee"]:
+        raise Problem("tag_authorization.callee does not match the original approval record")
+    if approval is not None and callee != approval["callee"]:
         raise Problem("tag_authorization.callee does not match the current approval")
     _string(authorization["environment"], "tag_authorization.environment", maximum=255)
-    if authorization["environment"] != approval["environment"]:
+    if authorization["environment"] != original_approval["environment"]:
+        raise Problem("tag_authorization.environment does not match the original approval record")
+    if approval is not None and authorization["environment"] != approval["environment"]:
         raise Problem("tag_authorization.environment does not match the current approval")
     _sha256(authorization["bundle_digest"], "tag_authorization.bundle_digest")
     _sha256(authorization["release_manifest_sha256"], "tag_authorization.release_manifest_sha256")
@@ -1210,7 +1513,12 @@ def validate_tag_authorization(
         raise Problem("tag_authorization.expires_at must be after issued_at")
     if _seconds_between(issued_at, expires_at) > repo_policy["approval_max_age_seconds"]:
         raise Problem("tag_authorization lifetime exceeds the policy maximum")
-    _policy_operator(repo_policy, policy, operator, "tag authorization")
+    operator_policy = _policy_operator(repo_policy, policy, operator, "tag authorization")
+    _validate_tagger_against_operator(
+        authorization["tagger"], operator_policy, "tag_authorization.tagger"
+    )
+    if approval is None:
+        return authorization
     if ledger_value is None:
         raise Problem("a resume requires the trusted durable ledger with the immutable original approval_digest")
     validate_resume_ledger(ledger_value, policy, repo, approval, authorization)
@@ -2454,9 +2762,9 @@ def verify_oidc_token(
     if _claim_string(claims, "runner_environment") != expected["runner_environment"]:
         raise Problem("the OIDC token runner_environment does not match the policy")
     if _claim_string(claims, "actor").casefold() != expected["actor_login"].casefold():
-        raise Problem("the OIDC token actor does not match the current operator")
+        raise Problem("the OIDC token actor does not match the pinned run_actor")
     if _claim_positive_int(claims, "actor_id") != expected["actor_id"]:
-        raise Problem("the OIDC token actor_id does not match the current operator")
+        raise Problem("the OIDC token actor_id does not match the pinned run_actor")
     if _claim_positive_int(claims, "run_id") != expected["run_id"]:
         raise Problem("the OIDC token run_id does not match the check run's workflow run")
     if _claim_positive_int(claims, "run_attempt") != expected["run_attempt"]:
@@ -2553,6 +2861,12 @@ def verify_branch_oidc_token(
         raise Problem("the branch OIDC token check_run_id does not match the checked job")
     actor = _claim_string(claims, "actor")
     actor_id = _claim_positive_int(claims, "actor_id")
+    if "actor_login" not in expected or "actor_id" not in expected:
+        raise Problem("the branch OIDC expectation must bind the pinned run_actor")
+    if actor.casefold() != expected["actor_login"].casefold():
+        raise Problem("the branch OIDC token actor does not match the pinned run_actor")
+    if actor_id != expected["actor_id"]:
+        raise Problem("the branch OIDC token actor_id does not match the pinned run_actor")
     if claims.get("environment") not in (None, ""):
         raise Problem("the branch OIDC token must not carry a protected environment claim")
     job_workflow_ref = claims.get("job_workflow_ref")
@@ -2648,6 +2962,8 @@ def _verify_branch_oidc_for_check(
         "workflow_path": check_item["workflow_path"],
         "commit": check_item["commit"],
         "runner_environment": repo_policy["runner_environment"],
+        "actor_login": repo_policy["run_actor"]["login"],
+        "actor_id": repo_policy["run_actor"]["id"],
         "run_id": check_item["run_id"],
         "run_attempt": check_item["run_attempt"],
         "check_run_id": check_item["check_run_id"],
@@ -3022,7 +3338,14 @@ def validate_ci_authority_receipt(
     verified_at = _timestamp(receipt["verified_at"], "CI authority receipt.verified_at")
     if verified_at > current_time:
         raise Problem("CI authority receipt was verified in the future")
-    _validate_receipt_oidc_claims(receipt["oidc_claims"], receipt, policy, current_time)
+    receipt_claims = _validate_receipt_oidc_claims(
+        receipt["oidc_claims"], receipt, policy, current_time
+    )
+    if (
+        receipt_claims["actor"].casefold() != repo_policy["run_actor"]["login"].casefold()
+        or receipt_claims["actor_id"] != repo_policy["run_actor"]["id"]
+    ):
+        raise Problem("CI authority receipt actor does not match the policy run_actor")
     authority = _trusted_ci_authority(policy, repo, receipt["authority_id"], current_time)
     if stored_digest != computed_digest:
         raise Problem("CI authority receipt.receipt_digest does not match the record")
@@ -3114,6 +3437,22 @@ def _bind_ci_authority_receipt(
         raise Problem("CI authority receipt runner environment does not match the current policy")
 
 
+def _validate_live_run_actor(detail: dict[str, Any], run_actor: dict[str, Any], where: str) -> None:
+    actor = detail.get("actor")
+    if not isinstance(actor, dict):
+        raise Problem(f"{where} has no live actor identity for the pinned run_actor")
+    login = actor.get("login")
+    actor_id = actor.get("id")
+    if (
+        not isinstance(login, str)
+        or login.casefold() != run_actor["login"].casefold()
+        or isinstance(actor_id, bool)
+        or not isinstance(actor_id, int)
+        or actor_id != run_actor["id"]
+    ):
+        raise Problem(f"{where} live actor does not match the pinned run_actor")
+
+
 def _locate_live_branch_job(
     reader: GitHubReader,
     repo: str,
@@ -3127,6 +3466,7 @@ def _locate_live_branch_job(
     run_cache: dict[int, dict[str, Any]],
     jobs_cache: dict[tuple[int, int], list[dict[str, Any]]],
     workflow_blob_sha: str,
+    run_actor: dict[str, Any],
 ) -> dict[str, Any]:
     """Authenticate one live per-job branch identity without requiring the job, check or run to be completed."""
     name = policy_check["name"]
@@ -3177,6 +3517,7 @@ def _locate_live_branch_job(
         raise Problem(f"check {name!r} run was triggered by {detail['event']!r}, not push")
     if detail.get("head_branch") != policy_check["branch"]:
         raise Problem(f"check {name!r} did not run on branch {policy_check['branch']!r}")
+    _validate_live_run_actor(detail, run_actor, f"workflow run {run_id}")
     attempt = detail["run_attempt"]
     expected_path = f"/repos/{repo}/check-runs/{check_run_id}"
     matches: list[tuple[int, dict[str, Any]]] = []
@@ -3232,6 +3573,10 @@ def _locate_live_branch_job(
         "run_check_suite_id": suite_id,
         "run_repository_id": detail["repository"]["id"],
         "run_head_repository_id": detail["head_repository_id"],
+        "run_actor": {
+            "id": detail["actor"]["id"],
+            "login": detail["actor"]["login"],
+        },
     }
 
 
@@ -3339,6 +3684,7 @@ def stage_ci_authority_receipts(
             run_cache,
             jobs_cache,
             workflow_blobs[policy_check["workflow_path"]],
+            repo_policy["run_actor"],
         )
         expected_branch = {
             "audience": policy["oidc"]["audience"],
@@ -3351,6 +3697,8 @@ def stage_ci_authority_receipts(
             "workflow_path": identity["workflow_path"],
             "commit": commit,
             "runner_environment": repo_policy["runner_environment"],
+            "actor_login": repo_policy["run_actor"]["login"],
+            "actor_id": repo_policy["run_actor"]["id"],
             "run_id": identity["run_id"],
             "run_attempt": identity["run_attempt"],
             "check_run_id": identity["check_run_id"],
@@ -3525,8 +3873,15 @@ def _verify_tag_object(
         raise Problem("the annotated tag tagger name does not match the approved operator")
     if tagger["email"].casefold() not in {item.casefold() for item in operator["git_emails"]}:
         raise Problem("the annotated tag tagger email does not match the approved operator")
+    if "tagger" in operator:
+        exact = operator["tagger"]
+        if (
+            tagger["name"] != exact["name"]
+            or tagger["email"].casefold() != exact["email"].casefold()
+        ):
+            raise Problem("the annotated tag tagger does not match the exact approved operator tagger")
     tagged_at = _timestamp(tagger["date"], "tag tagger.date")
-    if tagged_at < issued_at or tagged_at > expires_at:
+    if tagged_at < issued_at or tagged_at >= expires_at:
         raise Problem("the tag was created outside the approval validity window")
     if "not_before" in operator and tagged_at < _timestamp(operator["not_before"], "operator.not_before"):
         raise Problem("the tagger was not an active operator when the tag was created")
@@ -3622,7 +3977,10 @@ def _resolve_required_checks(
     callee: dict[str, Any],
     *,
     publisher: dict[str, Any] | None = None,
+    run_actor: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
+    if run_actor is None:
+        raise Problem("check resolution requires the pinned run_actor")
     check_runs, suites = reader.check_runs_for_commit(repo, commit)
     workflow_blobs: dict[str, str] = {}
     for check in required_checks:
@@ -3869,6 +4227,7 @@ def _resolve_required_checks(
         attempt = chosen["attempt"]
         detail = chosen["detail"]
         job = chosen["job"]
+        _validate_live_run_actor(detail, run_actor, f"workflow run {run_id}")
         suite = suites[suite_id]
         is_publication = "tag" in check
         if is_publication:
@@ -4020,6 +4379,10 @@ def _resolve_required_checks(
                     "check_suite_id": actual_suite_id,
                     "repository_id": detail["repository"]["id"],
                     "head_repository_id": detail["head_repository_id"],
+                    "actor": {
+                        "id": detail["actor"]["id"],
+                        "login": detail["actor"]["login"],
+                    },
                 },
                 "jobs": normalised_jobs,
             }
@@ -4055,6 +4418,1286 @@ def _resolve_required_checks(
                 f"(extra={extra!r}, missing={missing!r}, unbound={unbound!r})"
             )
     return sorted(verified, key=lambda item: item["name"])
+
+
+def _validate_decision_approval_summary(value: Any, where: str) -> dict[str, Any]:
+    fields = (
+        "approval_id",
+        "issued_at",
+        "expires_at",
+        "bundle_digest",
+        "release_manifest_sha256",
+        "seal_record_digest",
+        "family_attestation_digest",
+        "policy_digest",
+        "approval_digest",
+        "dependencies",
+    )
+    approval = _dict(value, where, fields, fields)
+    _string(approval["approval_id"], f"{where}.approval_id", pattern=IDENTIFIER)
+    issued_at = _timestamp(approval["issued_at"], f"{where}.issued_at")
+    expires_at = _timestamp(approval["expires_at"], f"{where}.expires_at")
+    if expires_at <= issued_at:
+        raise Problem(f"{where}.expires_at must be after issued_at")
+    _sha256(approval["bundle_digest"], f"{where}.bundle_digest")
+    _sha256(approval["release_manifest_sha256"], f"{where}.release_manifest_sha256")
+    _digest(approval["seal_record_digest"], f"{where}.seal_record_digest")
+    _digest(approval["family_attestation_digest"], f"{where}.family_attestation_digest")
+    _digest(approval["policy_digest"], f"{where}.policy_digest")
+    _sha256(approval["approval_digest"], f"{where}.approval_digest")
+    dependencies = _list(approval["dependencies"], f"{where}.dependencies")
+    seen: set[str] = set()
+    for index, item in enumerate(dependencies):
+        entry_where = f"{where}.dependencies[{index}]"
+        entry = _dict(
+            item,
+            entry_where,
+            (
+                "repository",
+                "tag",
+                "version",
+                "commit",
+                "release_manifest_sha256",
+                "receipt_digest",
+            ),
+            (
+                "repository",
+                "tag",
+                "version",
+                "commit",
+                "release_manifest_sha256",
+                "receipt_digest",
+            ),
+        )
+        repository = _repo(entry["repository"], f"{entry_where}.repository")
+        folded = repository.casefold()
+        if folded in seen:
+            raise Problem(f"{entry_where} repeats repository {repository!r}")
+        seen.add(folded)
+        _string(entry["tag"], f"{entry_where}.tag", pattern=BETA_TAG)
+        _string(entry["version"], f"{entry_where}.version", pattern=BETA_VERSION)
+        protocol.validate_tag_and_version(entry["tag"], entry["version"])
+        _oid(entry["commit"], f"{entry_where}.commit")
+        _sha256(entry["release_manifest_sha256"], f"{entry_where}.release_manifest_sha256")
+        _digest(entry["receipt_digest"], f"{entry_where}.receipt_digest")
+    return approval
+
+
+def _validate_decision_tag_authorization_summary(value: Any, where: str) -> dict[str, Any]:
+    fields = (
+        "authorization_id",
+        "operator",
+        "issued_at",
+        "expires_at",
+        "tag_object_sha",
+        "ledger_patch",
+        "original_approval_digest",
+    )
+    authorization = _dict(value, where, fields, fields)
+    _string(authorization["authorization_id"], f"{where}.authorization_id", pattern=IDENTIFIER)
+    operator = _dict(
+        authorization["operator"],
+        f"{where}.operator",
+        ("login", "id"),
+        ("login", "id"),
+    )
+    _string(operator["login"], f"{where}.operator.login", pattern=LOGIN)
+    _int(operator["id"], f"{where}.operator.id", minimum=1)
+    issued_at = _timestamp(authorization["issued_at"], f"{where}.issued_at")
+    expires_at = _timestamp(authorization["expires_at"], f"{where}.expires_at")
+    if expires_at <= issued_at:
+        raise Problem(f"{where}.expires_at must be after issued_at")
+    _oid(authorization["tag_object_sha"], f"{where}.tag_object_sha")
+    _int(authorization["ledger_patch"], f"{where}.ledger_patch", minimum=0)
+    _sha256(authorization["original_approval_digest"], f"{where}.original_approval_digest")
+    return authorization
+
+
+def _validate_decision_tag(value: Any, where: str, *, authorization_present: bool) -> dict[str, Any]:
+    if not isinstance(value, dict):
+        raise Problem(f"{where} is not a JSON object")
+    if value.get("present") is False:
+        tag = _dict(value, where, ("present", "authorized_by"), ("present", "authorized_by"))
+        if _bool(tag["present"], f"{where}.present"):
+            raise Problem(f"{where}.present must be false or true tag evidence")
+        _string(tag["authorized_by"], f"{where}.authorized_by", pattern=IDENTIFIER)
+        return tag
+    fields = ["tag_object_sha", "embedded_name", "peeled_commit", "tagger"]
+    if authorization_present:
+        fields.append("authorization_id")
+    tag = _dict(value, where, tuple(fields), tuple(fields))
+    _oid(tag["tag_object_sha"], f"{where}.tag_object_sha")
+    _string(tag["embedded_name"], f"{where}.embedded_name", pattern=BETA_TAG)
+    _oid(tag["peeled_commit"], f"{where}.peeled_commit")
+    tagger = _dict(
+        tag["tagger"],
+        f"{where}.tagger",
+        ("name", "email", "date"),
+        ("name", "email", "date"),
+    )
+    _string(tagger["name"], f"{where}.tagger.name", maximum=256)
+    _string(tagger["email"], f"{where}.tagger.email", pattern=EMAIL, maximum=320)
+    _timestamp(tagger["date"], f"{where}.tagger.date")
+    if authorization_present:
+        _string(tag["authorization_id"], f"{where}.authorization_id", pattern=IDENTIFIER)
+    return tag
+
+
+def _validate_decision_check_shape(value: Any, where: str) -> dict[str, Any]:
+    fields = (
+        "name",
+        "app_id",
+        "app_slug",
+        "check_run_id",
+        "check_suite_id",
+        "check_status",
+        "check_conclusion",
+        "job_id",
+        "job_name",
+        "job_status",
+        "job_conclusion",
+        "job_check_run_url",
+        "active_publication_job",
+        "runner",
+        "runner_labels",
+        "run_id",
+        "run_attempt",
+        "workflow_path",
+        "workflow_blob_sha",
+        "workflow_ref",
+        "event",
+        "head_branch",
+        "branch",
+        "reusable",
+        "referenced_workflows",
+        "repository",
+        "repository_id",
+        "commit",
+        "run",
+        "jobs",
+    )
+    check = _dict(value, where, fields, fields)
+    _string(check["name"], f"{where}.name", minimum=1, maximum=256)
+    _int(check["app_id"], f"{where}.app_id", minimum=1)
+    _string(check["app_slug"], f"{where}.app_slug", minimum=1, maximum=128)
+    _int(check["check_run_id"], f"{where}.check_run_id", minimum=1)
+    _int(check["check_suite_id"], f"{where}.check_suite_id", minimum=1)
+    _string(check["check_status"], f"{where}.check_status", minimum=1, maximum=64)
+    if check["check_conclusion"] is not None:
+        _string(check["check_conclusion"], f"{where}.check_conclusion", minimum=1, maximum=64)
+    _int(check["job_id"], f"{where}.job_id", minimum=1)
+    _string(check["job_name"], f"{where}.job_name", minimum=1, maximum=256)
+    _string(check["job_status"], f"{where}.job_status", minimum=1, maximum=64)
+    if check["job_conclusion"] is not None:
+        _string(check["job_conclusion"], f"{where}.job_conclusion", minimum=1, maximum=64)
+    _string(check["job_check_run_url"], f"{where}.job_check_run_url", minimum=1, maximum=2048)
+    active = _bool(check["active_publication_job"], f"{where}.active_publication_job")
+    if check["runner"] is not None:
+        _string(check["runner"], f"{where}.runner", minimum=1, maximum=128)
+    labels = _list(check["runner_labels"], f"{where}.runner_labels")
+    for index, label in enumerate(labels):
+        _string(label, f"{where}.runner_labels[{index}]", minimum=1, maximum=128)
+    _int(check["run_id"], f"{where}.run_id", minimum=1)
+    _int(check["run_attempt"], f"{where}.run_attempt", minimum=1)
+    _validate_workflow_path(check["workflow_path"], f"{where}.workflow_path")
+    _oid(check["workflow_blob_sha"], f"{where}.workflow_blob_sha")
+    _string(check["workflow_ref"], f"{where}.workflow_ref", minimum=1, maximum=1024)
+    if check["event"] != "push":
+        raise Problem(f"{where}.event must be push")
+    if check["head_branch"] is not None:
+        _string(check["head_branch"], f"{where}.head_branch", minimum=1, maximum=255)
+    if check["branch"] is not None:
+        _string(check["branch"], f"{where}.branch", pattern=BRANCH_NAME)
+    _bool(check["reusable"], f"{where}.reusable")
+    referenced = _list(check["referenced_workflows"], f"{where}.referenced_workflows")
+    for index, item in enumerate(referenced):
+        entry_where = f"{where}.referenced_workflows[{index}]"
+        entry = _dict(item, entry_where, ("path", "sha", "ref"), ("path", "sha"))
+        _string(entry["path"], f"{entry_where}.path", minimum=1, maximum=512)
+        _oid(entry["sha"], f"{entry_where}.sha")
+        if "ref" in entry:
+            _string(entry["ref"], f"{entry_where}.ref", minimum=1, maximum=512)
+    _repo(check["repository"], f"{where}.repository")
+    _int(check["repository_id"], f"{where}.repository_id", minimum=1)
+    _oid(check["commit"], f"{where}.commit")
+    run_fields = (
+        "id",
+        "attempt",
+        "path",
+        "event",
+        "head_sha",
+        "head_branch",
+        "status",
+        "conclusion",
+        "check_suite_id",
+        "repository_id",
+        "head_repository_id",
+        "actor",
+    )
+    run = _dict(check["run"], f"{where}.run", run_fields, run_fields)
+    _int(run["id"], f"{where}.run.id", minimum=1)
+    _int(run["attempt"], f"{where}.run.attempt", minimum=1)
+    _validate_workflow_path(run["path"], f"{where}.run.path")
+    if run["event"] != "push":
+        raise Problem(f"{where}.run.event must be push")
+    _oid(run["head_sha"], f"{where}.run.head_sha")
+    if run["head_branch"] is not None:
+        _string(run["head_branch"], f"{where}.run.head_branch", minimum=1, maximum=255)
+    _string(run["status"], f"{where}.run.status", minimum=1, maximum=64)
+    if run["conclusion"] is not None:
+        _string(run["conclusion"], f"{where}.run.conclusion", minimum=1, maximum=64)
+    _int(run["check_suite_id"], f"{where}.run.check_suite_id", minimum=1)
+    _int(run["repository_id"], f"{where}.run.repository_id", minimum=1)
+    _int(run["head_repository_id"], f"{where}.run.head_repository_id", minimum=1)
+    _identity(run["actor"], f"{where}.run.actor")
+    if run["id"] != check["run_id"] or run["attempt"] != check["run_attempt"]:
+        raise Problem(f"{where}.run does not bind the check workflow run and attempt")
+    if run["check_suite_id"] != check["check_suite_id"]:
+        raise Problem(f"{where}.run does not bind the check suite")
+    if run["path"] != check["workflow_path"]:
+        raise Problem(f"{where}.run.path does not match the check workflow path")
+    if run["event"] != check["event"] or run["head_sha"] != check["commit"]:
+        raise Problem(f"{where}.run does not bind the check event and commit")
+    if run["head_branch"] != check["head_branch"]:
+        raise Problem(f"{where}.run does not bind the check head branch")
+    if run["status"] != check["check_status"] or run["conclusion"] != check["check_conclusion"]:
+        raise Problem(f"{where}.run status does not match the check status")
+    if run["repository_id"] != check["repository_id"] or run["head_repository_id"] != check["repository_id"]:
+        raise Problem(f"{where}.run repository ids do not match the check repository")
+    jobs = _list(check["jobs"], f"{where}.jobs", minimum=1)
+    job_ids: set[int] = set()
+    for index, item in enumerate(jobs):
+        job_where = f"{where}.jobs[{index}]"
+        job = _dict(
+            item,
+            job_where,
+            (
+                "id",
+                "name",
+                "run_id",
+                "run_attempt",
+                "head_sha",
+                "status",
+                "conclusion",
+                "check_run_id",
+            ),
+            (
+                "id",
+                "name",
+                "run_id",
+                "run_attempt",
+                "head_sha",
+                "status",
+                "conclusion",
+                "check_run_id",
+            ),
+        )
+        job_id = _int(job["id"], f"{job_where}.id", minimum=1)
+        if job_id in job_ids:
+            raise Problem(f"{where}.jobs repeats job id {job_id}")
+        job_ids.add(job_id)
+        _string(job["name"], f"{job_where}.name", minimum=1, maximum=256)
+        if _int(job["run_id"], f"{job_where}.run_id", minimum=1) != check["run_id"]:
+            raise Problem(f"{job_where}.run_id does not match the check run")
+        if _int(job["run_attempt"], f"{job_where}.run_attempt", minimum=1) != check["run_attempt"]:
+            raise Problem(f"{job_where}.run_attempt does not match the check attempt")
+        if _oid(job["head_sha"], f"{job_where}.head_sha") != check["commit"]:
+            raise Problem(f"{job_where}.head_sha does not match the check commit")
+        _string(job["status"], f"{job_where}.status", minimum=1, maximum=64)
+        if job["conclusion"] is not None:
+            _string(job["conclusion"], f"{job_where}.conclusion", minimum=1, maximum=64)
+        _int(job["check_run_id"], f"{job_where}.check_run_id", minimum=1)
+    matching_jobs = [job for job in jobs if job["id"] == check["job_id"]]
+    if len(matching_jobs) != 1:
+        raise Problem(f"{where}.job_id does not bind one job in the current attempt")
+    job = matching_jobs[0]
+    if (
+        job["name"] != check["job_name"]
+        or job["status"] != check["job_status"]
+        or job["conclusion"] != check["job_conclusion"]
+        or job["check_run_id"] != check["check_run_id"]
+    ):
+        raise Problem(f"{where} job identity does not match the bound job")
+    if active:
+        if check["check_status"] != "in_progress" or check["check_conclusion"] is not None:
+            raise Problem(f"{where} publishing check is not active and in progress")
+        if check["job_status"] != "in_progress" or check["job_conclusion"] is not None:
+            raise Problem(f"{where} publishing job is not active and in progress")
+        if run["status"] != "in_progress" or run["conclusion"] is not None:
+            raise Problem(f"{where} publishing run is not active and in progress")
+        if check["runner"] is None or check["runner"] not in labels:
+            raise Problem(f"{where} publishing runner is not bound to its runner label")
+        if check["branch"] is not None:
+            raise Problem(f"{where} publishing check must not bind a branch")
+        if check["head_branch"] is None:
+            raise Problem(f"{where} publishing check has no tag head branch")
+    else:
+        if check["check_status"] != "completed" or check["check_conclusion"] != "success":
+            raise Problem(f"{where} prerequisite check is not completed successfully")
+        if check["job_status"] != "completed" or check["job_conclusion"] != "success":
+            raise Problem(f"{where} prerequisite job is not completed successfully")
+        if run["status"] != "completed" or run["conclusion"] != "success":
+            raise Problem(f"{where} prerequisite run is not completed successfully")
+        if check["runner"] is not None or labels:
+            raise Problem(f"{where} prerequisite check must not carry publishing runner evidence")
+        if check["branch"] is None or check["head_branch"] != check["branch"]:
+            raise Problem(f"{where} prerequisite check must bind the exact branch")
+    return check
+
+
+def _validate_decision_ref_evidence(value: Any, where: str) -> dict[str, Any]:
+    if not isinstance(value, dict):
+        raise Problem(f"{where} is not a JSON object")
+    if "evidence_source" in value:
+        fields = BRANCH_RECEIPT_OIDC_FIELDS + (
+            "check_name",
+            "evidence_source",
+            "receipt_id",
+            "receipt_digest",
+            "authority_id",
+        )
+        entry = _dict(value, where, fields, fields)
+        if entry["evidence_source"] != "ci_authority_receipt":
+            raise Problem(f"{where}.evidence_source is not ci_authority_receipt")
+        _string(entry["receipt_id"], f"{where}.receipt_id", pattern=IDENTIFIER)
+        _digest(entry["receipt_digest"], f"{where}.receipt_digest")
+        _string(entry["authority_id"], f"{where}.authority_id", pattern=IDENTIFIER)
+    else:
+        fields = BRANCH_RECEIPT_OIDC_FIELDS + ("check_name",)
+        entry = _dict(value, where, fields, fields)
+    if entry["evidence_kind"] != "branch_ref":
+        raise Problem(f"{where}.evidence_kind must be branch_ref")
+    if entry["issuer"] != OIDC_ISSUER:
+        raise Problem(f"{where}.issuer is not trusted")
+    _string(entry["audience"], f"{where}.audience", minimum=1, maximum=512)
+    _string(entry["subject"], f"{where}.subject", minimum=1, maximum=1024)
+    _string(entry["jti"], f"{where}.jti", minimum=1, maximum=256)
+    issued_at = _timestamp(entry["issued_at"], f"{where}.issued_at")
+    expires_at = _timestamp(entry["expires_at"], f"{where}.expires_at")
+    if expires_at <= issued_at:
+        raise Problem(f"{where} OIDC token lifetime is invalid")
+    _string(entry["actor"], f"{where}.actor", minimum=1, maximum=256)
+    _int(entry["actor_id"], f"{where}.actor_id", minimum=1)
+    _repo(entry["repository"], f"{where}.repository")
+    _int(entry["repository_id"], f"{where}.repository_id", minimum=1)
+    _string(entry["repository_owner"], f"{where}.repository_owner", minimum=1, maximum=256)
+    _int(entry["repository_owner_id"], f"{where}.repository_owner_id", minimum=1)
+    if entry["event_name"] != "push":
+        raise Problem(f"{where}.event_name must be push")
+    _string(entry["ref"], f"{where}.ref", minimum=1, maximum=512)
+    if entry["ref_type"] != "branch":
+        raise Problem(f"{where}.ref_type must be branch")
+    _oid(entry["sha"], f"{where}.sha")
+    _string(entry["workflow_ref"], f"{where}.workflow_ref", minimum=1, maximum=1024)
+    _oid(entry["workflow_sha"], f"{where}.workflow_sha")
+    _enum(entry["runner_environment"], f"{where}.runner_environment", RUNNER_ENVIRONMENTS)
+    _int(entry["run_id"], f"{where}.run_id", minimum=1)
+    _int(entry["run_attempt"], f"{where}.run_attempt", minimum=1)
+    _int(entry["check_run_id"], f"{where}.check_run_id", minimum=1)
+    _string(entry["check_name"], f"{where}.check_name", minimum=1, maximum=256)
+    return entry
+
+
+def _validate_decision_receipt_summary(value: Any, where: str) -> dict[str, Any]:
+    fields = (
+        "receipt_id",
+        "receipt_digest",
+        "authority_id",
+        "policy_digest",
+        "check_name",
+        "check_run_id",
+        "check_suite_id",
+        "job_id",
+        "run_id",
+        "run_attempt",
+        "verified_at",
+    )
+    summary = _dict(value, where, fields, fields)
+    _string(summary["receipt_id"], f"{where}.receipt_id", pattern=IDENTIFIER)
+    _digest(summary["receipt_digest"], f"{where}.receipt_digest")
+    _string(summary["authority_id"], f"{where}.authority_id", pattern=IDENTIFIER)
+    _digest(summary["policy_digest"], f"{where}.policy_digest")
+    _string(summary["check_name"], f"{where}.check_name", minimum=1, maximum=256)
+    _int(summary["check_run_id"], f"{where}.check_run_id", minimum=1)
+    _int(summary["check_suite_id"], f"{where}.check_suite_id", minimum=1)
+    _int(summary["job_id"], f"{where}.job_id", minimum=1)
+    _int(summary["run_id"], f"{where}.run_id", minimum=1)
+    _int(summary["run_attempt"], f"{where}.run_attempt", minimum=1)
+    _timestamp(summary["verified_at"], f"{where}.verified_at")
+    return summary
+
+
+def _validate_decision_callee_evidence(value: Any, where: str) -> dict[str, Any]:
+    fields = (
+        "issuer",
+        "audience",
+        "subject",
+        "jti",
+        "issued_at",
+        "expires_at",
+        "actor",
+        "actor_id",
+        "repository",
+        "repository_id",
+        "repository_owner",
+        "repository_owner_id",
+        "event_name",
+        "ref",
+        "ref_type",
+        "sha",
+        "workflow_ref",
+        "workflow_sha",
+        "job_workflow_ref",
+        "job_workflow_sha",
+        "environment",
+        "runner_environment",
+        "run_id",
+        "run_attempt",
+        "check_run_id",
+        "check_name",
+        "evidence_kind",
+    )
+    entry = _dict(value, where, fields, fields)
+    if entry["evidence_kind"] != "publisher_callee":
+        raise Problem(f"{where}.evidence_kind must be publisher_callee")
+    if entry["issuer"] != OIDC_ISSUER:
+        raise Problem(f"{where}.issuer is not trusted")
+    _string(entry["audience"], f"{where}.audience", minimum=1, maximum=512)
+    _string(entry["subject"], f"{where}.subject", minimum=1, maximum=1024)
+    _string(entry["jti"], f"{where}.jti", minimum=1, maximum=256)
+    issued_at = _timestamp(entry["issued_at"], f"{where}.issued_at")
+    expires_at = _timestamp(entry["expires_at"], f"{where}.expires_at")
+    if expires_at <= issued_at:
+        raise Problem(f"{where} OIDC token lifetime is invalid")
+    _string(entry["actor"], f"{where}.actor", minimum=1, maximum=256)
+    _int(entry["actor_id"], f"{where}.actor_id", minimum=1)
+    _repo(entry["repository"], f"{where}.repository")
+    _int(entry["repository_id"], f"{where}.repository_id", minimum=1)
+    _string(entry["repository_owner"], f"{where}.repository_owner", minimum=1, maximum=256)
+    _int(entry["repository_owner_id"], f"{where}.repository_owner_id", minimum=1)
+    if entry["event_name"] != "push":
+        raise Problem(f"{where}.event_name must be push")
+    _string(entry["ref"], f"{where}.ref", minimum=1, maximum=512)
+    if entry["ref_type"] != "tag":
+        raise Problem(f"{where}.ref_type must be tag")
+    _oid(entry["sha"], f"{where}.sha")
+    _string(entry["workflow_ref"], f"{where}.workflow_ref", minimum=1, maximum=1024)
+    _oid(entry["workflow_sha"], f"{where}.workflow_sha")
+    _string(entry["job_workflow_ref"], f"{where}.job_workflow_ref", minimum=1, maximum=1024)
+    _oid(entry["job_workflow_sha"], f"{where}.job_workflow_sha")
+    _string(entry["environment"], f"{where}.environment", minimum=1, maximum=255)
+    _enum(entry["runner_environment"], f"{where}.runner_environment", RUNNER_ENVIRONMENTS)
+    _int(entry["run_id"], f"{where}.run_id", minimum=1)
+    _int(entry["run_attempt"], f"{where}.run_attempt", minimum=1)
+    _int(entry["check_run_id"], f"{where}.check_run_id", minimum=1)
+    _string(entry["check_name"], f"{where}.check_name", minimum=1, maximum=256)
+    return entry
+
+
+def _validate_decision_upstream_receipt(value: Any, where: str) -> dict[str, Any]:
+    fields = (
+        "repository",
+        "tag",
+        "version",
+        "commit",
+        "profile",
+        "tag_object",
+        "manifest_sha256",
+        "bundle_digest",
+        "state",
+        "verified_at",
+        "verifier",
+        "digest",
+    )
+    receipt = _dict(value, where, fields, fields)
+    _repo(receipt["repository"], f"{where}.repository")
+    _string(receipt["tag"], f"{where}.tag", pattern=BETA_TAG)
+    _string(receipt["version"], f"{where}.version", pattern=BETA_VERSION)
+    protocol.validate_tag_and_version(receipt["tag"], receipt["version"])
+    _oid(receipt["commit"], f"{where}.commit")
+    _enum(receipt["profile"], f"{where}.profile", PROFILES)
+    _oid(receipt["tag_object"], f"{where}.tag_object")
+    _sha256(receipt["manifest_sha256"], f"{where}.manifest_sha256")
+    _sha256(receipt["bundle_digest"], f"{where}.bundle_digest")
+    if receipt["state"] != "verified":
+        raise Problem(f"{where}.state must be verified")
+    _timestamp(receipt["verified_at"], f"{where}.verified_at")
+    _string(receipt["verifier"], f"{where}.verifier", minimum=1, maximum=256)
+    _digest(receipt["digest"], f"{where}.digest")
+    return receipt
+
+
+def _validate_decision_branch_protection(value: Any, where: str) -> dict[str, Any]:
+    protection = _dict(
+        value,
+        where,
+        ("strict", "checks", "ruleset_checks"),
+        ("strict", "checks", "ruleset_checks"),
+    )
+    if protection["strict"] is not True:
+        raise Problem(f"{where}.strict must be true")
+    _int(protection["ruleset_checks"], f"{where}.ruleset_checks", minimum=0)
+    checks = _list(protection["checks"], f"{where}.checks", minimum=1)
+    names: list[str] = []
+    for index, item in enumerate(checks):
+        entry_where = f"{where}.checks[{index}]"
+        entry = _dict(item, entry_where, ("name", "app_id"), ("name", "app_id"))
+        name = _string(entry["name"], f"{entry_where}.name", minimum=1, maximum=256)
+        _int(entry["app_id"], f"{entry_where}.app_id", minimum=1)
+        if name in names:
+            raise Problem(f"{where}.checks repeats the check name {name!r}")
+        names.append(name)
+    if names != sorted(names):
+        raise Problem(f"{where}.checks must be sorted by name")
+    return protection
+
+
+def validate_decision(
+    value: Any,
+    *,
+    policy: dict[str, Any] | None = None,
+    approval: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Validate the closed versioned release authority decision and its exact identity bindings."""
+    fields = (
+        "schema",
+        "kind",
+        "phase",
+        "repository",
+        "repository_id",
+        "default_branch",
+        "master_commit",
+        "commit",
+        "tag",
+        "version",
+        "profile",
+        "resume",
+        "original_approval_digest",
+        "current_approval_digest",
+        "policy_digest",
+        "expires_at",
+        "default_tip",
+        "tagger",
+        "run_actor",
+        "publisher",
+        "operator",
+        "approval",
+        "tag_authorization",
+        "caller",
+        "callee",
+        "build",
+        "pre_tag_checks",
+        "pre_tag_ref_evidence",
+        "ci_authority_receipts",
+        "publication_checks",
+        "checks",
+        "callee_evidence",
+        "seal",
+        "family_attestation",
+        "upstream_receipts",
+        "branch_protection",
+        "decided_at",
+        "decision_digest",
+    )
+    decision = _dict(value, "decision", fields, fields)
+    if decision["schema"] != DECISION_SCHEMA:
+        raise Problem(f"decision.schema must be {DECISION_SCHEMA}")
+    if decision["kind"] != "release_authority_decision":
+        raise Problem("decision.kind must be release_authority_decision")
+    phase = _enum(decision["phase"], "decision.phase", ("approval", "promotion"))
+    repo = _repo(decision["repository"], "decision.repository")
+    repository_id = _int(decision["repository_id"], "decision.repository_id", minimum=1)
+    default_branch = _string(decision["default_branch"], "decision.default_branch", pattern=BRANCH_NAME)
+    _oid(decision["master_commit"], "decision.master_commit")
+    commit = _oid(decision["commit"], "decision.commit")
+    if decision["master_commit"] != commit:
+        raise Problem("decision.commit must equal decision.master_commit")
+    if not isinstance(decision["tag"], dict):
+        raise Problem("decision.tag is not a JSON object")
+    _string(decision["version"], "decision.version", pattern=BETA_VERSION)
+    _enum(decision["profile"], "decision.profile", PROFILES)
+    resume = _bool(decision["resume"], "decision.resume")
+    _sha256(decision["original_approval_digest"], "decision.original_approval_digest")
+    _sha256(decision["current_approval_digest"], "decision.current_approval_digest")
+    _digest(decision["policy_digest"], "decision.policy_digest")
+    expires_at = _timestamp(decision["expires_at"], "decision.expires_at")
+    _oid(decision["default_tip"], "decision.default_tip")
+    if decision["default_tip"] != decision["master_commit"]:
+        raise Problem("decision.default_tip must equal the approved master commit")
+    tagger = _tagger_identity(decision["tagger"], "decision.tagger")
+    run_actor = _identity(decision["run_actor"], "decision.run_actor")
+    publisher = _identity(decision["publisher"], "decision.publisher")
+    operator = _dict(
+        decision["operator"], "decision.operator", ("login", "id", "role"), ("login", "id", "role")
+    )
+    _string(operator["login"], "decision.operator.login", pattern=LOGIN)
+    _int(operator["id"], "decision.operator.id", minimum=1)
+    _enum(operator["role"], "decision.operator.role", OPERATOR_ROLES)
+    approval_summary = _validate_decision_approval_summary(decision["approval"], "decision.approval")
+    tag_authorization: dict[str, Any] | None = None
+    if decision["tag_authorization"] is not None:
+        tag_authorization = _validate_decision_tag_authorization_summary(
+            decision["tag_authorization"], "decision.tag_authorization"
+        )
+    if (tag_authorization is not None) != resume:
+        raise Problem("decision.tag_authorization must be present exactly for a resume approval")
+    tag = _validate_decision_tag(
+        decision["tag"], "decision.tag", authorization_present=tag_authorization is not None
+    )
+    caller_fields = ("repository", "path", "blob_sha", "workflow_ref")
+    caller = _dict(decision["caller"], "decision.caller", caller_fields, caller_fields)
+    _repo(caller["repository"], "decision.caller.repository")
+    _validate_workflow_path(caller["path"], "decision.caller.path")
+    _oid(caller["blob_sha"], "decision.caller.blob_sha")
+    _string(caller["workflow_ref"], "decision.caller.workflow_ref", minimum=1, maximum=1024)
+    callee_fields = ("repository", "repository_id", "path", "sha", "blob_sha", "workflow_ref")
+    callee = _dict(decision["callee"], "decision.callee", callee_fields, callee_fields)
+    _repo(callee["repository"], "decision.callee.repository")
+    _int(callee["repository_id"], "decision.callee.repository_id", minimum=1)
+    _validate_workflow_path(callee["path"], "decision.callee.path")
+    _oid(callee["sha"], "decision.callee.sha")
+    _oid(callee["blob_sha"], "decision.callee.blob_sha")
+    _string(callee["workflow_ref"], "decision.callee.workflow_ref", minimum=1, maximum=1024)
+    build_fields = ("repository", "repository_id", "path", "commit", "blob_sha", "workflow_ref")
+    build = _dict(decision["build"], "decision.build", build_fields, build_fields)
+    _repo(build["repository"], "decision.build.repository")
+    _int(build["repository_id"], "decision.build.repository_id", minimum=1)
+    _validate_workflow_path(build["path"], "decision.build.path")
+    _oid(build["commit"], "decision.build.commit")
+    _oid(build["blob_sha"], "decision.build.blob_sha")
+    _string(build["workflow_ref"], "decision.build.workflow_ref", minimum=1, maximum=1024)
+    seal_fields = ("bundle_digest", "release_manifest_sha256", "signing_disposition", "signature", "workflow")
+    seal = _dict(decision["seal"], "decision.seal", seal_fields, seal_fields)
+    _sha256(seal["bundle_digest"], "decision.seal.bundle_digest")
+    _sha256(seal["release_manifest_sha256"], "decision.seal.release_manifest_sha256")
+    disposition = _enum(
+        seal["signing_disposition"], "decision.seal.signing_disposition", ("signed", "exception")
+    )
+    if disposition == "signed":
+        if seal["signature"] != "SHA256SUMS.minisig":
+            raise Problem("decision.seal.signature must be SHA256SUMS.minisig for a signed bundle")
+    elif seal["signature"] is not None:
+        raise Problem("decision.seal.signature must be null for an excepted bundle")
+    seal_workflow = _dict(
+        seal["workflow"],
+        "decision.seal.workflow",
+        ("repository", "path", "commit"),
+        ("repository", "path", "commit"),
+    )
+    _repo(seal_workflow["repository"], "decision.seal.workflow.repository")
+    _validate_workflow_path(seal_workflow["path"], "decision.seal.workflow.path")
+    _oid(seal_workflow["commit"], "decision.seal.workflow.commit")
+    family_fields = ("attestation_id", "attestation_digest", "evidence_digest", "expires_at")
+    family = _dict(decision["family_attestation"], "decision.family_attestation", family_fields, family_fields)
+    _string(family["attestation_id"], "decision.family_attestation.attestation_id", pattern=IDENTIFIER)
+    _digest(family["attestation_digest"], "decision.family_attestation.attestation_digest")
+    _digest(family["evidence_digest"], "decision.family_attestation.evidence_digest")
+    family_expires = _timestamp(family["expires_at"], "decision.family_attestation.expires_at")
+    protection = _validate_decision_branch_protection(
+        decision["branch_protection"], "decision.branch_protection"
+    )
+    pre_tag_checks = [
+        _validate_decision_check_shape(item, f"decision.pre_tag_checks[{index}]")
+        for index, item in enumerate(
+            _list(decision["pre_tag_checks"], "decision.pre_tag_checks")
+        )
+    ]
+    publication_checks = [
+        _validate_decision_check_shape(item, f"decision.publication_checks[{index}]")
+        for index, item in enumerate(
+            _list(decision["publication_checks"], "decision.publication_checks")
+        )
+    ]
+    checks = [
+        _validate_decision_check_shape(item, f"decision.checks[{index}]")
+        for index, item in enumerate(_list(decision["checks"], "decision.checks"))
+    ]
+    pre_tag_ref_evidence = [
+        _validate_decision_ref_evidence(item, f"decision.pre_tag_ref_evidence[{index}]")
+        for index, item in enumerate(
+            _list(decision["pre_tag_ref_evidence"], "decision.pre_tag_ref_evidence")
+        )
+    ]
+    ci_receipts = [
+        _validate_decision_receipt_summary(item, f"decision.ci_authority_receipts[{index}]")
+        for index, item in enumerate(
+            _list(decision["ci_authority_receipts"], "decision.ci_authority_receipts")
+        )
+    ]
+    callee_evidence = [
+        _validate_decision_callee_evidence(item, f"decision.callee_evidence[{index}]")
+        for index, item in enumerate(_list(decision["callee_evidence"], "decision.callee_evidence"))
+    ]
+    upstream_receipts = [
+        _validate_decision_upstream_receipt(item, f"decision.upstream_receipts[{index}]")
+        for index, item in enumerate(
+            _list(decision["upstream_receipts"], "decision.upstream_receipts")
+        )
+    ]
+    decided_at = _timestamp(decision["decided_at"], "decision.decided_at")
+    stored_digest = _digest(decision["decision_digest"], "decision.decision_digest")
+    body = {key: item for key, item in decision.items() if key != "decision_digest"}
+    if digest_json(body) != stored_digest:
+        raise Problem("decision.decision_digest does not match the record")
+    if approval_summary["approval_digest"] != decision["current_approval_digest"]:
+        raise Problem("decision approval_digest does not match current_approval_digest")
+    if approval_summary["policy_digest"] != decision["policy_digest"]:
+        raise Problem("decision.approval.policy_digest does not match decision.policy_digest")
+    if decision["expires_at"] != approval_summary["expires_at"]:
+        raise Problem("decision.expires_at does not match the approval expires_at")
+    if tag.get("present") is False and tag["authorized_by"] != approval_summary["approval_id"]:
+        raise Problem("decision.tag.authorized_by does not match the approval id")
+    if policy is not None and decision["policy_digest"] != digest_json(policy):
+        raise Problem("decision.policy_digest does not match the current policy")
+    repo_policy: dict[str, Any] | None = None
+    if policy is not None:
+        validated_policy = validate_policy(policy)
+        if repo not in validated_policy["repositories"]:
+            raise Problem(f"decision.repository {repo!r} is not in the current policy")
+        repo_policy = validated_policy["repositories"][repo]
+        if repository_id != repo_policy["repository_id"]:
+            raise Problem("decision.repository_id does not match the current policy")
+        if default_branch != repo_policy["default_branch"]:
+            raise Problem("decision.default_branch does not match the current policy")
+        if decision["profile"] != _inventory_entry(validated_policy, repo)["profile"]:
+            raise Problem("decision.profile does not match the authoritative inventory")
+        if run_actor != {
+            "id": repo_policy["run_actor"]["id"],
+            "login": repo_policy["run_actor"]["login"],
+        }:
+            raise Problem("decision.run_actor does not match the current policy run_actor")
+        if publisher != {
+            "id": repo_policy["publisher"]["id"],
+            "login": repo_policy["publisher"]["login"],
+        }:
+            raise Problem("decision.publisher does not match the current policy publisher")
+        matched_operator = _policy_operator(repo_policy, validated_policy, operator, "decision")
+        if matched_operator["role"] != operator["role"]:
+            raise Problem("decision.operator.role does not match the current policy operator")
+        if tag_authorization is not None:
+            tag_operator_policy = _policy_operator(
+                repo_policy,
+                validated_policy,
+                tag_authorization["operator"],
+                "tag authorization",
+            )
+            _validate_tagger_against_operator(tagger, tag_operator_policy, "decision tagger")
+            tag_duration = _seconds_between(
+                _timestamp(tag_authorization["issued_at"], "decision.tag_authorization.issued_at"),
+                _timestamp(tag_authorization["expires_at"], "decision.tag_authorization.expires_at"),
+            )
+            if tag_duration > repo_policy["approval_max_age_seconds"]:
+                raise Problem("decision.tag_authorization lifetime exceeds the policy maximum")
+        else:
+            _validate_tagger_against_operator(tagger, matched_operator, "decision tagger")
+            if tag.get("present") is False:
+                selected = _selected_operator_tagger(matched_operator, "decision tagger")
+                if tagger != selected:
+                    raise Problem("decision.tagger does not match the selected operator tagger")
+    if approval is not None:
+        current = approval_digest(approval)
+        original = (
+            approval["original_approval_digest"] if approval.get("resume") else current
+        )
+        if decision["current_approval_digest"] != current:
+            raise Problem("decision.current_approval_digest does not match the current approval")
+        if decision["original_approval_digest"] != original:
+            raise Problem("decision.original_approval_digest does not match the original approval")
+        if decision["policy_digest"] != approval["policy_digest"]:
+            raise Problem("decision.policy_digest does not match the approval policy digest")
+        if decision["expires_at"] != approval["expires_at"]:
+            raise Problem("decision.expires_at does not match the current approval")
+        if decision["default_tip"] != approval["master_commit"]:
+            raise Problem("decision.default_tip does not match the approved master commit")
+        if decision["resume"] != approval["resume"]:
+            raise Problem("decision.resume does not match the current approval")
+        for field in (
+            "repository",
+            "repository_id",
+            "commit",
+            "master_commit",
+            "version",
+            "profile",
+        ):
+            if decision[field] != approval[field]:
+                raise Problem(f"decision.{field} does not match the current approval")
+        approval_operator = approval.get("operator")
+        if not isinstance(approval_operator, dict):
+            raise Problem("approval.operator is not a JSON object")
+        if (
+            operator["id"] != approval_operator.get("id")
+            or operator["login"].casefold() != str(approval_operator.get("login", "")).casefold()
+        ):
+            raise Problem("decision.operator does not match the approval operator")
+        expected_summary = {
+            "approval_id": approval["approval_id"],
+            "issued_at": approval["issued_at"],
+            "expires_at": approval["expires_at"],
+            "bundle_digest": approval["bundle_digest"],
+            "release_manifest_sha256": approval["release_manifest_sha256"],
+            "seal_record_digest": approval["seal_record_digest"],
+            "family_attestation_digest": approval["family_attestation_digest"],
+            "policy_digest": approval["policy_digest"],
+            "approval_digest": current,
+        }
+        for field, expected_value in expected_summary.items():
+            if approval_summary[field] != expected_value:
+                raise Problem(f"decision.approval.{field} does not match the current approval")
+        receipt_map = {
+            entry["repository"].casefold(): entry["receipt_digest"]
+            for entry in approval["receipt_digests"]
+        }
+        expected_dependencies = [
+            {
+                "repository": lock["repository"],
+                "tag": lock["tag"],
+                "version": lock["version"],
+                "commit": lock["commit"],
+                "release_manifest_sha256": lock["release_manifest_sha256"],
+                "receipt_digest": receipt_map.get(lock["repository"].casefold()),
+            }
+            for lock in approval["dependencies"]
+        ]
+        if approval_summary["dependencies"] != expected_dependencies:
+            raise Problem("decision.approval.dependencies does not match the current approval")
+        if caller["path"] != approval["caller"]["path"] or caller["blob_sha"] != approval["caller"]["blob_sha"]:
+            raise Problem("decision.caller does not match the current approval caller")
+        if {
+            "repository": callee["repository"],
+            "repository_id": callee["repository_id"],
+            "path": callee["path"],
+            "sha": callee["sha"],
+            "blob_sha": callee["blob_sha"],
+        } != approval["callee"]:
+            raise Problem("decision.callee does not match the current approval callee")
+        if seal["bundle_digest"] != approval["bundle_digest"]:
+            raise Problem("decision.seal.bundle_digest does not match the approval bundle digest")
+        if seal["release_manifest_sha256"] != approval["release_manifest_sha256"]:
+            raise Problem("decision.seal.release_manifest_sha256 does not match the approval manifest")
+        if family["attestation_digest"] != approval["family_attestation_digest"]:
+            raise Problem("decision.family_attestation does not match the approval attestation digest")
+        if tag_authorization is not None:
+            if tag_authorization["original_approval_digest"] != decision["original_approval_digest"]:
+                raise Problem("decision.tag_authorization does not match the original approval digest")
+            if tag_authorization["tag_object_sha"] != approval.get("tag_object_sha"):
+                raise Problem("decision.tag_authorization does not match the approved tag object")
+    if not resume and decision["original_approval_digest"] != decision["current_approval_digest"]:
+        raise Problem("decision.original_approval_digest must equal current_approval_digest for a new approval")
+    if tag_authorization is not None:
+        if tag_authorization["original_approval_digest"] != decision["original_approval_digest"]:
+            raise Problem("decision.tag_authorization does not match the original approval digest")
+        if tag.get("present") is False or tag["tag_object_sha"] != tag_authorization["tag_object_sha"]:
+            raise Problem("decision.tag does not match the tag authorization object")
+        if tag.get("authorization_id") != tag_authorization["authorization_id"]:
+            raise Problem("decision.tag.authorization_id does not match the tag authorization")
+    tag_name: str | None = None
+    if approval is not None:
+        tag_name = approval["tag"]
+    elif tag.get("present") is not False:
+        tag_name = tag["embedded_name"]
+    if tag_name is not None:
+        protocol.validate_tag_and_version(tag_name, decision["version"])
+    if tag_name is not None and tag_authorization is not None:
+        if tag_authorization["ledger_patch"] != protocol.beta_patch(tag_name):
+            raise Problem("decision.tag_authorization.ledger_patch does not match the tag patch")
+    if tag.get("present") is False:
+        if phase != "approval" or resume or tag_authorization is not None:
+            raise Problem("decision.tag present=false is only valid for a new pre-tag approval")
+        if approval is not None and tag["authorized_by"] != approval["approval_id"]:
+            raise Problem("decision.tag.authorized_by does not match the approval id")
+        if policy is not None:
+            matched = _policy_operator(repo_policy, validated_policy, operator, "decision")
+            selected = _selected_operator_tagger(matched, "decision tagger")
+            if tagger != selected:
+                raise Problem("decision.tagger does not match the selected operator tagger")
+            _validate_tagger_against_operator(tagger, matched, "decision tagger")
+    else:
+        if tag["embedded_name"] != tag_name:
+            raise Problem("decision.tag.embedded_name does not match the tag name")
+        if approval is not None:
+            if tag["embedded_name"] != approval["tag"]:
+                raise Problem("decision.tag.embedded_name does not match the approved tag")
+            if tag["peeled_commit"] != approval["commit"]:
+                raise Problem("decision.tag.peeled_commit does not match the approved commit")
+            if resume and tag["tag_object_sha"] != approval.get("tag_object_sha"):
+                raise Problem("decision.tag.tag_object_sha does not match the approved tag object")
+        elif tag["peeled_commit"] != commit:
+            raise Problem("decision.tag.peeled_commit does not match the decision commit")
+        tag_tagger = tag["tagger"]
+        if tag_tagger["name"] != tagger["name"] or tag_tagger["email"] != tagger["email"]:
+            raise Problem("decision.tagger does not match the annotated tag metadata")
+        if tag_authorization is not None:
+            window_issued = _timestamp(
+                tag_authorization["issued_at"], "decision.tag_authorization.issued_at"
+            )
+            window_expires = _timestamp(
+                tag_authorization["expires_at"], "decision.tag_authorization.expires_at"
+            )
+        else:
+            window_issued = _timestamp(approval_summary["issued_at"], "decision.approval.issued_at")
+            window_expires = _timestamp(approval_summary["expires_at"], "decision.approval.expires_at")
+        tagged_at = _timestamp(tag_tagger["date"], "decision.tag.tagger.date")
+        if tagged_at < window_issued or tagged_at >= window_expires:
+            raise Problem("decision.tag.tagger.date is outside the approval validity window")
+    approved_issued = _timestamp(approval_summary["issued_at"], "decision.approval.issued_at")
+    approved_expires = _timestamp(approval_summary["expires_at"], "decision.approval.expires_at")
+    if not (approved_issued <= decided_at < approved_expires):
+        raise Problem("decision.decided_at is outside the approval validity window")
+    if decided_at >= expires_at:
+        raise Problem("decision.decided_at is outside the decision expiry")
+    if family_expires <= decided_at:
+        raise Problem("decision.family_attestation has expired")
+    if caller["repository"] != repo:
+        raise Problem("decision.caller.repository does not match the decision repository")
+    expected_caller_ref = (
+        f"{repo}/{caller['path']}@refs/tags/{tag_name}"
+        if tag_name is not None
+        else f"{repo}/{caller['path']}@refs/tags/"
+    )
+    if tag_name is not None:
+        if caller["workflow_ref"] != expected_caller_ref:
+            raise Problem("decision.caller.workflow_ref does not match the repository, path and tag")
+    elif not caller["workflow_ref"].startswith(expected_caller_ref):
+        raise Problem("decision.caller.workflow_ref does not match the repository and path")
+    expected_callee_ref = f"{callee['repository']}/{callee['path']}@{callee['sha']}"
+    if callee["workflow_ref"] != expected_callee_ref:
+        raise Problem("decision.callee.workflow_ref does not match its repository, path and sha")
+    expected_build_ref = f"{build['repository']}/{build['path']}@{build['commit']}"
+    if build["workflow_ref"] != expected_build_ref:
+        raise Problem("decision.build.workflow_ref does not match its repository, path and commit")
+    expected_seal_workflow = {
+        "repository": build["repository"],
+        "path": build["path"],
+        "commit": build["commit"],
+    }
+    if seal["workflow"] != expected_seal_workflow:
+        raise Problem("decision.seal.workflow does not match the build workflow identity")
+    if approval_summary["bundle_digest"] != seal["bundle_digest"]:
+        raise Problem("decision.approval.bundle_digest does not match the sealed bundle")
+    if approval_summary["release_manifest_sha256"] != seal["release_manifest_sha256"]:
+        raise Problem("decision.approval.release_manifest_sha256 does not match the sealed bundle")
+    if approval_summary["family_attestation_digest"] != family["attestation_digest"]:
+        raise Problem("decision.approval.family_attestation_digest does not match the attestation")
+    if repo_policy is not None:
+        policy_caller = repo_policy["publisher"]["caller"]
+        if caller["path"] != policy_caller["path"]:
+            raise Problem("decision.caller.path does not match the policy publisher caller")
+        if "blob_sha" in policy_caller and caller["blob_sha"] != policy_caller["blob_sha"]:
+            raise Problem("decision.caller.blob_sha does not match the policy pin")
+        if {
+            "repository": callee["repository"],
+            "repository_id": callee["repository_id"],
+            "path": callee["path"],
+            "sha": callee["sha"],
+            "blob_sha": callee["blob_sha"],
+        } != repo_policy["publisher"]["callee"]:
+            raise Problem("decision.callee does not match the policy publisher callee")
+        if {
+            "repository": build["repository"],
+            "repository_id": build["repository_id"],
+            "path": build["path"],
+            "commit": build["commit"],
+            "blob_sha": build["blob_sha"],
+        } != repo_policy["build"]:
+            raise Problem("decision.build does not match the policy build workflow")
+        if disposition == "exception" and not repo_policy["signing"]["allow_exception"]:
+            raise Problem("decision.seal.signing_disposition exception is not allowed by the policy")
+        expected_protection = [
+            {"name": check["name"], "app_id": check["app_id"]}
+            for check in sorted(
+                (item for item in repo_policy["required_checks"] if "branch" in item),
+                key=lambda item: item["name"],
+            )
+        ]
+        if protection["checks"] != expected_protection:
+            raise Problem("decision.branch_protection does not match the policy branch-required checks")
+    if pre_tag_checks != sorted(pre_tag_checks, key=lambda item: item["name"]):
+        raise Problem("decision.pre_tag_checks must be sorted by name")
+    if publication_checks != sorted(publication_checks, key=lambda item: item["name"]):
+        raise Problem("decision.publication_checks must be sorted by name")
+    if checks != sorted(pre_tag_checks + publication_checks, key=lambda item: item["name"]):
+        raise Problem("decision.checks does not bind the pre-tag and publication checks")
+    if any(item["active_publication_job"] for item in pre_tag_checks):
+        raise Problem("decision.pre_tag_checks cannot carry an active publication job")
+    if any(not item["active_publication_job"] for item in publication_checks):
+        raise Problem("decision.publication_checks must carry active publication jobs")
+    if phase == "approval":
+        if publication_checks or callee_evidence:
+            raise Problem("an approval decision must not carry publication checks or callee evidence")
+    else:
+        if tag.get("present") is False:
+            raise Problem("a promotion decision requires the annotated tag object")
+    pre_names = [item["name"] for item in pre_tag_checks]
+    publication_names = [item["name"] for item in publication_checks]
+    if len(set(pre_names)) != len(pre_names):
+        raise Problem("decision.pre_tag_checks repeats a check name")
+    if len(set(publication_names)) != len(publication_names):
+        raise Problem("decision.publication_checks repeats a check name")
+    if repo_policy is not None:
+        branch_policy_names = {
+            item["name"] for item in repo_policy["required_checks"] if "branch" in item
+        }
+        tag_policy_names = {
+            item["name"] for item in repo_policy["required_checks"] if "tag" in item
+        }
+        if set(pre_names) != branch_policy_names:
+            raise Problem("decision.pre_tag_checks does not match the policy branch-required checks")
+        if phase == "promotion" and set(publication_names) != tag_policy_names:
+            raise Problem("decision.publication_checks does not match the policy tag-required checks")
+    if approval is not None:
+        approval_check_names = {item["name"] for item in approval["checks"]}
+        if set(pre_names) != approval_check_names:
+            raise Problem("decision.pre_tag_checks does not match the approval checks")
+        approval_checks_by_name = {item["name"]: item for item in approval["checks"]}
+        for index, check in enumerate(pre_tag_checks):
+            approved = approval_checks_by_name.get(check["name"])
+            if approved is None:
+                raise Problem(f"decision.pre_tag_checks[{index}] is missing from the approval checks")
+            if (
+                approved["check_run_id"] != check["check_run_id"]
+                or approved["check_suite_id"] != check["check_suite_id"]
+                or approved["run_id"] != check["run_id"]
+                or approved["run_attempt"] != check["run_attempt"]
+                or approved["workflow_blob_sha"] != check["workflow_blob_sha"]
+                or approved["app_id"] != check["app_id"]
+                or approved["app_slug"] != check["app_slug"]
+            ):
+                raise Problem(
+                    f"decision.pre_tag_checks[{index}] does not bind the approval check identity"
+                )
+    for index, check in enumerate(pre_tag_checks + publication_checks):
+        where = f"decision checks[{index}]"
+        if (
+            check["repository"] != repo
+            or check["repository_id"] != repository_id
+            or check["commit"] != commit
+        ):
+            raise Problem(f"{where} does not bind the decision repository and commit")
+        if (
+            check["run"]["actor"]["id"] != run_actor["id"]
+            or check["run"]["actor"]["login"].casefold() != run_actor["login"].casefold()
+        ):
+            raise Problem(f"{where} run actor does not match decision.run_actor")
+        if check["run"]["repository_id"] != repository_id or check["run"]["head_repository_id"] != repository_id:
+            raise Problem(f"{where} run repository ids do not match the decision repository")
+        policy_check: dict[str, Any] | None = None
+        if repo_policy is not None:
+            matching = [
+                item
+                for item in repo_policy["required_checks"]
+                if item["name"] == check["name"]
+                and (("tag" in item) == check["active_publication_job"])
+            ]
+            if len(matching) != 1:
+                raise Problem(f"{where} does not match one policy required check for its role")
+            policy_check = matching[0]
+            if (
+                check["app_id"] != policy_check["app_id"]
+                or check["app_slug"] != policy_check["app_slug"]
+                or check["workflow_path"] != policy_check["workflow_path"]
+                or check["event"] != policy_check["event"]
+                or check["reusable"] != policy_check["reusable"]
+            ):
+                raise Problem(f"{where} does not match the policy check identity")
+            if "workflow_blob_sha" in policy_check and check["workflow_blob_sha"] != policy_check["workflow_blob_sha"]:
+                raise Problem(f"{where}.workflow_blob_sha does not match the policy pin")
+            if check["active_publication_job"]:
+                if (
+                    check["runner"] != repo_policy["publisher"]["runner"]
+                    or repo_policy["publisher"]["runner"] not in check["runner_labels"]
+                ):
+                    raise Problem(f"{where} runner does not match the policy publisher runner")
+        if check["active_publication_job"]:
+            if tag_name is None:
+                raise Problem(f"{where} cannot bind a publication check without a tag name")
+            if check["branch"] is not None or check["head_branch"] != tag_name:
+                raise Problem(f"{where} does not bind the exact tag head branch")
+            if check["workflow_path"] != caller["path"]:
+                raise Problem(f"{where}.workflow_path does not match the approved caller workflow")
+            if check["workflow_blob_sha"] != caller["blob_sha"]:
+                raise Problem(f"{where}.workflow_blob_sha does not match the approved caller blob")
+            expected_ref = (
+                f"{repo}/{check['workflow_path']}@refs/tags/{tag_name}"
+            )
+        else:
+            branch_name = policy_check["branch"] if policy_check is not None else check["branch"]
+            if check["branch"] != branch_name or check["head_branch"] != branch_name:
+                raise Problem(f"{where} does not bind the exact branch")
+            expected_ref = f"{repo}/{check['workflow_path']}@refs/heads/{branch_name}"
+        if check["workflow_ref"] != expected_ref:
+            raise Problem(f"{where}.workflow_ref does not match the exact ref")
+        if (
+            check["workflow_path"] == caller["path"]
+            and check["workflow_blob_sha"] != caller["blob_sha"]
+        ):
+            raise Problem(f"{where}.workflow_blob_sha does not match the approved caller blob")
+        if check["reusable"]:
+            if policy_check is None:
+                raise Problem(f"{where} reusable check requires the policy callee identity")
+            expected_workflow = f"{callee['repository']}/{callee['path']}@{callee['sha']}"
+            if not any(
+                entry["path"] == expected_workflow and entry["sha"] == callee["sha"]
+                for entry in check["referenced_workflows"]
+            ):
+                raise Problem(f"{where} does not reference the bound callee workflow")
+    if tag_name is not None:
+        expected_caller_ref = f"{repo}/{caller['path']}@refs/tags/{tag_name}"
+        if caller["workflow_ref"] != expected_caller_ref:
+            raise Problem("decision.caller.workflow_ref does not match the repository, path and tag")
+    ref_by_check: dict[str, dict[str, Any]] = {}
+    for index, entry in enumerate(pre_tag_ref_evidence):
+        where = f"decision.pre_tag_ref_evidence[{index}]"
+        matches = [
+            item
+            for item in pre_tag_checks
+            if item["name"] == entry["check_name"]
+            and item["check_run_id"] == entry["check_run_id"]
+        ]
+        if len(matches) != 1:
+            raise Problem(f"{where} does not bind a unique pre-tag check")
+        check = matches[0]
+        if entry["check_name"] in ref_by_check:
+            raise Problem(f"{where} duplicates pre-tag proof for check {entry['check_name']!r}")
+        if (
+            entry["repository"] != repo
+            or entry["repository_id"] != repository_id
+            or entry["actor_id"] != run_actor["id"]
+            or entry["actor"].casefold() != run_actor["login"].casefold()
+            or entry["sha"] != commit
+            or entry["workflow_sha"] != commit
+            or entry["ref"] != f"refs/heads/{default_branch}"
+            or entry["workflow_ref"] != check["workflow_ref"]
+            or entry["run_id"] != check["run_id"]
+            or entry["run_attempt"] != check["run_attempt"]
+        ):
+            raise Problem(f"{where} does not bind the pre-tag check and run actor identity")
+        if repo_policy is not None:
+            if entry["audience"] != validated_policy["oidc"]["audience"]:
+                raise Problem(f"{where}.audience does not match the policy audience")
+            if entry["runner_environment"] != repo_policy["runner_environment"]:
+                raise Problem(f"{where}.runner_environment does not match the policy")
+        ref_by_check[entry["check_name"]] = entry
+    if set(ref_by_check) != set(pre_names):
+        raise Problem("decision.pre_tag_ref_evidence does not cover every pre-tag branch check")
+    receipt_by_check: dict[str, dict[str, Any]] = {}
+    for index, summary in enumerate(ci_receipts):
+        where = f"decision.ci_authority_receipts[{index}]"
+        matches = [
+            item
+            for item in pre_tag_checks
+            if item["name"] == summary["check_name"]
+            and item["check_run_id"] == summary["check_run_id"]
+            and item["check_suite_id"] == summary["check_suite_id"]
+            and item["job_id"] == summary["job_id"]
+            and item["run_id"] == summary["run_id"]
+            and item["run_attempt"] == summary["run_attempt"]
+        ]
+        if len(matches) != 1:
+            raise Problem(f"{where} does not bind a unique pre-tag check identity")
+        if summary["policy_digest"] != decision["policy_digest"]:
+            raise Problem(f"{where}.policy_digest does not match the decision policy digest")
+        if approval is not None and summary["policy_digest"] != approval["policy_digest"]:
+            raise Problem(f"{where}.policy_digest does not match the approval policy digest")
+        if repo_policy is not None:
+            _trusted_ci_authority(validated_policy, repo, summary["authority_id"], decided_at)
+        if summary["check_name"] in receipt_by_check:
+            raise Problem(f"{where} duplicates the receipt for check {summary['check_name']!r}")
+        entry = ref_by_check[summary["check_name"]]
+        if (
+            entry.get("evidence_source") != "ci_authority_receipt"
+            or entry["receipt_id"] != summary["receipt_id"]
+            or entry["receipt_digest"] != summary["receipt_digest"]
+            or entry["authority_id"] != summary["authority_id"]
+        ):
+            raise Problem(f"{where} does not match the pre-tag reference evidence receipt")
+        receipt_by_check[summary["check_name"]] = summary
+    for index, entry in enumerate(pre_tag_ref_evidence):
+        if entry.get("evidence_source") == "ci_authority_receipt" and entry["check_name"] not in receipt_by_check:
+            raise Problem(
+                f"decision.pre_tag_ref_evidence[{index}] receipt has no matching CI authority receipt summary"
+            )
+    if ci_receipts != sorted(ci_receipts, key=lambda item: (item["check_name"], item["check_run_id"])):
+        raise Problem("decision.ci_authority_receipts must be sorted by check name and run id")
+    callee_by_check: dict[str, dict[str, Any]] = {}
+    for index, entry in enumerate(callee_evidence):
+        where = f"decision.callee_evidence[{index}]"
+        matches = [
+            item
+            for item in publication_checks
+            if item["name"] == entry["check_name"]
+            and item["check_run_id"] == entry["check_run_id"]
+        ]
+        if len(matches) != 1:
+            raise Problem(f"{where} does not bind a unique publication check")
+        check = matches[0]
+        if entry["check_name"] in callee_by_check:
+            raise Problem(f"{where} duplicates callee evidence for check {entry['check_name']!r}")
+        if (
+            entry["repository"] != repo
+            or entry["repository_id"] != repository_id
+            or entry["actor_id"] != run_actor["id"]
+            or entry["actor"].casefold() != run_actor["login"].casefold()
+            or entry["sha"] != commit
+            or entry["workflow_sha"] != commit
+            or entry["ref"] != f"refs/tags/{tag_name}"
+            or entry["workflow_ref"] != caller["workflow_ref"]
+            or entry["job_workflow_ref"] != callee["workflow_ref"]
+            or entry["job_workflow_sha"] != callee["sha"]
+            or entry["run_id"] != check["run_id"]
+            or entry["run_attempt"] != check["run_attempt"]
+        ):
+            raise Problem(f"{where} does not bind the publication check, callee and run actor identity")
+        if approval is not None and entry["environment"] != approval["environment"]:
+            raise Problem(f"{where}.environment does not match the approval environment")
+        if repo_policy is not None:
+            if entry["audience"] != validated_policy["oidc"]["audience"]:
+                raise Problem(f"{where}.audience does not match the policy audience")
+            if entry["runner_environment"] != repo_policy["publisher"]["runner_environment"]:
+                raise Problem(f"{where}.runner_environment does not match the policy publisher")
+            if entry["environment"] != repo_policy["publisher"]["environment"]:
+                raise Problem(f"{where}.environment does not match the policy publisher environment")
+        callee_by_check[entry["check_name"]] = entry
+    if set(callee_by_check) != set(publication_names):
+        raise Problem("decision.callee_evidence does not cover every publication check")
+    if phase == "promotion" and not callee_evidence:
+        raise Problem("a promotion decision requires fresh publication callee evidence")
+    dependency_by_repo = {
+        entry["repository"].casefold(): entry for entry in approval_summary["dependencies"]
+    }
+    upstream_by_repo: dict[str, dict[str, Any]] = {}
+    for index, receipt in enumerate(upstream_receipts):
+        where = f"decision.upstream_receipts[{index}]"
+        folded = receipt["repository"].casefold()
+        if folded in upstream_by_repo:
+            raise Problem(f"{where} repeats repository {receipt['repository']!r}")
+        upstream_by_repo[folded] = receipt
+        dependency = dependency_by_repo.get(folded)
+        if dependency is None:
+            raise Problem(f"{where} has no matching approval dependency")
+        if (
+            receipt["repository"] != dependency["repository"]
+            or receipt["tag"] != dependency["tag"]
+            or receipt["version"] != dependency["version"]
+            or receipt["commit"] != dependency["commit"]
+            or receipt["manifest_sha256"] != dependency["release_manifest_sha256"]
+            or receipt["digest"] != dependency["receipt_digest"]
+        ):
+            raise Problem(f"{where} does not bind the approval dependency and receipt digest")
+    if set(upstream_by_repo) != set(dependency_by_repo):
+        raise Problem("decision.upstream_receipts does not match the approval dependencies")
+    for index, receipt in enumerate(upstream_receipts):
+        verified_at = _timestamp(
+            receipt["verified_at"], f"decision.upstream_receipts[{index}].verified_at"
+        )
+        if verified_at > approved_issued:
+            raise Problem(
+                f"decision.upstream_receipts[{index}] was verified after the approval"
+            )
+    if upstream_receipts != sorted(
+        upstream_receipts, key=lambda item: (item["repository"], item["tag"])
+    ):
+        raise Problem("decision.upstream_receipts must be sorted by repository and tag")
+    return decision
 
 
 def verify(
@@ -4233,6 +5876,13 @@ def verify(
                 None,
             )
     if tag_authorization is not None:
+        authorized_tagger = tag_authorization["tagger"]
+        actual_tagger = tag_evidence["tagger"]
+        if (
+            authorized_tagger["name"] != actual_tagger["name"]
+            or authorized_tagger["email"].casefold() != actual_tagger["email"].casefold()
+        ):
+            raise Problem("the annotated tag tagger does not match the original tag authorization")
         tag_evidence["authorization_id"] = tag_authorization["authorization_id"]
 
     pre_tag_policy_checks = [
@@ -4251,6 +5901,7 @@ def verify(
         pre_tag_policy_checks,
         approval_checks_by_name,
         callee,
+        run_actor=repo_policy["run_actor"],
     )
     verified_publication: list[dict[str, Any]] = []
     if phase == "promotion":
@@ -4264,6 +5915,7 @@ def verify(
             None,
             callee,
             publisher=repo_policy["publisher"],
+            run_actor=repo_policy["run_actor"],
         )
     branch_checks = [item for item in verified_pre_tag if not item["reusable"]]
     publisher_checks = [item for item in verified_publication if item["reusable"]]
@@ -4361,8 +6013,8 @@ def verify(
                     "callee_sha": callee["sha"],
                     "environment": approval["environment"],
                     "runner_environment": repo_policy["publisher"]["runner_environment"],
-                    "actor_login": tagger_operator["login"],
-                    "actor_id": tagger_operator["id"],
+                    "actor_login": repo_policy["run_actor"]["login"],
+                    "actor_id": repo_policy["run_actor"]["id"],
                     "run_id": check_item["run_id"],
                     "run_attempt": check_item["run_attempt"],
                     "check_run_id": check_item["check_run_id"],
@@ -4423,8 +6075,29 @@ def verify(
         entry["repository"].casefold(): entry["receipt_digest"]
         for entry in approval["receipt_digests"]
     }
+    current_approval_digest = approval_digest(approval)
+    original_approval_digest_value = (
+        approval["original_approval_digest"]
+        if approval["resume"]
+        else current_approval_digest
+    )
+    if tag_evidence.get("present") is False:
+        tagger_identity = _selected_operator_tagger(operator, "operator")
+    else:
+        tagger_identity = {
+            "name": tag_evidence["tagger"]["name"],
+            "email": tag_evidence["tagger"]["email"],
+        }
+    run_actor_identity = {
+        "id": repo_policy["run_actor"]["id"],
+        "login": repo_policy["run_actor"]["login"],
+    }
+    publisher_identity = {
+        "id": repo_policy["publisher"]["id"],
+        "login": repo_policy["publisher"]["login"],
+    }
     evidence = {
-        "schema": SCHEMA,
+        "schema": DECISION_SCHEMA,
         "kind": "release_authority_decision",
         "phase": phase,
         "repository": repo,
@@ -4432,10 +6105,17 @@ def verify(
         "default_branch": repo_policy["default_branch"],
         "master_commit": approval["master_commit"],
         "commit": approval["commit"],
-        "tag": approval["tag"],
         "version": approval["version"],
         "profile": approval["profile"],
         "resume": approval["resume"],
+        "original_approval_digest": original_approval_digest_value,
+        "current_approval_digest": current_approval_digest,
+        "policy_digest": approval["policy_digest"],
+        "expires_at": approval["expires_at"],
+        "default_tip": approval["master_commit"],
+        "tagger": tagger_identity,
+        "run_actor": run_actor_identity,
+        "publisher": publisher_identity,
         "operator": {"login": operator["login"], "id": operator["id"], "role": operator["role"]},
         "approval": {
             "approval_id": approval["approval_id"],
@@ -4540,6 +6220,7 @@ def verify(
         "decided_at": current_time.strftime("%Y-%m-%dT%H:%M:%SZ"),
     }
     evidence["decision_digest"] = digest_json(evidence)
+    validate_decision(evidence, policy=policy, approval=approval)
     return evidence
 
 
@@ -4834,6 +6515,7 @@ def verify_branch_ci_checks(
         pre_tag_policy_checks,
         approval_checks,
         repo_policy["publisher"]["callee"],
+        run_actor=repo_policy["run_actor"],
     )
     branch_checks = [item for item in verified if not item["reusable"] and "branch" in item]
     if len(branch_checks) != len(pre_tag_policy_checks):
