@@ -31,6 +31,12 @@ A beta tag is exactly `beta-v0.0.N` and its manifest version is exactly `0.0.N-b
 aliases such as `v0.0.9-beta`, trailing spaces and mismatched patches are rejected. Ordering is numeric, so patch 10
 follows patch 9.
 
+`version_source.file` in both the release manifest and the authoritative inventory must be a raw non-empty portable
+relative path. It is checked before any path normalisation, so forward-slash separated segments must be non-empty and
+must not be `.` or `..`, and the raw string must have no leading slash, Windows drive prefix, backslash or control
+character. Ambiguous forms such as `./package.json`, `a//b`, `.` and `a/` are rejected in the validator, the canonical
+schemas and the shared readers rather than being normalised.
+
 The protocol gate reads the canonical version source (`package.json`, `Cargo.toml`, `VERSION` or an explicit
 `--manifest-file` and `--version-field`), rejects contradictory version sources, verifies the annotated tag object,
 its embedded tag name, the peeled commit, the default-branch ancestry and, for a new tag, the exact approved

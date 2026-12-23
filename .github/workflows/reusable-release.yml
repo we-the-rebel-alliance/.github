@@ -479,9 +479,22 @@ jobs:
           NAME_SCHEMA = {"type": "string", "pattern": _full_pattern(r"[A-Za-z0-9][A-Za-z0-9._+-]*")}
           TARGET_SCHEMA = {"type": "string", "pattern": _full_pattern(r"[A-Za-z0-9][A-Za-z0-9._+-]*")}
           ROLE_SCHEMA = _enum(FILE_ROLES)
+          # A raw portable relative path: no leading slash, Windows drive prefix, backslash or control character, and no empty,
+          # "." or ".." slash-separated segment. The pattern is checked as written rather than after any path normalisation.
+          VERSION_SOURCE_FILE_BODY = (
+              r"(?![A-Za-z]:)"
+              r"(?:(?!\.{1,2}(?:/|(?![\s\S])))[^/\\\x00-\x1f\x7f]+)"
+              r"(?:/(?:(?!\.{1,2}(?:/|(?![\s\S])))[^/\\\x00-\x1f\x7f]+))*"
+          )
+          VERSION_SOURCE_FILE_SCHEMA = {"type": "string", "pattern": _full_pattern(VERSION_SOURCE_FILE_BODY)}
           VERSION_SOURCE_SCHEMA = _object(
               {
-                  "file": _nonempty_string(),
+                  "file": VERSION_SOURCE_FILE_SCHEMA,
+          RELEASE_PROTOCOL_CHUNK_04
+      - name: Append shared release protocol gate part 5 of 29
+        run: |
+          set -euo pipefail
+          cat >> "$RUNNER_TEMP/release_protocol.py" <<'RELEASE_PROTOCOL_CHUNK_05'
                   "field": _nonempty_string(),
               },
               ["file", "field"],
@@ -501,11 +514,6 @@ jobs:
                   "reason": _nonempty_string(),
                   "expires": DATE_SCHEMA,
               },
-          RELEASE_PROTOCOL_CHUNK_04
-      - name: Append shared release protocol gate part 5 of 29
-        run: |
-          set -euo pipefail
-          cat >> "$RUNNER_TEMP/release_protocol.py" <<'RELEASE_PROTOCOL_CHUNK_05'
               ["id", "owner", "reason", "expires"],
           )
           SIGNING_SCHEMA = _object(
@@ -625,6 +633,11 @@ jobs:
                   "version": VERSION_SCHEMA,
                   "commit": HEX40_SCHEMA,
                   "profile": _enum(PROFILES),
+          RELEASE_PROTOCOL_CHUNK_05
+      - name: Append shared release protocol gate part 6 of 29
+        run: |
+          set -euo pipefail
+          cat >> "$RUNNER_TEMP/release_protocol.py" <<'RELEASE_PROTOCOL_CHUNK_06'
                   "channel": {"const": "beta"},
                   "workflow": WORKFLOW_SCHEMA,
                   "version_source": VERSION_SOURCE_SCHEMA,
@@ -636,11 +649,6 @@ jobs:
                   "files": _array(RELEASE_FILE_SCHEMA, 1),
                   "images": _array(IMAGE_SCHEMA),
                   "dependencies": _array(COMPONENT_SCHEMA),
-          RELEASE_PROTOCOL_CHUNK_05
-      - name: Append shared release protocol gate part 6 of 29
-        run: |
-          set -euo pipefail
-          cat >> "$RUNNER_TEMP/release_protocol.py" <<'RELEASE_PROTOCOL_CHUNK_06'
                   "sbom": {"type": ["object", "null"], "additionalProperties": False, "required": ["file", "bom_format", "spec_version", "components"], "properties": SBOM_SCHEMA["properties"]},
                   "pack_digest": {"type": ["string", "null"], "pattern": _full_pattern(r"[0-9a-f]{64}")},
               },
@@ -744,6 +752,11 @@ jobs:
               "additionalProperties": False,
               "required": ["schema", "repositories"],
               "properties": {
+          RELEASE_PROTOCOL_CHUNK_06
+      - name: Append shared release protocol gate part 7 of 29
+        run: |
+          set -euo pipefail
+          cat >> "$RUNNER_TEMP/release_protocol.py" <<'RELEASE_PROTOCOL_CHUNK_07'
                   "schema": {"const": "release-inventory.v1"},
                   "repositories": _array(INVENTORY_ENTRY_SCHEMA, 1),
               },
@@ -760,11 +773,6 @@ jobs:
 
           DEPENDENCY_SCHEMA = {
               "$schema": "https://json-schema.org/draft/2020-12/schema",
-          RELEASE_PROTOCOL_CHUNK_06
-      - name: Append shared release protocol gate part 7 of 29
-        run: |
-          set -euo pipefail
-          cat >> "$RUNNER_TEMP/release_protocol.py" <<'RELEASE_PROTOCOL_CHUNK_07'
               "$id": "https://github.com/we-the-rebel-alliance/.github/blob/master/scripts/release-contract/staged-dependency.schema.json",
               "title": "Staged dependency lock v1",
               "type": "object",
@@ -879,6 +887,11 @@ jobs:
                           "prerelease": {"const": True},
                           "latest": {"const": False},
                       },
+          RELEASE_PROTOCOL_CHUNK_07
+      - name: Append shared release protocol gate part 8 of 29
+        run: |
+          set -euo pipefail
+          cat >> "$RUNNER_TEMP/release_protocol.py" <<'RELEASE_PROTOCOL_CHUNK_08'
                       ["id", "tag", "draft", "prerelease", "latest"],
                   ),
                   "manifest_sha256": HEX64_SCHEMA,
@@ -890,11 +903,6 @@ jobs:
               },
           }
 
-          RELEASE_PROTOCOL_CHUNK_07
-      - name: Append shared release protocol gate part 8 of 29
-        run: |
-          set -euo pipefail
-          cat >> "$RUNNER_TEMP/release_protocol.py" <<'RELEASE_PROTOCOL_CHUNK_08'
           EVIDENCE_REF_SCHEMA = {"type": ["string", "null"], "pattern": _full_pattern(r"[0-9a-f]{64}")}
           LEDGER_EVIDENCE_SCHEMA = _object(
               {
@@ -1000,18 +1008,24 @@ jobs:
 
           def _require_relative_text(value: object, path: str) -> str:
               if not isinstance(value, str) or not value:
-                  raise Problem(f"{path}: expected a non-empty relative path")
-              if "\\" in value or "\x00" in value or value.startswith("/"):
-                  raise Problem(f"{path}: path must be relative and portable")
-              candidate = Path(value)
-              if candidate.is_absolute() or ".." in candidate.parts:
-                  raise Problem(f"{path}: path is outside the repository")
           RELEASE_PROTOCOL_CHUNK_08
       - name: Append shared release protocol gate part 9 of 29
         run: |
           set -euo pipefail
           cat >> "$RUNNER_TEMP/release_protocol.py" <<'RELEASE_PROTOCOL_CHUNK_09'
-              if any(part in ("", ".") for part in candidate.parts):
+                  raise Problem(f"{path}: expected a non-empty relative path")
+              if (
+                  "\\" in value
+                  or "\x00" in value
+                  or value.startswith("/")
+                  or re.match(r"[A-Za-z]:", value) is not None
+                  or re.search(r"[\x00-\x1f\x7f]", value) is not None
+              ):
+                  raise Problem(f"{path}: path must be relative and portable")
+              parts = value.split("/")
+              if ".." in parts:
+                  raise Problem(f"{path}: path is outside the repository")
+              if any(part in ("", ".") for part in parts):
                   raise Problem(f"{path}: path is not normalized")
               return value
 
@@ -1094,6 +1108,11 @@ jobs:
 
           def validate_tag_and_version(tag: str, version: str) -> int:
               """The tag and the manifest version name the same beta patch."""
+          RELEASE_PROTOCOL_CHUNK_09
+      - name: Append shared release protocol gate part 10 of 29
+        run: |
+          set -euo pipefail
+          cat >> "$RUNNER_TEMP/release_protocol.py" <<'RELEASE_PROTOCOL_CHUNK_10'
               tag_patch = beta_patch(tag)
               version_patch_value = version_patch(version)
               if tag_patch != version_patch_value:
@@ -1108,11 +1127,6 @@ jobs:
 
 
           def validate_next_patch(tag: str, tags: list[str]) -> int:
-          RELEASE_PROTOCOL_CHUNK_09
-      - name: Append shared release protocol gate part 10 of 29
-        run: |
-          set -euo pipefail
-          cat >> "$RUNNER_TEMP/release_protocol.py" <<'RELEASE_PROTOCOL_CHUNK_10'
               """The next release is beta-v0.0.0 first, then exactly one patch above every earlier beta tag.
 
               Ordering is numeric, not lexical, so patch 10 follows 9. Any malformed beta tag is rejected rather than ignored.
@@ -1193,6 +1207,11 @@ jobs:
                   try:
                       document = json.loads(text)
                   except json.JSONDecodeError as error:
+          RELEASE_PROTOCOL_CHUNK_10
+      - name: Append shared release protocol gate part 11 of 29
+        run: |
+          set -euo pipefail
+          cat >> "$RUNNER_TEMP/release_protocol.py" <<'RELEASE_PROTOCOL_CHUNK_11'
                       raise Problem(f"{path.name} is not valid JSON: {error}") from error
                   if not isinstance(document, dict):
                       raise Problem(f"{path.name} is not a JSON object")
@@ -1202,11 +1221,6 @@ jobs:
                   return value
               if path.name == "Cargo.toml" or path.suffix == ".toml":
                   if field:
-          RELEASE_PROTOCOL_CHUNK_10
-      - name: Append shared release protocol gate part 11 of 29
-        run: |
-          set -euo pipefail
-          cat >> "$RUNNER_TEMP/release_protocol.py" <<'RELEASE_PROTOCOL_CHUNK_11'
                       parts = field.split(".")
                       if len(parts) == 2:
                           value = _toml_table_value(text, parts[0], parts[1], path.name)
@@ -1286,6 +1300,11 @@ jobs:
 
 
           def check_ancestor(repo: Path, commit: str, default_branch: str, exact_tip: bool = False) -> None:
+          RELEASE_PROTOCOL_CHUNK_11
+      - name: Append shared release protocol gate part 12 of 29
+        run: |
+          set -euo pipefail
+          cat >> "$RUNNER_TEMP/release_protocol.py" <<'RELEASE_PROTOCOL_CHUNK_12'
               if not isinstance(default_branch, str) or not re.fullmatch(r"[A-Za-z0-9._/-]+", default_branch) or ".." in default_branch:
                   raise Problem(f"default branch {default_branch!r} is not a safe branch name")
               result = subprocess.run(
@@ -1294,11 +1313,6 @@ jobs:
                   text=True,
               )
               if result.returncode != 0:
-          RELEASE_PROTOCOL_CHUNK_11
-      - name: Append shared release protocol gate part 12 of 29
-        run: |
-          set -euo pipefail
-          cat >> "$RUNNER_TEMP/release_protocol.py" <<'RELEASE_PROTOCOL_CHUNK_12'
                   raise Problem(f"commit {commit} is not an ancestor of origin/{default_branch}")
               if exact_tip:
                   tip = git(repo, "rev-parse", f"origin/{default_branch}")
@@ -1366,17 +1380,17 @@ jobs:
                           raise Problem(f"expected_dependencies[{index}]: expected an object")
                       name = dependency.get("name")
                       version_value = dependency.get("version")
+          RELEASE_PROTOCOL_CHUNK_12
+      - name: Append shared release protocol gate part 13 of 29
+        run: |
+          set -euo pipefail
+          cat >> "$RUNNER_TEMP/release_protocol.py" <<'RELEASE_PROTOCOL_CHUNK_13'
                       if not isinstance(name, str) or not name or not isinstance(version_value, str) or not version_value:
                           raise Problem(f"expected_dependencies[{index}]: expected non-empty name and version")
                       expected.add((name, version_value))
                   missing = sorted(expected - observed)
                   extra = sorted(observed - expected)
                   if missing:
-          RELEASE_PROTOCOL_CHUNK_12
-      - name: Append shared release protocol gate part 13 of 29
-        run: |
-          set -euo pipefail
-          cat >> "$RUNNER_TEMP/release_protocol.py" <<'RELEASE_PROTOCOL_CHUNK_13'
                       raise Problem(f"cyclonedx.components: missing shipped dependencies {missing!r}")
                   if extra:
                       raise Problem(f"cyclonedx.components: unexpected components {extra!r}")
@@ -1450,17 +1464,17 @@ jobs:
               files_by_name: dict[str, dict] = {}
               for index, entry in enumerate(manifest["files"]):
                   name = _require_safe_name(entry["name"], f"$.files[{index}].name")
+          RELEASE_PROTOCOL_CHUNK_13
+      - name: Append shared release protocol gate part 14 of 29
+        run: |
+          set -euo pipefail
+          cat >> "$RUNNER_TEMP/release_protocol.py" <<'RELEASE_PROTOCOL_CHUNK_14'
                   if name in FORBIDDEN_RELEASE_NAMES:
                       raise Problem(f"$.files[{index}].name: {name!r} is written by the seal, not included in release.json")
                   if name in seen_names:
                       raise Problem(f"$.files[{index}].name: duplicate file name {name!r}")
                   seen_names.add(name)
                   target = _require_target(entry["target"], f"$.files[{index}].target")
-          RELEASE_PROTOCOL_CHUNK_13
-      - name: Append shared release protocol gate part 14 of 29
-        run: |
-          set -euo pipefail
-          cat >> "$RUNNER_TEMP/release_protocol.py" <<'RELEASE_PROTOCOL_CHUNK_14'
                   if target not in seen_roles:
                       raise Problem(f"$.files[{index}].target: {target!r} is not declared in targets")
                   if entry["role"] == "conformance" and name != "conformance.json":
@@ -1517,6 +1531,11 @@ jobs:
               for category in dict.fromkeys(required_categories):
                   if category not in seen_check_categories:
                       raise Problem(
+          RELEASE_PROTOCOL_CHUNK_14
+      - name: Append shared release protocol gate part 15 of 29
+        run: |
+          set -euo pipefail
+          cat >> "$RUNNER_TEMP/release_protocol.py" <<'RELEASE_PROTOCOL_CHUNK_15'
                           f"profile {profile!r} requires independent successful check evidence for category {category!r}"
                       )
 
@@ -1525,11 +1544,6 @@ jobs:
                   target = _require_target(image["target"], f"$.images[{index}].target")
                   if target not in seen_roles:
                       raise Problem(f"$.images[{index}].target: {target!r} is not declared in targets")
-          RELEASE_PROTOCOL_CHUNK_14
-      - name: Append shared release protocol gate part 15 of 29
-        run: |
-          set -euo pipefail
-          cat >> "$RUNNER_TEMP/release_protocol.py" <<'RELEASE_PROTOCOL_CHUNK_15'
                   if GHCR_NAME.fullmatch(image["name"]) is None:
                       raise Problem(f"$.images[{index}].name: expected a lowercase ghcr.io image name")
                   if IMAGE_DIGEST.fullmatch(image["digest"]) is None:
@@ -1586,6 +1600,11 @@ jobs:
                       raise Problem("release version_source contradicts the authoritative inventory version source")
                   approved_outputs = {output["name"]: output for output in entry["outputs"]}
                   observed_outputs = {
+          RELEASE_PROTOCOL_CHUNK_15
+      - name: Append shared release protocol gate part 16 of 29
+        run: |
+          set -euo pipefail
+          cat >> "$RUNNER_TEMP/release_protocol.py" <<'RELEASE_PROTOCOL_CHUNK_16'
                       entry["name"]: {"name": entry["name"], "role": entry["role"], "target": entry["target"]}
                       for entry in manifest["files"]
                   }
@@ -1594,11 +1613,6 @@ jobs:
                   if missing_outputs:
                       raise Problem(f"inventory requires the file {missing_outputs[0]!r}")
                   if extra_outputs:
-          RELEASE_PROTOCOL_CHUNK_15
-      - name: Append shared release protocol gate part 16 of 29
-        run: |
-          set -euo pipefail
-          cat >> "$RUNNER_TEMP/release_protocol.py" <<'RELEASE_PROTOCOL_CHUNK_16'
                       raise Problem(f"release contains undeclared file {extra_outputs[0]!r} not in inventory")
                   for name in sorted(set(approved_outputs) & set(observed_outputs)):
                       if observed_outputs[name]["role"] != approved_outputs[name]["role"]:
@@ -1666,6 +1680,11 @@ jobs:
                       raise Problem(f"{path}.owner: expected a non-empty owner")
                   disposition = entry["disposition"]
                   releasing = disposition == "releasing"
+          RELEASE_PROTOCOL_CHUNK_16
+      - name: Append shared release protocol gate part 17 of 29
+        run: |
+          set -euo pipefail
+          cat >> "$RUNNER_TEMP/release_protocol.py" <<'RELEASE_PROTOCOL_CHUNK_17'
                   if releasing:
                       if entry["profile"] is None:
                           raise Problem(f"{path}.profile: a releasing repository requires a profile")
@@ -1674,11 +1693,6 @@ jobs:
                           raise Problem(
                               f"{path}.profile: {repository!r} requires the {special['profile']!r} profile"
                           )
-          RELEASE_PROTOCOL_CHUNK_16
-      - name: Append shared release protocol gate part 17 of 29
-        run: |
-          set -euo pipefail
-          cat >> "$RUNNER_TEMP/release_protocol.py" <<'RELEASE_PROTOCOL_CHUNK_17'
                       if entry["version_source"] is None:
                           raise Problem(f"{path}.version_source: a releasing repository requires a canonical version source")
                       source = entry["version_source"]
@@ -1733,6 +1747,11 @@ jobs:
                               if category not in known_categories:
                                   raise Problem(
                                       f"{path}.required_checks: {repository!r} requires the {category!r} check"
+          RELEASE_PROTOCOL_CHUNK_17
+      - name: Append shared release protocol gate part 18 of 29
+        run: |
+          set -euo pipefail
+          cat >> "$RUNNER_TEMP/release_protocol.py" <<'RELEASE_PROTOCOL_CHUNK_18'
                                   )
                       if not entry["trusted_issuers"]:
                           raise Problem(f"{path}.trusted_issuers: a releasing repository requires trusted issuers")
@@ -1740,11 +1759,6 @@ jobs:
                           raise Problem(f"{path}.trusted_issuers: duplicate issuer")
                       for check in entry["required_checks"]:
                           if check["issuer"] not in entry["trusted_issuers"]:
-          RELEASE_PROTOCOL_CHUNK_17
-      - name: Append shared release protocol gate part 18 of 29
-        run: |
-          set -euo pipefail
-          cat >> "$RUNNER_TEMP/release_protocol.py" <<'RELEASE_PROTOCOL_CHUNK_18'
                               raise Problem(f"{path}.required_checks: issuer {check['issuer']!r} is not trusted")
                       seen_images_entry: set[tuple[str, str]] = set()
                       for image_index, image in enumerate(entry["required_images"]):
@@ -1804,6 +1818,11 @@ jobs:
 
           def bundle_digest(files: list[dict]) -> str:
               """SHA-256 over the canonical sorted list of all final file names, byte lengths and digests."""
+          RELEASE_PROTOCOL_CHUNK_18
+      - name: Append shared release protocol gate part 19 of 29
+        run: |
+          set -euo pipefail
+          cat >> "$RUNNER_TEMP/release_protocol.py" <<'RELEASE_PROTOCOL_CHUNK_19'
               canonical = canonical_bundle_list(files)
               encoded = json.dumps(canonical, separators=(",", ":"), sort_keys=True, ensure_ascii=True).encode("utf-8")
               return hashlib.sha256(encoded).hexdigest()
@@ -1813,11 +1832,6 @@ jobs:
               """The exact canonical UTF-8 bytes of release.json, including its final newline.
 
               Keys are sorted, separators are compact and non-ASCII characters are escaped. A seal must write these exact bytes
-          RELEASE_PROTOCOL_CHUNK_18
-      - name: Append shared release protocol gate part 19 of 29
-        run: |
-          set -euo pipefail
-          cat >> "$RUNNER_TEMP/release_protocol.py" <<'RELEASE_PROTOCOL_CHUNK_19'
               and the bundle must bind both their SHA-256 and their byte count.
               """
               if not isinstance(manifest, dict):
@@ -1888,6 +1902,11 @@ jobs:
               signing = document["signing"]
               signature = signing["signature"]
               if signing["disposition"] == "signed":
+          RELEASE_PROTOCOL_CHUNK_19
+      - name: Append shared release protocol gate part 20 of 29
+        run: |
+          set -euo pipefail
+          cat >> "$RUNNER_TEMP/release_protocol.py" <<'RELEASE_PROTOCOL_CHUNK_20'
                   if signature != "SHA256SUMS.minisig" or "SHA256SUMS.minisig" not in by_name:
                       raise Problem("$.signing: signed bundle requires SHA256SUMS.minisig")
                   if signing["exception"] is not None:
@@ -1895,11 +1914,6 @@ jobs:
               else:
                   if signature is not None:
                       raise Problem("$.signing.signature: an excepted bundle must not carry a signature file")
-          RELEASE_PROTOCOL_CHUNK_19
-      - name: Append shared release protocol gate part 20 of 29
-        run: |
-          set -euo pipefail
-          cat >> "$RUNNER_TEMP/release_protocol.py" <<'RELEASE_PROTOCOL_CHUNK_20'
                   if "SHA256SUMS.minisig" in by_name:
                       raise Problem("$.files: an excepted bundle must not carry SHA256SUMS.minisig")
                   _check_exception(signing["exception"], "$.signing.exception", date)
@@ -1964,6 +1978,11 @@ jobs:
                   if document["bundle_digest"] != bundle_document["bundle_digest"]:
                       raise Problem("$.bundle_digest: receipt does not match the sealed bundle digest")
                   expected_assets = {
+          RELEASE_PROTOCOL_CHUNK_20
+      - name: Append shared release protocol gate part 21 of 29
+        run: |
+          set -euo pipefail
+          cat >> "$RUNNER_TEMP/release_protocol.py" <<'RELEASE_PROTOCOL_CHUNK_21'
                       (entry["name"], entry["bytes"], entry["sha256"]) for entry in bundle_document["files"]
                   }
                   observed_assets = {
@@ -1973,11 +1992,6 @@ jobs:
                       raise Problem("$.assets: receipt assets do not match the sealed bundle")
                   if document["state"] == "verified":
                       signature = bundle_document["signing"]["signature"]
-          RELEASE_PROTOCOL_CHUNK_20
-      - name: Append shared release protocol gate part 21 of 29
-        run: |
-          set -euo pipefail
-          cat >> "$RUNNER_TEMP/release_protocol.py" <<'RELEASE_PROTOCOL_CHUNK_21'
                       if signature is not None and signature not in by_name:
                           raise Problem("$.assets: verified receipt is missing the detached signature")
               return document
@@ -2034,6 +2048,11 @@ jobs:
                   expected = {(asset["name"], asset["bytes"], asset["sha256"]) for asset in dependency["assets"]}
                   observed = {(asset["name"], asset["bytes"], asset["sha256"]) for asset in receipt["assets"]}
                   if expected != observed:
+          RELEASE_PROTOCOL_CHUNK_21
+      - name: Append shared release protocol gate part 22 of 29
+        run: |
+          set -euo pipefail
+          cat >> "$RUNNER_TEMP/release_protocol.py" <<'RELEASE_PROTOCOL_CHUNK_22'
                       raise Problem(f"receipt for dependency {repository!r} has mismatched assets")
 
 
@@ -2046,11 +2065,6 @@ jobs:
                   raise Problem("$.entries: duplicate patch number")
               for index, patch in enumerate(patches):
                   if patch != index:
-          RELEASE_PROTOCOL_CHUNK_21
-      - name: Append shared release protocol gate part 22 of 29
-        run: |
-          set -euo pipefail
-          cat >> "$RUNNER_TEMP/release_protocol.py" <<'RELEASE_PROTOCOL_CHUNK_22'
                       raise Problem(f"$.entries: skipped beta patch {index}")
               seen_tags: set[str] = set()
               seen_bundle_digests: set[str] = set()
@@ -2103,17 +2117,17 @@ jobs:
                   if state == "published" and (publication_ref is not None or verification_ref is not None):
                       raise Problem(f"{path}.evidence: published state cannot carry publication receipt or verification evidence before verification")
                   if state == "verified" and (publication_ref is None or verification_ref is None):
+          RELEASE_PROTOCOL_CHUNK_22
+      - name: Append shared release protocol gate part 23 of 29
+        run: |
+          set -euo pipefail
+          cat >> "$RUNNER_TEMP/release_protocol.py" <<'RELEASE_PROTOCOL_CHUNK_23'
                       raise Problem(f"{path}.evidence: verified state requires publication receipt and verification evidence")
                   if state == "quarantined" and (publication_ref is None) != (verification_ref is None):
                       raise Problem(f"{path}.evidence: quarantined state requires both publication receipt and verification evidence, or neither")
                   if state == "abandoned" and (publication_ref is not None or verification_ref is not None):
                       raise Problem(f"{path}.evidence: abandoned state cannot carry publication or verification evidence")
               if len(unresolved_indexes) > 1:
-          RELEASE_PROTOCOL_CHUNK_22
-      - name: Append shared release protocol gate part 23 of 29
-        run: |
-          set -euo pipefail
-          cat >> "$RUNNER_TEMP/release_protocol.py" <<'RELEASE_PROTOCOL_CHUNK_23'
                   raise Problem("$.entries: more than one unresolved tag")
               if unresolved_indexes and unresolved_indexes[0] != len(entries) - 1:
                   raise Problem(f"$.entries[{unresolved_indexes[0]}].state: unresolved tag must be the last ledger entry")
@@ -2178,6 +2192,11 @@ jobs:
                   if entry is None:
                       raise Problem(f"remote beta ref {name!r} is unrecorded in the ledger")
                   if ref["object_id"] != entry["tag_object"]:
+          RELEASE_PROTOCOL_CHUNK_23
+      - name: Append shared release protocol gate part 24 of 29
+        run: |
+          set -euo pipefail
+          cat >> "$RUNNER_TEMP/release_protocol.py" <<'RELEASE_PROTOCOL_CHUNK_24'
                       raise Problem(f"remote beta tag {name!r} moved: tag object differs from the ledger")
                   if ref["peeled_commit"] != entry["commit"]:
                       raise Problem(f"remote beta tag {name!r} moved: peeled commit differs from the ledger")
@@ -2189,11 +2208,6 @@ jobs:
 
           def validate_ledger_transition(previous: object, current: object) -> dict:
               """The ledger is append-only: earlier entries and discarded attempts stay immutable."""
-          RELEASE_PROTOCOL_CHUNK_23
-      - name: Append shared release protocol gate part 24 of 29
-        run: |
-          set -euo pipefail
-          cat >> "$RUNNER_TEMP/release_protocol.py" <<'RELEASE_PROTOCOL_CHUNK_24'
               before = validate_ledger(previous)
               after = validate_ledger(current)
               if before["repository"] != after["repository"]:
@@ -2246,17 +2260,17 @@ jobs:
                   if old["release_id"] is not None and new["release_id"] != old["release_id"]:
                       raise Problem(f"$.entries[{index}].release_id: immutable release id changed")
                   if old["release_id"] is None and new["release_id"] is not None and new["state"] not in ("published", "verified", "quarantined"):
+          RELEASE_PROTOCOL_CHUNK_24
+      - name: Append shared release protocol gate part 25 of 29
+        run: |
+          set -euo pipefail
+          cat >> "$RUNNER_TEMP/release_protocol.py" <<'RELEASE_PROTOCOL_CHUNK_25'
                       raise Problem(f"$.entries[{index}].release_id: cannot be set before publication")
                   if old["state"] in ("tagged", "staged") and new["state"] == "quarantined":
                       if new["release_id"] is None:
                           raise Problem(f"$.entries[{index}].release_id: prepublication quarantine requires an observed draft release_id")
                   if new["state"] in ("quarantined", "abandoned") and new["evidence"] != old["evidence"]:
                       raise Problem(f"$.entries[{index}]: {new['state']} transition must preserve evidence and cannot add or change it")
-          RELEASE_PROTOCOL_CHUNK_24
-      - name: Append shared release protocol gate part 25 of 29
-        run: |
-          set -euo pipefail
-          cat >> "$RUNNER_TEMP/release_protocol.py" <<'RELEASE_PROTOCOL_CHUNK_25'
                   for field in ("publication_receipt_digest", "verification_digest"):
                       old_ref = old["evidence"][field]
                       new_ref = new["evidence"][field]
@@ -2317,6 +2331,11 @@ jobs:
               if existing is not None:
                   if existing["state"] not in ("tagged", "staged"):
                       raise Problem(
+          RELEASE_PROTOCOL_CHUNK_25
+      - name: Append shared release protocol gate part 26 of 29
+        run: |
+          set -euo pipefail
+          cat >> "$RUNNER_TEMP/release_protocol.py" <<'RELEASE_PROTOCOL_CHUNK_26'
                           f"tag {tag!r} reuses spent patch {patch}; state {existing['state']!r} is already resolved and a new patch is required"
                       )
                   if existing["commit"] != commit or existing["commit"] != approved_commit:
@@ -2325,11 +2344,6 @@ jobs:
                       raise Problem(f"resume of {tag!r} found a moved tag object")
                   if existing["patch"] != patch:
                       raise Problem(f"resume of {tag!r} has a mismatched patch")
-          RELEASE_PROTOCOL_CHUNK_25
-      - name: Append shared release protocol gate part 26 of 29
-        run: |
-          set -euo pipefail
-          cat >> "$RUNNER_TEMP/release_protocol.py" <<'RELEASE_PROTOCOL_CHUNK_26'
                   if existing["bundle_digest"] != seal_digest:
                       raise Problem(f"seal for tag {tag!r} does not match the approved ledger bundle_digest")
                   return {
@@ -2404,6 +2418,11 @@ jobs:
                   (entry["name"], entry["bytes"], entry["sha256"]) for entry in manifest["files"]
               }
               if bundle_payloads != manifest_files:
+          RELEASE_PROTOCOL_CHUNK_26
+      - name: Append shared release protocol gate part 27 of 29
+        run: |
+          set -euo pipefail
+          cat >> "$RUNNER_TEMP/release_protocol.py" <<'RELEASE_PROTOCOL_CHUNK_27'
                   raise Problem("$.files: release manifest file list does not match the sealed payload files")
               expected_disposition = "signed" if manifest["signing"]["disposition"] == "minisign" else "exception"
               if sealed["signing"]["disposition"] != expected_disposition:
@@ -2416,11 +2435,6 @@ jobs:
 
 
           def publication_gates() -> dict:
-          RELEASE_PROTOCOL_CHUNK_26
-      - name: Append shared release protocol gate part 27 of 29
-        run: |
-          set -euo pipefail
-          cat >> "$RUNNER_TEMP/release_protocol.py" <<'RELEASE_PROTOCOL_CHUNK_27'
               return {key: dict(value) for key, value in GATE_IMPLEMENTATION.items()}
 
 
@@ -2497,6 +2511,11 @@ jobs:
               version_field = getattr(args, "version_field", "")
               version = manifest_version(repo, args.manifest_file, version_field)
               validate_tag_and_version(args.tag, version)
+          RELEASE_PROTOCOL_CHUNK_27
+      - name: Append shared release protocol gate part 28 of 29
+        run: |
+          set -euo pipefail
+          cat >> "$RUNNER_TEMP/release_protocol.py" <<'RELEASE_PROTOCOL_CHUNK_28'
               validate_next_patch(args.tag, tags)
               resume = bool(getattr(args, "resume", False))
               check_ancestor(repo, commit, args.default_branch, exact_tip=not resume)
@@ -2510,11 +2529,6 @@ jobs:
                   if resume:
                       entry = next((item for item in ledger["entries"] if item["tag"] == args.tag), None)
                       if entry is None:
-          RELEASE_PROTOCOL_CHUNK_27
-      - name: Append shared release protocol gate part 28 of 29
-        run: |
-          set -euo pipefail
-          cat >> "$RUNNER_TEMP/release_protocol.py" <<'RELEASE_PROTOCOL_CHUNK_28'
                           raise Problem(f"resume tag {args.tag!r} is absent from the durable ledger")
                       if entry["state"] not in ("tagged", "staged"):
                           raise Problem(f"resume tag {args.tag!r} is already resolved in state {entry['state']!r}")
@@ -2568,6 +2582,11 @@ jobs:
               validate_parser.add_argument("entity", choices=("release", "profile", "inventory", "staged-dependency", "bundle", "receipt", "ledger"))
               validate_parser.add_argument("file", help="JSON document")
               validate_parser.add_argument("--inventory", default="", help="authoritative inventory JSON for a release")
+          RELEASE_PROTOCOL_CHUNK_28
+      - name: Append shared release protocol gate part 29 of 29
+        run: |
+          set -euo pipefail
+          cat >> "$RUNNER_TEMP/release_protocol.py" <<'RELEASE_PROTOCOL_CHUNK_29'
               validate_parser.add_argument("--bundle", default="", help="sealed bundle JSON for a receipt")
               validate_parser.add_argument("--as-of", default=None, help="date for exception expiry, YYYY-MM-DD")
 
@@ -2579,11 +2598,6 @@ jobs:
               plan_parser.add_argument("--ledger", required=True)
               plan_parser.add_argument("--remote-refs", required=True)
               plan_parser.add_argument("--tag", required=True)
-          RELEASE_PROTOCOL_CHUNK_28
-      - name: Append shared release protocol gate part 29 of 29
-        run: |
-          set -euo pipefail
-          cat >> "$RUNNER_TEMP/release_protocol.py" <<'RELEASE_PROTOCOL_CHUNK_29'
               plan_parser.add_argument("--version", required=True)
               plan_parser.add_argument("--commit", required=True)
               plan_parser.add_argument("--approved-commit", required=True)

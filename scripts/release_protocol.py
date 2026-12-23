@@ -384,9 +384,17 @@ TIMESTAMP_SCHEMA = {"type": "string", "pattern": _full_pattern(r"[0-9]{4}-[0-9]{
 NAME_SCHEMA = {"type": "string", "pattern": _full_pattern(r"[A-Za-z0-9][A-Za-z0-9._+-]*")}
 TARGET_SCHEMA = {"type": "string", "pattern": _full_pattern(r"[A-Za-z0-9][A-Za-z0-9._+-]*")}
 ROLE_SCHEMA = _enum(FILE_ROLES)
+# A raw portable relative path: no leading slash, Windows drive prefix, backslash or control character, and no empty,
+# "." or ".." slash-separated segment. The pattern is checked as written rather than after any path normalisation.
+VERSION_SOURCE_FILE_BODY = (
+    r"(?![A-Za-z]:)"
+    r"(?:(?!\.{1,2}(?:/|(?![\s\S])))[^/\\\x00-\x1f\x7f]+)"
+    r"(?:/(?:(?!\.{1,2}(?:/|(?![\s\S])))[^/\\\x00-\x1f\x7f]+))*"
+)
+VERSION_SOURCE_FILE_SCHEMA = {"type": "string", "pattern": _full_pattern(VERSION_SOURCE_FILE_BODY)}
 VERSION_SOURCE_SCHEMA = _object(
     {
-        "file": _nonempty_string(),
+        "file": VERSION_SOURCE_FILE_SCHEMA,
         "field": _nonempty_string(),
     },
     ["file", "field"],
@@ -886,12 +894,18 @@ def _require_target(value: object, path: str) -> str:
 def _require_relative_text(value: object, path: str) -> str:
     if not isinstance(value, str) or not value:
         raise Problem(f"{path}: expected a non-empty relative path")
-    if "\\" in value or "\x00" in value or value.startswith("/"):
+    if (
+        "\\" in value
+        or "\x00" in value
+        or value.startswith("/")
+        or re.match(r"[A-Za-z]:", value) is not None
+        or re.search(r"[\x00-\x1f\x7f]", value) is not None
+    ):
         raise Problem(f"{path}: path must be relative and portable")
-    candidate = Path(value)
-    if candidate.is_absolute() or ".." in candidate.parts:
+    parts = value.split("/")
+    if ".." in parts:
         raise Problem(f"{path}: path is outside the repository")
-    if any(part in ("", ".") for part in candidate.parts):
+    if any(part in ("", ".") for part in parts):
         raise Problem(f"{path}: path is not normalized")
     return value
 
