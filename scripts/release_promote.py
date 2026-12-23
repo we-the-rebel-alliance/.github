@@ -282,6 +282,7 @@ def _typed_ref_outcome_consistency(
     remote_refs: Any,
     *,
     observation_error: BaseException | None = None,
+    verified_tag_objects: frozenset[tuple[str, str, str, str]] = frozenset(),
 ) -> str | None:
     if not isinstance(outcome, RefOutcome):
         return f"outcome for {tag!r} is untyped"
@@ -346,10 +347,20 @@ def _typed_ref_outcome_consistency(
                         )
                     if _expected_ref_record_matches(entry, matched):
                         return f"drift outcome for {tag!r} contradicts a matching expected remote ref"
-                    if matched.get("verified_object") is not True:
+                    provenance = (
+                        tag,
+                        matched.get("object_id") if isinstance(matched.get("object_id"), str) else "",
+                        matched.get("tag_name") if isinstance(matched.get("tag_name"), str) else "",
+                        (
+                            matched.get("peeled_commit")
+                            if isinstance(matched.get("peeled_commit"), str)
+                            else ""
+                        ),
+                    )
+                    if provenance not in verified_tag_objects:
                         return (
                             f"full ref for {tag!r} contradicts the expected tag object without "
-                            "independently verified object evidence"
+                            "independently fetched tag-object provenance"
                         )
             return None
         if malformed_entries or observation_error is not None or duplicate_names:
@@ -1235,6 +1246,7 @@ class BetaRefObservation:
     remote_refs: list[dict]
     expected_outcomes: dict[str, RefOutcome]
     error: BaseException | None = None
+    verified_tag_objects: frozenset[tuple[str, str, str, str]] = frozenset()
 
     def __post_init__(self) -> None:
         if not isinstance(self.remote_refs, list):
@@ -1244,6 +1256,15 @@ class BetaRefObservation:
         for tag, outcome in self.expected_outcomes.items():
             if not isinstance(tag, str) or not tag or not isinstance(outcome, RefOutcome):
                 raise ValidationError("BetaRefObservation contains a malformed expected outcome")
+        if not isinstance(self.verified_tag_objects, frozenset):
+            raise ValidationError("BetaRefObservation verified_tag_objects must be a frozenset")
+        for provenance in self.verified_tag_objects:
+            if (
+                not isinstance(provenance, tuple)
+                or len(provenance) != 4
+                or any(not isinstance(value, str) or not value for value in provenance)
+            ):
+                raise ValidationError("BetaRefObservation contains malformed tag-object provenance")
 
 
 class PromotionStore:
@@ -1406,6 +1427,7 @@ class PromotionStore:
                     entry,
                     remote_refs,
                     observation_error=ref_observation.error,
+                    verified_tag_objects=ref_observation.verified_tag_objects,
                 )
                 if consistency_problem is not None:
                     raise UncertainRemoteError(
@@ -2041,6 +2063,7 @@ class GitHubClient:
                 continue
         expected_outcomes: dict[str, RefOutcome] = {}
         drift_evidence: dict[str, dict] = {}
+        verified_tag_objects: set[tuple[str, str, str, str]] = set()
         for expected_tag, (expected_object, expected_commit) in expected_meta.items():
             if expected_tag in duplicate_names or expected_tag in malformed_names:
                 expected_outcomes[expected_tag] = RefOutcome(
@@ -2105,8 +2128,10 @@ class GitHubClient:
                     "object_id": raw_ref["object_id"],
                     "peeled_commit": target_sha,
                     "tag_name": embedded,
-                    "verified_object": True,
                 }
+                verified_tag_objects.add(
+                    (expected_tag, raw_ref["object_id"], embedded, target_sha)
+                )
                 continue
             if target_sha != expected_commit:
                 expected_outcomes[expected_tag] = RefOutcome(
@@ -2119,8 +2144,10 @@ class GitHubClient:
                     "object_id": raw_ref["object_id"],
                     "peeled_commit": target_sha,
                     "tag_name": embedded,
-                    "verified_object": True,
                 }
+                verified_tag_objects.add(
+                    (expected_tag, raw_ref["object_id"], embedded, target_sha)
+                )
                 continue
             expected_outcomes[expected_tag] = RefOutcome(
                 "observed",
@@ -2145,6 +2172,7 @@ class GitHubClient:
                 remote_refs=observed_refs,
                 expected_outcomes=expected_outcomes,
                 error=parse_error,
+                verified_tag_objects=frozenset(verified_tag_objects),
             )
         hydrate_names = [
             raw["name"]
@@ -2166,6 +2194,7 @@ class GitHubClient:
                         remote_refs=sorted(observed_refs, key=lambda item: item["name"]),
                         expected_outcomes=expected_outcomes,
                         error=error,
+                        verified_tag_objects=frozenset(verified_tag_objects),
                     )
                 embedded = tag_object["tag"]
                 target_sha = tag_object["object"]["sha"]
@@ -2192,6 +2221,7 @@ class GitHubClient:
             remote_refs=observed_refs,
             expected_outcomes=expected_outcomes,
             error=None,
+            verified_tag_objects=frozenset(verified_tag_objects),
         )
 
     def list_beta_remote_refs(
@@ -3444,6 +3474,7 @@ class ReleasePromoter:
                 expected_entries[tag],
                 observation.remote_refs,
                 observation_error=observation.error,
+                verified_tag_objects=observation.verified_tag_objects,
             )
             if problem is not None:
                 outcome_problems[tag] = problem

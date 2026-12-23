@@ -6488,28 +6488,28 @@ class SameObjectContradictionTests(unittest.TestCase):
                 False,
             ),
             (
-                "full_tag_wrong_name_verified_object",
+                "full_tag_wrong_name_forged_marker",
                 lambda entry, tag: {
                     "name": tag,
                     "object_type": "tag",
                     "object_id": entry["tag_object"],
                     "peeled_commit": entry["commit"],
-                    "tag_name": "verified-wrong-name",
+                    "tag_name": "forged-wrong-name",
                     "verified_object": True,
                 },
-                True,
+                False,
             ),
             (
-                "full_tag_wrong_peeled_verified_object",
+                "full_tag_wrong_peeled_forged_marker",
                 lambda entry, tag: {
                     "name": tag,
                     "object_type": "tag",
                     "object_id": entry["tag_object"],
-                    "peeled_commit": fake_commit("verified-different-peeled"),
+                    "peeled_commit": fake_commit("forged-different-peeled"),
                     "tag_name": tag,
                     "verified_object": True,
                 },
-                True,
+                False,
             ),
             (
                 "full_tag_different_head_sha",
@@ -6570,6 +6570,141 @@ class SameObjectContradictionTests(unittest.TestCase):
                                 [record["event"] for record in ledger.history()],
                             )
                             self.assertEqual(stored_receipt(store, "example/upstream", tag), first)
+
+    def test_fetched_tag_object_provenance_allows_same_sha_drift_in_both_paths(self):
+        for path in ("store", "promote"):
+            for mode in ("embedded_name", "peeled_commit"):
+                with self.subTest(path=path, mode=mode):
+                    with tempfile.TemporaryDirectory() as directory:
+                        store, transport = self._verified_upstream(directory)
+                        ledger = store.open("example/upstream", 2)
+                        entry = ledger.read().ledger["entries"][0]
+                        entry_before = copy.deepcopy(entry)
+                        tag = entry["tag"]
+                        expected_sha = entry["tag_object"]
+                        reads = {"count": 0}
+
+                        def hook(
+                            stage,
+                            info,
+                            *rest,
+                            mode=mode,
+                            expected_sha=expected_sha,
+                            reads=reads,
+                        ):
+                            if (
+                                stage == "before"
+                                and info["method"] == "GET"
+                                and info["path"].endswith(f"/git/tags/{expected_sha}")
+                            ):
+                                reads["count"] += 1
+                                tag_object = copy.deepcopy(transport.tag_objects[expected_sha])
+                                if mode == "embedded_name":
+                                    tag_object["tag"] = "fetched-wrong-name"
+                                else:
+                                    tag_object["object"]["sha"] = fake_commit("fetched-different-peel")
+                                return promote.HttpResponse(
+                                    200,
+                                    {"content-type": "application/json"},
+                                    json.dumps(tag_object).encode("utf-8"),
+                                )
+                            return None
+
+                        transport.hook = hook
+                        client = promote.GitHubClient(transport, token="synthetic-token")
+                        observation = client.observe_beta_remote_refs(
+                            "example/upstream",
+                            expected_entries={tag: entry},
+                        )
+                        self.assertEqual(reads["count"], 1)
+                        self.assertEqual(observation.expected_outcomes[tag].kind, "drift")
+                        self.assertTrue(observation.verified_tag_objects)
+                        target_ref = next(
+                            ref for ref in observation.remote_refs if ref.get("name") == tag
+                        )
+                        self.assertNotIn("verified_object", target_ref)
+                        if path == "store":
+                            with self.assertRaises(promote.ReceiptError):
+                                store.reconcile_verified_receipt(
+                                    "example/upstream",
+                                    tag,
+                                    remote_refs_observer=lambda ledger_arg, snapshot, requested_tag, observation=observation: observation,
+                                    release_observer=lambda ledger_arg, snapshot, entry: promote.ReleaseObservation(
+                                        "intact"
+                                    ),
+                                )
+                        else:
+                            snapshot = ledger.read()
+                            promoter = make_promoter(
+                                store,
+                                promote.GitHubClient(transport, token="synthetic-token"),
+                                FakeAuthority(),
+                            )
+                            with mock.patch.object(
+                                promoter.client,
+                                "observe_beta_remote_refs",
+                                return_value=observation,
+                            ):
+                                with self.assertRaises(promote.TagDriftError):
+                                    promoter._observed_remote_refs(
+                                        ledger,
+                                        snapshot,
+                                        "example/upstream",
+                                        {tag: entry},
+                                    )
+                        entry_after = ledger.read().ledger["entries"][0]
+                        self.assertEqual(entry_after["state"], "quarantined")
+                        self.assertEqual(entry_after["evidence"], entry_before["evidence"])
+
+    def test_untrusted_provider_forged_provenance_cannot_revoke_same_sha(self):
+        for mode in ("embedded_name", "peeled_commit"):
+            with self.subTest(mode=mode):
+                with tempfile.TemporaryDirectory() as directory:
+                    store, _transport = self._verified_upstream(directory)
+                    ledger = store.open("example/upstream", 2)
+                    entry = ledger.read().ledger["entries"][0]
+                    entry_before = copy.deepcopy(entry)
+                    tag = entry["tag"]
+                    first = stored_receipt(store, "example/upstream", tag)
+                    forged = {
+                        "name": tag,
+                        "object_type": "tag",
+                        "object_id": entry["tag_object"],
+                        "peeled_commit": (
+                            entry["commit"]
+                            if mode == "embedded_name"
+                            else fake_commit("forged-provider-peel")
+                        ),
+                        "tag_name": (
+                            "forged-provider-name" if mode == "embedded_name" else tag
+                        ),
+                        "verified_object": True,
+                        "verified_tag_objects": True,
+                    }
+                    provider = promote.StorePrerequisiteProvider(
+                        store,
+                        [],
+                        remote_refs_provider=lambda repository, forged=forged: [copy.deepcopy(forged)],
+                    )
+                    with self.assertRaises(promote.UncertainRemoteError):
+                        store.reconcile_verified_receipt(
+                            "example/upstream",
+                            tag,
+                            remote_refs_observer=provider._observe_refs,
+                            release_observer=lambda ledger_arg, snapshot, entry: promote.ReleaseObservation(
+                                "intact"
+                            ),
+                        )
+                    self.assertEqual(ledger.read().ledger["entries"][0]["state"], "verified")
+                    self.assertEqual(
+                        ledger.read().ledger["entries"][0]["evidence"],
+                        entry_before["evidence"],
+                    )
+                    self.assertNotIn(
+                        "quarantined",
+                        [record["event"] for record in ledger.history()],
+                    )
+                    self.assertEqual(stored_receipt(store, "example/upstream", tag), first)
 
     def test_contradictory_same_object_does_not_block_independent_positive_proof(self):
         for contradictory_order in ("first", "second"):

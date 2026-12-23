@@ -248,7 +248,9 @@ validators above for every state change and remote ref check:
   head whose SHA still matches the expected annotated tag object, reported as tag, commit, tree or blob, is
   contradictory and cannot prove drift. Full refs claiming the same expected tag-object SHA with a non-tag type or
   unverified contradictory embedded/peeled fields are likewise inconclusive; only a genuinely different named head
-  or metadata independently verified from the fetched tag object establishes revocation. Independent tags with
+  or metadata whose provenance comes from an independent fetched tag-object observation establishes revocation.
+  That provenance is carried separately from provider-supplied ref fields; untrusted prerequisite providers cannot
+  forge `verified_object` or provenance markers inside ref dicts to revoke same-SHA claims. Independent tags with
   validated proven named drift reconcile without revoking inconsistent or duplicate-unrelated tags. Every
   independently
   confirmed tag drift is reconciled in one pass with fresh persisted quarantine evidence, including already
