@@ -4761,6 +4761,143 @@ def _verify_proof_oidc_token(
 
 
 # ---------------------------------------------------------------------------------------------------------------
+# CI evidence reconciliation hook
+# ---------------------------------------------------------------------------------------------------------------
+
+
+def verify_branch_ci_checks(
+    policy_value: Any,
+    repo: str,
+    commit: str,
+    reader: GitHubReader,
+    *,
+    ci_authority_receipts: list[Any] | None = None,
+    approval_value: Any = None,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """Resolve current pre-tag branch checks and bind signed CI authority receipts.
+
+    This is the narrow #32 hook used by scripts/release_ci_bridge.py. It reuses the same policy, revocation,
+    approval, branch protection and check-resolution path as verify() without importing the bridge, staging OIDC
+    tokens, validating any #31 document or performing writes. Every required pre-tag branch check must have exactly
+    one successful current-attempt job and exactly one bound signed receipt.
+    """
+    current_time = _now(now)
+    policy = validate_policy(policy_value)
+    _repo(repo, "repository")
+    _oid(commit, "commit")
+    if repo not in policy["repositories"]:
+        raise Problem(f"policy has no repository entry for {repo!r}")
+    repo_policy = policy["repositories"][repo]
+    if repo.casefold() in {item.casefold() for item in policy["revocations"]["repositories"]}:
+        raise Problem(f"repository {repo!r} is revoked by policy")
+    if repo_policy["publisher"]["callee"]["sha"] in policy["revocations"]["workflow_shas"]:
+        raise Problem("the publisher callee workflow OID is revoked by policy")
+    if commit in policy["revocations"]["workflow_shas"]:
+        raise Problem("the branch CI workflow commit OID is revoked by policy")
+
+    approval: dict[str, Any] | None = None
+    approval_checks: dict[str, dict[str, Any]] | None = None
+    if approval_value is not None:
+        approval = validate_approval(approval_value, policy, repo)
+        if approval["commit"] != commit:
+            raise Problem("the release approval commit does not match the branch CI commit")
+        _check_current_operator(repo_policy, policy, approval["operator"], current_time)
+        _validate_approval_window(approval, repo_policy, current_time)
+        approval_checks = {item["name"]: item for item in approval["checks"]}
+    elif approval_value is None:
+        approval = None
+
+    repository = reader.repository(repo)
+    if repository["id"] != repo_policy["repository_id"]:
+        raise Problem(f"repository {repo} id {repository['id']} does not match the policy")
+    if repository["full_name"] != repo:
+        raise Problem(f"repository full_name is {repository['full_name']!r}, expected {repo!r}")
+    if repository["default_branch"] != repo_policy["default_branch"]:
+        raise Problem("repository default branch does not match the policy")
+    if repository["visibility"] != repo_policy["visibility"]:
+        raise Problem("repository visibility does not match the policy")
+    protection = _validate_branch_protection(
+        reader, repo, repo_policy["default_branch"], repo_policy["required_checks"]
+    )
+    pre_tag_policy_checks = [
+        check for check in repo_policy["required_checks"] if "branch" in check
+    ]
+    if not pre_tag_policy_checks:
+        raise Problem("policy has no pre-tag branch checks to reconcile")
+    verified = _resolve_required_checks(
+        reader,
+        repo,
+        repo_policy["repository_id"],
+        commit,
+        approval["tag"] if approval is not None else "",
+        pre_tag_policy_checks,
+        approval_checks,
+        repo_policy["publisher"]["callee"],
+    )
+    branch_checks = [item for item in verified if not item["reusable"] and "branch" in item]
+    if len(branch_checks) != len(pre_tag_policy_checks):
+        raise Problem("resolved pre-tag branch check set does not match the policy branch checks")
+
+    receipts = list(ci_authority_receipts or [])
+    if not receipts:
+        raise Problem("CI evidence reconciliation requires authenticated branch job receipts")
+    validated: list[dict[str, Any]] = []
+    bound_check_ids: set[int] = set()
+    for index, value in enumerate(receipts):
+        try:
+            receipt = validate_ci_authority_receipt(value, policy, repo, current_time)
+        except Problem as error:
+            raise Problem(f"CI authority receipt[{index}]: {error}") from error
+        matches = [
+            item
+            for item in branch_checks
+            if item["check_run_id"] == receipt["check_run_id"]
+            and item["name"] == receipt["check_name"]
+        ]
+        if len(matches) != 1:
+            raise Problem(
+                f"CI authority receipt[{index}] does not match a unique current required pre-tag branch check"
+            )
+        check_item = matches[0]
+        # _bind_ci_authority_receipt reads only approval["commit"] from its approval argument. The verification
+        # phase has no approval record, so bind the receipt to the exact independently approved commit.
+        binding = approval if approval is not None else {"commit": commit}
+        _bind_ci_authority_receipt(receipt, check_item, policy, repo, repository, binding)
+        if receipt["check_run_id"] in bound_check_ids:
+            raise Problem(f"CI authority receipt for check run {receipt['check_run_id']} is duplicated")
+        bound_check_ids.add(receipt["check_run_id"])
+        validated.append(receipt)
+    missing = sorted(
+        item["name"] for item in branch_checks if item["check_run_id"] not in bound_check_ids
+    )
+    if missing:
+        raise Problem(f"CI authority receipts are missing required branch checks: {', '.join(missing)}")
+    if len(validated) != len(branch_checks):
+        raise Problem("CI authority receipts do not cover the exact current pre-tag branch check set")
+    return {
+        "policy_digest": digest_json(policy),
+        "repository": {
+            "id": repository["id"],
+            "full_name": repository["full_name"],
+            "owner": {
+                "login": repository["owner"]["login"],
+                "id": repository["owner"]["id"],
+            },
+        },
+        "default_branch": repo_policy["default_branch"],
+        "commit": commit,
+        "branch_protection": protection,
+        "branch_checks": branch_checks,
+        "ci_authority_receipts": sorted(
+            validated, key=lambda item: (item["check_name"], item["check_run_id"])
+        ),
+        "approval": approval,
+        "decided_at": _format_timestamp(current_time),
+    }
+
+
+# ---------------------------------------------------------------------------------------------------------------
 # Command line
 # ---------------------------------------------------------------------------------------------------------------
 

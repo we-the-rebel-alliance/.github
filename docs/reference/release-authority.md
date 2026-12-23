@@ -187,8 +187,104 @@ window is always checked independently.
 
 This #32 durable CI authority receipt is distinct from the `#31` `beta-release-ci-receipt/v1` producer receipt that
 `scripts/release_seal.py` consumes from an independently trusted minisign CI authority during candidate sealing. They
-have different schemas, signing keys, fields and callers; this gate does not silently treat one as the other, and
-their production integration remains an explicit future join.
+have different schemas, signing keys, fields and callers; this gate does not silently treat one as the other.
+`scripts/release_ci_bridge.py` reconciles the two independent formats without converting or re-signing either, as
+described below. Production issuance of the protected policy, protected approved digests and trusted keys remains a
+protected deployment join, not a caller input.
+
+## Reconciling #31 and #32 signed CI evidence
+
+`scripts/release_ci_bridge.py` is the scoped consumer join between the `#31` signed verification evidence and the
+`#32` authenticated pre-tag branch job receipts. The two inputs stay in their own formats throughout:
+
+- The `#31` side is accessed only through `scripts/release_seal.py`. `load_verification_package` verifies the signed
+  `ci-receipt.json`, `installed-evidence.json`, `observations.json` and `verification.json` package against the
+  trusted `#31` policy, independent expectations, candidate, current dependency lock and optional inventory.
+  `check_bundle` verifies a complete staged directory against the externally approved bundle digest, the candidate,
+  the policy, expectations, lock and optional reviewed exception. Raw verification JSON is never accepted as proof.
+- The `#32` side is accessed only through `scripts/release_authority.py`. `validate_policy` and
+  `validate_ci_authority_receipt` verify the Ed25519 receipt signature, current policy digest, authority key window,
+  revocations, repository, branch, commit, workflow path and blob, issuing App, run, check suite and attempt, OIDC
+  claims, job and check identity. The `verify_branch_ci_checks` hook reuses the same policy, approval, branch
+  protection and current-attempt check resolution as `verify` and binds every required pre-tag branch check to
+  exactly one successful current job and one authenticated receipt. It does not import the bridge, stage OIDC tokens
+  or call `verify`, so there is no dependency cycle with staging or approval.
+
+The bridge never turns a `#31` receipt into a `#32` receipt, signs a `#32` receipt with a minisign key, turns a `#32`
+receipt into a `#31` receipt, or trusts a JSON document that asserts its own verification. It does not modify or
+re-sign either input. Its result record `release-ci-bridge-reconciliation/v1` reports the two input formats
+separately with their distinct authority ids, key-material SHA-256 fingerprints and digests, plus a canonical
+reconciliation digest for protected callers to bind; the result itself is not accepted as proof by any bridge
+function. Issuer separation is mandatory: every `#31` producer role (CI authority, isolated adapter, verifier and
+release signing key) must use a distinct identity and distinct Ed25519 key material from every `#32` CI authority,
+and no aliases across roles are accepted. The bridge decodes the actual minisign Ed25519 public key bytes and the
+actual `#32` Ed25519 public key bytes rather than comparing only names or encodings. The honest test pairing uses
+distinct `#31` and `#32` issuer names and keys; reused names, reused key material or a mismatched role fail closed.
+
+### Trusted orchestrator boundary and testing boundary
+
+`scripts/release_ci_bridge.py` is a narrow library API for a trusted orchestrator only. It has no command line
+entry point, no parser and no operator-facing `main`. It takes no caller-selected GitHub API URL, token environment,
+HTTP reader, transport, protected-context loader, approval store path or decision clock. The trusted orchestrator
+loads the protected approved-digest context and protected `#31` paths, `#32` policy, receipts and approval, obtains a
+fresh live branch observation through `release_authority.verify_branch_ci_checks` using its own trusted reader and
+clock, and only then calls `reconcile_ci_evidence`. The bridge uses the current UTC system clock for receipt,
+authority-window, approval-window and observation-freshness checks, rejects future or stale observations against the
+policy `receipt_max_age_seconds`, requires the observation `decided_at` to fall inside the approval validity window at
+approval and promotion, and uses the current UTC date for staged bundle checks. A worker cannot select its own
+approved context, clock or endpoint through any bridge entry point.
+
+The synthetic offline tests are a separate pure testing API and never become a production entry point. They build
+disposable Ed25519, RSA and minisign 0.11 keys, a fake GET-only transport and synthetic GitHub responses in a
+temporary directory, obtain a synthetic observation through the same canonical `verify_branch_ci_checks` hook, and
+pass it to the library API. No test helper constructs an endpoint or clock input for production code.
+
+Every call requires a closed `release-ci-bridge-approved/v1` context supplied by protected policy or approval
+storage. It pins the raw digests of the `#31` policy, expectations, `ci-receipt.json`, its `.minisig`,
+`verification.json` and its `.minisig`, the approved Git blob OID of the branch CI workflow, the `#32` branch policy
+canonical digest, the exact sorted list of approved `#32` receipt digests, and the externally approved `bundle_digest`,
+`release_manifest_sha256` and `seal_record_digest` where those have been issued. Missing, unknown, malformed or
+mismatched values fail closed. The `#32` branch policy and `#31` expectations still carry their own independent
+digests; the trusted orchestrator prevents a worker from swapping a self-consistent set of files.
+
+`reconcile_ci_evidence` accepts a phase of `verification`, `approval` or `promotion` and enforces the same exact
+comparisons at all three phases:
+
+- repository and numeric repository id across `#31` policy, expectations, candidate, CI receipt, signed verification,
+  `#32` branch policy, current live checks, receipts and approval;
+- exact commit, `push` event, full default branch ref and workflow ref;
+- branch workflow repository, path, commit SHA, Git blob OID and pinned policy blob across the independent
+  expectations, signed verification evidence, current live workflow contents, `#32` receipts and approval checks;
+- issuing App id and slug across `#31` expectations and CI receipt, `#32` policy, inventory issuer, receipts, live
+  checks and approval checks;
+- run id, immutable run attempt and check suite id, including the nested live run `event`, `head_branch`,
+  `repository_id` and `head_repository_id`, with every nested value matched against the approved policy, signed
+  receipts and approved repository, and exactly one shared run, suite and attempt for the approved CI job set. Any
+  contradictory nested value fails closed;
+- successful job ids, names and categories across approved `#31` expectations, signed `ci-receipt.json`, signed
+  observations, signed `verification.json`, `#32` inventory categories, authenticated branch receipts, live current
+  jobs and approval checks. Skipped, failed, stale, superseded, extra, duplicate or lookalike jobs fail.
+
+The `approval` and `promotion` phases additionally require a current, unexpired approval whose operator is not
+revoked, whose checks bind every live check, suite, run, attempt and workflow blob, and whose policy, bundle,
+manifest and seal-record digests match the protected approved context and, when supplied, the verified `#31` staged
+sealed bundle. Every call validates the received live branch observation structure and freshness, compares its
+validated receipts with the canonical receipt validation, rechecks revocations, authority windows, policy digests
+and receipt retraction against the current system clock, and rejects a new run attempt or a changed job, workflow
+blob or check state. `verification` refuses an approval record because none exists before approval.
+
+The bridge in `scripts/release_ci_bridge.py` reconciles branch CI evidence. Its offline tests are in
+`scripts/test_release_ci_bridge.py`. It validates policy through `release_authority` and reads the branch
+observation from `verify_branch_ci_checks`. Before promotion, `release_authority.verify` checks the candidate
+build workflow, publisher callee and runner environments against their separate policy entries. The sealed
+bundle digest and record digest bind those checks to the candidate without rewriting either input.
+
+### Future production join
+
+Protected approval-context storage and digest issuance, trusted production minisign and Ed25519 keys, the trusted
+orchestrator call site, workflow activation and the disposable canaries remain future work under the protected
+gateway and issues `#33` and `#34`. The library boundary here does not provision a protected invocation service or
+claim that any production caller is already wired.
 
 ## Shared release contract inputs
 
@@ -266,7 +362,14 @@ release. The durable ledger reconciliation and remote verification receipt remai
   were used in tests. The current workflow files and live settings stay untouched.
 - The durable `release_ci_authority_receipt` here is the #32 approval/resume/promotion evidence receipt. The `#31`
   `beta-release-ci-receipt/v1` minisign producer receipt consumed by `scripts/release_seal.py` is a separate schema
-  and integration boundary; no automatic conversion or production integration between the two is claimed.
+  and integration boundary; `scripts/release_ci_bridge.py` reconciles them without converting or re-signing either.
+  Protected approved-context digest issuance, trusted production keys and final workflow wiring remain pending.
+- The bridge was exercised offline with synthetic GitHub responses, disposable minisign 0.11 keys and synthetic
+  Ed25519 and RSA keys only. No live workflow, protected digest store, external key, network service or publication
+  was used. It has no caller-facing command line or selectable endpoint or clock; a trusted orchestrator boundary
+  and protected digest store remain future work. The separate publisher/build identity lane joins at the unchanged
+  `verify_branch_ci_checks` branch checks interface and `verify`; the bridge does not claim ownership of that policy
+  distinction.
 - Cryptographic seal verification, immutable evidence storage, remote draft recovery, durable ledger locking and the
   final workflow integration remain with issues #31, #33 and #34. The shared `sealed-bundle.v1` record has no
   timestamp of its own, so currentness means the shared validator accepts it again at approval and promotion, its
