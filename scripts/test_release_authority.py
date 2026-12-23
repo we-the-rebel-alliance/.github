@@ -1726,6 +1726,30 @@ class CheckEvidenceTests(unittest.TestCase):
         with self.assertRaises(authority.Problem):
             run_verify(fixture)
 
+    def test_decision_referenced_workflow_ref_accepts_null_and_rejects_malformed(self):
+        fixture = make_fixture(phase="approval")
+        result = run_verify(fixture, phase="approval")
+        check = copy.deepcopy(result["pre_tag_checks"][0])
+        check["referenced_workflows"] = [
+            {
+                "path": f"{CENTRAL_REPO}/.github/workflows/reusable-release.yml@{CALLEE_SHA}",
+                "sha": CALLEE_SHA,
+                "ref": None,
+            }
+        ]
+        validated = authority._validate_decision_check_shape(check, "test.check")
+        self.assertIsNone(validated["referenced_workflows"][0]["ref"])
+        for bad_ref in ("", " ", "refs/heads/master\nmaster", 1):
+            broken = copy.deepcopy(check)
+            broken["referenced_workflows"][0]["ref"] = bad_ref
+            with self.subTest(ref=bad_ref), self.assertRaisesRegex(
+                authority.Problem, "non-empty ref"
+            ):
+                authority._validate_decision_check_shape(broken, "test.check")
+        fixture = make_fixture()
+        fixture["world"].runs[1]["referenced_workflows"][0]["ref"] = None
+        run_verify(fixture)
+
 
 class PublicationJobAuthorityTests(unittest.TestCase):
     """The protected publishing job is active when its fresh in-job OIDC evidence is checked."""

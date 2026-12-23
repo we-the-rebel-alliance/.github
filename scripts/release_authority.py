@@ -560,6 +560,12 @@ def _validate_workflow_path(value: Any, where: str) -> str:
     return _string(value, where, pattern=WORKFLOW_PATH)
 
 
+def _validate_referenced_workflow_ref(value: Any, where: str) -> None:
+    if value is not None:
+        if not isinstance(value, str) or not value or any(character.isspace() for character in value):
+            raise Problem(f"{where} must be a non-empty ref string or null")
+
+
 def _validate_caller_policy(value: Any, repo: str, where: str) -> dict[str, Any]:
     caller = _dict(
         value,
@@ -2480,8 +2486,8 @@ class GitHubReader:
                 ref_entry = _dict(item, where, ("path", "sha", "ref"), ("path", "sha"))
                 _string(ref_entry["path"], f"{where}.path")
                 _oid(ref_entry["sha"], f"{where}.sha")
-                if "ref" in ref_entry and ref_entry["ref"] is not None:
-                    _string(ref_entry["ref"], f"{where}.ref")
+                if "ref" in ref_entry:
+                    _validate_referenced_workflow_ref(ref_entry["ref"], f"{where}.ref")
         return data
 
     def run_attempt_jobs(self, repo: str, run_id: int, attempt: int) -> list[dict[str, Any]]:
@@ -4805,7 +4811,7 @@ def _validate_decision_check_shape(value: Any, where: str) -> dict[str, Any]:
         _string(entry["path"], f"{entry_where}.path", minimum=1, maximum=512)
         _oid(entry["sha"], f"{entry_where}.sha")
         if "ref" in entry:
-            _string(entry["ref"], f"{entry_where}.ref", minimum=1, maximum=512)
+            _validate_referenced_workflow_ref(entry["ref"], f"{entry_where}.ref")
     _repo(check["repository"], f"{where}.repository")
     _int(check["repository_id"], f"{where}.repository_id", minimum=1)
     _oid(check["commit"], f"{where}.commit")

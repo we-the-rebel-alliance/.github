@@ -1732,6 +1732,7 @@ class ReleaseCiBridgeTests(unittest.TestCase):
             {
                 "path": f"{CENTRAL_REPO}/{CALLEE_PATH}@{CALLEE_SHA}",
                 "sha": CALLEE_SHA,
+                "ref": None,
             },
             {
                 "path": f"{CENTRAL_REPO}/{CALLEE_PATH}@{other_sha}",

@@ -45,10 +45,10 @@ except ImportError:  # pragma: no cover - direct script execution from another d
 
 TRANSITION_SCHEMA = "release-promotion-transition.v1"
 SEQUENCE_FILE = re.compile(r"^([0-9]{20})\.json$")
-TIMESTAMP_TEXT = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$")
-TAGGER_TIMESTAMP_TEXT = re.compile(
+TIMESTAMP_TEXT = re.compile(
     r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,6})?Z$"
 )
+TAGGER_TIMESTAMP_TEXT = TIMESTAMP_TEXT
 HEX40 = re.compile(r"^[0-9a-f]{40}$")
 HEX64 = re.compile(r"^[0-9a-f]{64}$")
 DIGEST = re.compile(r"^sha256:[0-9a-f]{64}$")
@@ -118,6 +118,7 @@ TAG_AUTHORIZATION_FIELDS = frozenset(
         "release_manifest_sha256",
         "seal_record_digest",
         "operator",
+        "tagger",
         "issued_at",
         "expires_at",
     )
@@ -271,27 +272,59 @@ def _validate_hex64(value: Any, label: str) -> str:
     return value
 
 
-def _validate_timestamp(value: Any, label: str = "timestamp") -> str:
+def _parse_timestamp(value: Any, label: str = "timestamp") -> datetime.datetime:
     if not isinstance(value, str) or TIMESTAMP_TEXT.fullmatch(value) is None:
-        raise ValidationError(f"{label} must be YYYY-MM-DDTHH:MM:SSZ")
+        raise ValidationError(f"{label} must be a UTC timestamp")
     try:
-        datetime.datetime.strptime(value, "%Y-%m-%dT%H:%M:%SZ")
+        parsed = datetime.datetime.fromisoformat(value.replace("Z", "+00:00"))
     except ValueError as error:
         raise ValidationError(f"{label} is not a valid UTC timestamp") from error
+    if parsed.tzinfo is None:
+        raise ValidationError(f"{label} has no timezone")
+    return parsed.astimezone(datetime.timezone.utc)
+
+
+def _validate_timestamp(value: Any, label: str = "timestamp") -> str:
+    _parse_timestamp(value, label)
     return value
 
 
 def _timestamp_value(value: str) -> datetime.datetime:
-    return datetime.datetime.strptime(value, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=datetime.timezone.utc)
+    return _parse_timestamp(value)
 
 
 def _tag_tagger_timestamp(value: Any, label: str = "tagger date") -> datetime.datetime:
     if not isinstance(value, str) or TAGGER_TIMESTAMP_TEXT.fullmatch(value) is None:
         raise ValidationError(f"{label} must be a UTC timestamp")
-    try:
-        return datetime.datetime.fromisoformat(value[:-1] + "+00:00")
-    except ValueError as error:
-        raise ValidationError(f"{label} is not a valid UTC timestamp") from error
+    return _parse_timestamp(value, label)
+
+
+class _MonotonicClock:
+    """Promotion clock wrapper that preserves fractional seconds and rejects backwards time."""
+
+    def __init__(self, source: Callable[[], Any]) -> None:
+        if not callable(source):
+            raise ValidationError("clock must be callable")
+        self._source = source
+        self._last: datetime.datetime | None = None
+
+    def __call__(self) -> str:
+        value = self._source()
+        if isinstance(value, datetime.datetime):
+            if value.tzinfo is None:
+                raise ValidationError("clock must be timezone aware")
+            normalized = value.astimezone(datetime.timezone.utc)
+            if normalized.microsecond:
+                text = normalized.strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+            else:
+                text = normalized.strftime("%Y-%m-%dT%H:%M:%SZ")
+        else:
+            text = _validate_timestamp(value, "clock")
+        parsed = _parse_timestamp(text, "clock")
+        if self._last is not None and parsed < self._last:
+            raise ValidationError("clock moved backwards")
+        self._last = parsed
+        return text
 
 
 def _validate_digest(value: Any, label: str) -> str:
@@ -336,11 +369,11 @@ def _approval_payload_digest(payload: Mapping[str, Any]) -> str:
 
 
 def _timestamp_date(value: Any) -> str | None:
-    if not isinstance(value, str) or TIMESTAMP_TEXT.fullmatch(value) is None:
+    if not isinstance(value, str):
         return None
     try:
-        datetime.datetime.strptime(value, "%Y-%m-%dT%H:%M:%SZ")
-    except ValueError:
+        _parse_timestamp(value, "timestamp")
+    except ValidationError:
         return None
     date_text = value[:10]
     try:
@@ -567,6 +600,7 @@ def _validate_tag_authorization_document(
     ledger_patch: int,
     original_approval_digest: str,
     original_approval: Mapping[str, Any] | None = None,
+    expected_tagger: TaggerIdentity | None = None,
     label: str = "tag authorization",
 ) -> dict:
     if not isinstance(authorization, dict) or set(authorization) != TAG_AUTHORIZATION_FIELDS:
@@ -648,10 +682,20 @@ def _validate_tag_authorization_document(
     _validate_approval_caller(authorization["caller"], f"{label}.caller")
     _validate_approval_callee(authorization["callee"], f"{label}.callee")
     _validate_approval_operator(authorization["operator"], f"{label}.operator")
+    try:
+        tagger = _tagger_from_dict(authorization["tagger"], f"{label}.tagger")
+    except AuthorityError as error:
+        raise ValidationError(str(error)) from error
+    if expected_tagger is not None:
+        expected = _validate_tagger_identity(expected_tagger, f"{label}.expected tagger")
+        if tagger != expected:
+            raise ValidationError(f"{label}.tagger does not match the persisted actual tagger")
     _validate_text(authorization["environment"], f"{label}.environment", maximum=255)
     _validate_digest(authorization["seal_record_digest"], f"{label}.seal_record_digest")
-    _validate_timestamp(authorization["issued_at"], f"{label}.issued_at")
-    _validate_timestamp(authorization["expires_at"], f"{label}.expires_at")
+    issued_at = _validate_timestamp(authorization["issued_at"], f"{label}.issued_at")
+    expires_at = _validate_timestamp(authorization["expires_at"], f"{label}.expires_at")
+    if _timestamp_value(expires_at) <= _timestamp_value(issued_at):
+        raise ValidationError(f"{label}.expires_at must be after issued_at")
     return copy.deepcopy(authorization)
 
 
@@ -677,6 +721,7 @@ def _build_tag_authorization(
     )
     authorization_id = grant.tag_authorization_id or grant.approval_id
     _validate_identifier(authorization_id, "tag authorization id")
+    tagger = _validate_tagger_identity(grant.tagger, "authority tagger")
     authorization = {
         "schema": 1,
         "kind": "release_tag_authorization",
@@ -699,6 +744,7 @@ def _build_tag_authorization(
         "release_manifest_sha256": original["release_manifest_sha256"],
         "seal_record_digest": original["seal_record_digest"],
         "operator": copy.deepcopy(original["operator"]),
+        "tagger": _tagger_dict(tagger),
         "issued_at": original["issued_at"],
         "expires_at": original["expires_at"],
     }
@@ -716,6 +762,7 @@ def _build_tag_authorization(
         ledger_patch=ledger_patch,
         original_approval_digest=grant.original_approval_digest,
         original_approval=original,
+        expected_tagger=tagger,
     )
 
 
@@ -1160,12 +1207,12 @@ class RepositoryLedger:
         repository: str,
         repository_id: int,
         *,
-        clock: Callable[[], str] = utc_timestamp,
+        clock: Callable[[], Any] = utc_timestamp,
     ) -> None:
         self.repository = _validate_repository_name(repository)
         self.repository_id = _validate_repository_id(repository_id)
         self.root = Path(root)
-        self.clock = clock
+        self.clock = clock if isinstance(clock, _MonotonicClock) else _MonotonicClock(clock)
         self.directory = self.root / "repos" / str(self.repository_id)
         self.transitions_dir = self.directory / "transitions"
         self.receipts_dir = self.directory / "receipts"
@@ -1200,10 +1247,10 @@ class RepositoryLedger:
         return _ReentrantFileLock(self.lock_path)
 
     def _timestamp(self) -> str:
-        value = self.clock()
-        if isinstance(value, datetime.datetime):
-            value = value.astimezone(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-        return _validate_timestamp(value, "clock")
+        return _validate_timestamp(self.clock(), "clock")
+
+    def _timestamp_seconds(self) -> str:
+        return _timestamp_value(self._timestamp()).strftime("%Y-%m-%dT%H:%M:%SZ")
 
     def _write_head(self, sequence: int, digest: str) -> None:
         data = _canonical({"sequence": sequence, "sha256": digest}) + b"\n"
@@ -1291,7 +1338,18 @@ class RepositoryLedger:
                         )
                         if validated_approval["repository"] != self.repository:
                             raise ValidationError("original approval repository mismatch")
+                        raw_tagger = details.get("tagger")
+                        expected_tagger = None
+                        if raw_tagger is not None:
+                            try:
+                                expected_tagger = _tagger_from_dict(raw_tagger, "original tag tagger")
+                            except AuthorityError as error:
+                                raise ValidationError(str(error)) from error
                         if isinstance(authorization, dict):
+                            if expected_tagger is None:
+                                raise ValidationError(
+                                    "tag authorization evidence is missing the persisted actual tagger"
+                                )
                             _validate_tag_authorization_document(
                                 authorization,
                                 repository=self.repository,
@@ -1306,12 +1364,10 @@ class RepositoryLedger:
                                 ledger_patch=entry["patch"],
                                 original_approval_digest=approval_digest,
                                 original_approval=validated_approval,
+                                expected_tagger=expected_tagger,
                                 label="tag authorization",
                             )
                             authorization_found = True
-                        tagger = details.get("tagger")
-                        if tagger is not None:
-                            _tagger_from_dict(tagger, "original tag tagger")
                     except ValidationError as error:
                         raise LedgerCorrupt(
                             f"original approval evidence for {entry['tag']!r} is invalid: {error}"
@@ -1787,10 +1843,10 @@ class BetaRefObservation:
 class PromotionStore:
     """A synthetic or protected store holding per-repository append-only ledgers."""
 
-    def __init__(self, root: str | Path, *, clock: Callable[[], str] = utc_timestamp) -> None:
+    def __init__(self, root: str | Path, *, clock: Callable[[], Any] = utc_timestamp) -> None:
         self.root = Path(root)
         self.root.mkdir(parents=True, exist_ok=True, mode=0o700)
-        self.clock = clock
+        self.clock = clock if isinstance(clock, _MonotonicClock) else _MonotonicClock(clock)
 
     def promotion_lock(self) -> _ReentrantFileLock:
         """Ordered store-wide promotion lock acquired before any per-repository ledger lock."""
@@ -3937,6 +3993,9 @@ class ReleasePromoter:
         approval_digest = _validate_hex64(
             entry["evidence"]["approval_digest"], "ledger original approval_digest"
         )
+        stored_tagger = self._stored_tagger(ledger, entry["tag"])
+        if stored_tagger is None:
+            raise ValidationError("the stored original tagger is absent")
         return _validate_tag_authorization_document(
             authorization,
             repository=request.repository,
@@ -3951,6 +4010,7 @@ class ReleasePromoter:
             ledger_patch=entry["patch"],
             original_approval_digest=approval_digest,
             original_approval=original,
+            expected_tagger=stored_tagger,
             label="stored tag authorization",
         )
 
@@ -4875,6 +4935,7 @@ class ReleasePromoter:
             ledger_patch=expected_patch,
             original_approval_digest=original_digest,
             original_approval=original,
+            expected_tagger=tagger,
             label="prepared tag authorization",
         )
         return {
@@ -7043,7 +7104,7 @@ class ReleasePromoter:
             return snapshot, release_id
         staged_receipt = {
             **candidate_receipt,
-            "verified_at": ledger._timestamp(),
+            "verified_at": ledger._timestamp_seconds(),
             "verifier": self.verifier_id,
             "operator": stage_grant.operator,
             "approval_id": stage_grant.approval_id,
@@ -8099,7 +8160,7 @@ class ReleasePromoter:
             )
         if current["state"] != "published":
             raise ValidationError("unexpected ledger state for publication verification")
-        verified_at = ledger._timestamp()
+        verified_at = ledger._timestamp_seconds()
         receipt = {
             "schema": "publication-receipt.v1",
             "repository": request.repository,

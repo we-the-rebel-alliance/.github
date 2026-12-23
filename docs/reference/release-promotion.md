@@ -96,7 +96,8 @@ After the annotated tag object is created, and before any tag ref creation reque
 the exact closed `#32` `release_tag_authorization` record. Its fields are the `#32` schema and kind, authorization
 id, repository and repository id, tag, version, commit, master commit, profile, tag object SHA, ledger patch,
 embedded full original approval, exact original approval digest, caller, callee, environment, bundle digest,
-release manifest digest, seal record digest, operator, issuance time and expiry.
+release manifest digest, seal record digest, operator, tagger, issuance time and expiry. The record tagger must equal
+the exact actual tagger persisted in the prepared object and tag creation transitions.
 
 Before the record is appended or any ref is created, the tag object is independently observed with a GET request
 and must have the exact tag object id, embedded tag name, requested message, approved commit target, exact persisted

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import copy
 import dataclasses
+import datetime
 import hashlib
 import json
 import subprocess
@@ -829,8 +830,15 @@ def make_receipt(fixture: Fixture, *, release_id: int = 900, tag_object: str | N
     return receipt
 
 
-def make_tag_authorization(approval: dict, tag_object_sha: str, *, authorization_id: str = "authorization-1") -> dict:
+def make_tag_authorization(
+    approval: dict,
+    tag_object_sha: str,
+    *,
+    authorization_id: str = "authorization-1",
+    tagger: dict | None = None,
+) -> dict:
     patch = protocol.beta_patch(approval["tag"])
+    tagger_value = tagger or {"name": "Alice Example", "email": "alice@example.invalid"}
     return {
         "schema": 1,
         "kind": "release_tag_authorization",
@@ -853,8 +861,126 @@ def make_tag_authorization(approval: dict, tag_object_sha: str, *, authorization
         "release_manifest_sha256": approval["release_manifest_sha256"],
         "seal_record_digest": approval["seal_record_digest"],
         "operator": copy.deepcopy(approval["operator"]),
+        "tagger": copy.deepcopy(tagger_value),
         "issued_at": approval["issued_at"],
         "expires_at": approval["expires_at"],
+    }
+
+
+def make_authority_policy(fixture: Fixture) -> dict:
+    repository = fixture.bundle["repository"]
+    outputs = [
+        {"name": item["name"], "role": item["role"], "target": item["target"]}
+        for item in fixture.release["files"]
+    ]
+    return {
+        "schema": 2,
+        "kind": "release_authority_policy",
+        "revision": "test-rev-1",
+        "oidc": {
+            "issuer": authority_gate.OIDC_ISSUER,
+            "jwks_uri": authority_gate.OIDC_JWKS_URI,
+            "audience": "https://github.com/example",
+            "max_token_age_seconds": 1800,
+        },
+        "revocations": {
+            "repositories": [],
+            "operators": [],
+            "operator_ids": [],
+            "workflow_shas": [],
+        },
+        "inventory": {
+            "schema": "release-inventory.v1",
+            "repositories": [
+                {
+                    "repository": repository,
+                    "owner": "maintainers",
+                    "disposition": "releasing",
+                    "profile": fixture.bundle["profile"],
+                    "version_source": copy.deepcopy(fixture.release["version_source"]),
+                    "targets": copy.deepcopy(fixture.release["targets"]),
+                    "outputs": outputs,
+                    "required_checks": [
+                        {"name": "ci", "issuer": "github-actions", "category": "ci"}
+                    ],
+                    "trusted_issuers": ["github-actions"],
+                    "required_images": [],
+                    "repository_dependencies": [],
+                    "mirror": {"required": False, "mode": "none"},
+                }
+            ],
+        },
+        "repositories": {
+            repository: {
+                "repository_id": 1,
+                "default_branch": "master",
+                "visibility": "public",
+                "runner_environment": "self-hosted",
+                "signing": {"allow_exception": True},
+                "publisher": {
+                    "id": 777,
+                    "login": "release-bot",
+                    "environment": "release",
+                    "runner": "boxd-deploy",
+                    "runner_environment": "self-hosted",
+                    "caller": {
+                        "repository": repository,
+                        "path": ".github/workflows/release.yml",
+                        "blob_sha": fake_commit("caller-workflow"),
+                    },
+                    "callee": {
+                        "repository": "we-the-rebel-alliance/.github",
+                        "repository_id": 99,
+                        "path": ".github/workflows/reusable-release.yml",
+                        "sha": fake_commit("callee-workflow"),
+                        "blob_sha": fake_commit("callee-blob"),
+                    },
+                },
+                "run_actor": {"id": 77, "login": "merger"},
+                "build": {
+                    "repository": "we-the-rebel-alliance/.github",
+                    "repository_id": 99,
+                    "path": ".github/workflows/release-build.yml",
+                    "commit": fake_commit("build-workflow"),
+                    "blob_sha": fake_commit("build-blob"),
+                },
+                "required_checks": [
+                    {
+                        "name": "ci",
+                        "app_id": 15368,
+                        "app_slug": "github-actions",
+                        "workflow_path": ".github/workflows/ci.yml",
+                        "workflow_blob_sha": fake_commit("ci-workflow"),
+                        "event": "push",
+                        "branch": "master",
+                        "reusable": False,
+                    },
+                    {
+                        "name": "release / publish",
+                        "app_id": 15368,
+                        "app_slug": "github-actions",
+                        "workflow_path": ".github/workflows/release.yml",
+                        "workflow_blob_sha": fake_commit("caller-workflow"),
+                        "event": "push",
+                        "tag": True,
+                        "reusable": True,
+                    },
+                ],
+                "operators": [
+                    {
+                        "login": "synthetic-operator",
+                        "id": 42,
+                        "role": "owner",
+                        "git_names": ["Alice Example"],
+                        "git_emails": ["alice@example.invalid"],
+                        "tagger": {"name": "Alice Example", "email": "alice@example.invalid"},
+                    }
+                ],
+                "required_family_members": [],
+                "approval_max_age_seconds": 3600,
+                "receipt_max_age_seconds": 3600,
+            }
+        },
     }
 
 
@@ -1143,6 +1269,7 @@ class LedgerStoreTests(unittest.TestCase):
                     "original_approval": approval_payload,
                     "original_approval_digest": approval_digest,
                     "tag_authorization": authorization,
+                    "tagger": {"name": "Alice Example", "email": "alice@example.invalid"},
                 },
             )
             protocol.validate_ledger(second.ledger)
@@ -7444,6 +7571,114 @@ class PromotionJoinContractTests(unittest.TestCase):
                 bad_promoter.promote(fixture.request())
             self.assertEqual(transport.releases, {})
             self.assertEqual(requests_for(transport.log, "POST", "/releases"), [])
+
+    def test_authority_and_promote_tag_authorization_records_cross_validate(self):
+        fixture = make_fixture()
+        policy = make_authority_policy(fixture)
+        issued_at = "2026-12-22T11:55:00.250000Z"
+        expires_at = "2026-12-22T12:20:00.750000Z"
+        transport = FakeGitHubTransport()
+        authority = FakeAuthority(
+            issued_at=issued_at,
+            expires_at=expires_at,
+            policy_digest=authority_gate.digest_json(policy),
+        )
+        tagger = {"name": "Alice Example", "email": "alice@example.invalid"}
+        with tempfile.TemporaryDirectory() as directory:
+            store = promote.PromotionStore(directory, clock=lambda: FIXED_TIME)
+            promoter = make_promoter(store, transport, authority, full=False)
+            allocation = promoter.allocate(fixture.request())
+            ledger = store.open("example/plugin", 1)
+            created = next(record for record in ledger.history() if record["event"] == "tag_created")
+            details = created["details"]
+            promote_record = details["tag_authorization"]
+            self.assertEqual(set(promote_record), promote.TAG_AUTHORIZATION_FIELDS)
+            self.assertEqual(promote_record["tagger"], details["tagger"])
+            self.assertEqual(
+                authority_gate.validate_tag_authorization(promote_record, policy, "example/plugin"),
+                promote_record,
+            )
+            prepared = transport.tag_objects[allocation.tag_object]
+            authority_record = authority_gate.build_tag_authorization(
+                policy,
+                details["original_approval"],
+                prepared,
+                {"issued_at": issued_at, "expires_at": expires_at},
+                tagger,
+                authorization_id="authority-authorization-1",
+            )
+            self.assertEqual(set(authority_record), promote.TAG_AUTHORIZATION_FIELDS)
+            document_kwargs = {
+                "repository": fixture.bundle["repository"],
+                "repository_id": 1,
+                "tag": fixture.bundle["tag"],
+                "version": fixture.bundle["version"],
+                "commit": fixture.bundle["commit"],
+                "profile": fixture.bundle["profile"],
+                "bundle_digest": fixture.bundle["bundle_digest"],
+                "release_manifest_sha256": fixture.bundle["release_manifest_sha256"],
+                "tag_object_sha": allocation.tag_object,
+                "ledger_patch": 0,
+                "original_approval_digest": details["original_approval_digest"],
+                "original_approval": details["original_approval"],
+                "expected_tagger": promote.TaggerIdentity(tagger["name"], tagger["email"]),
+            }
+            self.assertEqual(
+                promote._validate_tag_authorization_document(authority_record, **document_kwargs),
+                authority_record,
+            )
+            tampered = copy.deepcopy(authority_record)
+            tampered["tagger"] = {"name": "Mallory", "email": "mallory@example.invalid"}
+            with self.assertRaisesRegex(promote.ValidationError, "tagger"):
+                promote._validate_tag_authorization_document(tampered, **document_kwargs)
+            missing = copy.deepcopy(authority_record)
+            missing.pop("tagger")
+            with self.assertRaisesRegex(promote.ValidationError, "release_tag_authorization"):
+                promote._validate_tag_authorization_document(missing, **document_kwargs)
+
+    def test_fractional_timestamps_and_monotonic_clock_preserve_deadlines(self):
+        self.assertEqual(
+            promote._validate_timestamp("2026-12-22T12:00:00.123456Z"),
+            "2026-12-22T12:00:00.123456Z",
+        )
+        self.assertEqual(
+            promote._timestamp_value("2026-12-22T12:00:00.123456Z").microsecond,
+            123456,
+        )
+        for bad in (
+            "2026-12-22T12:00:00.1234567Z",
+            "2026-12-22T12:00:00+00:00",
+            "2026-13-40T00:00:00Z",
+            "2026-12-22T12:00:00Z ",
+        ):
+            with self.subTest(timestamp=bad), self.assertRaises(promote.ValidationError):
+                promote._validate_timestamp(bad)
+        with tempfile.TemporaryDirectory() as directory:
+            exact = datetime.datetime(
+                2026, 12, 22, 12, 20, 0, 750001, tzinfo=datetime.timezone.utc
+            )
+            store = promote.PromotionStore(directory, clock=lambda: exact)
+            ledger = store.open("example/plugin", 1)
+            self.assertEqual(ledger._timestamp(), "2026-12-22T12:20:00.750001Z")
+            self.assertEqual(ledger._timestamp(), "2026-12-22T12:20:00.750001Z")
+            self.assertEqual(ledger._timestamp_seconds(), "2026-12-22T12:20:00Z")
+            backwards = {"value": exact}
+
+            def moving_clock():
+                return backwards["value"]
+
+            monotonic_store = promote.PromotionStore(directory, clock=moving_clock)
+            monotonic_ledger = monotonic_store.open("example/plugin", 1)
+            self.assertEqual(monotonic_ledger._timestamp(), "2026-12-22T12:20:00.750001Z")
+            backwards["value"] = exact - datetime.timedelta(microseconds=1)
+            with self.assertRaisesRegex(promote.ValidationError, "backwards"):
+                monotonic_ledger._timestamp()
+            authority_clock = authority_gate._DecisionClock(lambda: exact)
+            injected = promote.PromotionStore(directory, clock=authority_clock)
+            self.assertEqual(
+                injected.open("example/plugin", 1)._timestamp(),
+                "2026-12-22T12:20:00.750001Z",
+            )
 
     def test_no_worker_phase_or_identity_is_accepted_by_public_entry_points(self):
         import inspect
