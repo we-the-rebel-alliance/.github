@@ -32,7 +32,13 @@ bundle. Publication remains disabled until protected storage, promotion and the 
 
 An approval is valid only between `issued_at` and `expires_at` and for no longer than
 `approval_max_age_seconds`. Its operator must be a current owner or named delegate in the repository policy, not
-revoked by login or numeric id, and inside any operator designation window. The approval binds the repository id,
+revoked by login or numeric id, and inside any operator designation window both when the approval was issued and at
+the decision time. This check applies to new approvals and fresh resume approvals. An annotated tag tagger time
+must satisfy `issued_at <= tagged_at < expires_at`; the approval expiry boundary is exclusive for new tags and for
+the historic resume tag authorization window. The original approval embedded in a resume tag authorization remains
+historic and immutable: its policy digest may predate the current policy as anchored by the immutable ledger digest,
+and its historic operator designation is not re-evaluated at the current decision time beyond current operator
+membership, revocation and the historic tagger time checks. The approval binds the repository id,
 tag, version, commit, master commit, profile, current policy digest, caller and central callee pins, environment,
 bundle digest, manifest digest, seal record digest, every pre-tag check id with its suite, workflow run and attempt,
 every dependency lock and receipt digest, the family attestation digest, the operator and the expiry. The policy
@@ -159,6 +165,9 @@ It verifies:
   reported app id matching the policy app id, unknown or ambiguous identities fail, the live set must equal the
   policy branch-required check set, and no extra live required check, failed or absent, is permitted;
 - the exact commit's workflow files by fetching their contents at that commit and checking the Git blob OID;
+- every policy revocation on every authority path: the repository, the central publisher callee workflow SHA, the
+  reviewed build workflow commit SHA and the branch CI workflow commit SHA are checked during approval and
+  promotion, receipt staging, the branch observation hook and bridge reconciliation;
 - all check suites and all check runs for the commit, including the check-run pages inside each suite, so a
   truncated list cannot hide a run;
 - each completed branch prerequisite check's exact name, issuing app id and slug, completed status and `success`
@@ -204,9 +213,13 @@ through the pinned maintained libraries in `requirements.txt`: `PyJWT==2.15.1` w
 `cffi==2.1.1` and `pycparser==3.12`. There is no hand-written RSA, base64url or JWT crypto. PyJWT checks the RS256
 signature, algorithm and header key id against the official JWKS key from
 `https://token.actions.githubusercontent.com/.well-known/jwks`; the gate rejects keys smaller than 2048 bits and
-unknown or duplicate key ids, then applies its explicit time checks against the injected decision clock and records
-`workflow_ref` and `workflow_sha` for the caller separately from `job_workflow_ref` and `job_workflow_sha` for the
-callee. The token claims must agree with the check run, job, workflow run attempt, `referenced_workflows` entry,
+unknown or duplicate key ids, then applies its explicit time checks against the injected decision clock. The
+decision clock is sampled at entry and again at decision completion after every GitHub pagination and JWKS read;
+approval window, operator designation, seal and exception date, family attestation, upstream receipts, CI authority
+windows and raw OIDC token times are all revalidated in that final network-free pass. Backwards clock movement fails
+closed, production uses real UTC system time and the CLI has no frozen time option. It records `workflow_ref` and
+`workflow_sha` for the caller separately from `job_workflow_ref` and `job_workflow_sha` for the callee. The token
+claims must agree with the check run, job, workflow run attempt, `referenced_workflows` entry,
 approval and policy pins. The raw token is never included in output or error text.
 
 The protected policy names the isolated runner label for the publishing job in `publisher.runner`, the protected
@@ -319,19 +332,24 @@ distinct `#31` and `#32` issuer names and keys; reused names, reused key materia
 
 `scripts/release_ci_bridge.py` is a narrow library API for a trusted orchestrator only. It has no command line
 entry point, no parser and no operator-facing `main`. It takes no caller-selected GitHub API URL, token environment,
-HTTP reader, transport, protected-context loader, approval store path or decision clock. The trusted orchestrator
-loads the protected approved-digest context and protected `#31` paths, `#32` policy, receipts and approval, obtains a
-fresh live branch observation through `release_authority.verify_branch_ci_checks` using its own trusted reader and
-clock, and only then calls `reconcile_ci_evidence`. The bridge uses the current UTC system clock for receipt,
-authority-window, approval-window and observation-freshness checks, rejects future or stale observations against the
-policy `receipt_max_age_seconds`, requires the observation `decided_at` to fall inside the approval validity window at
-approval and promotion, and uses the current UTC date for staged bundle checks. A worker cannot select its own
-approved context, clock or endpoint through any bridge entry point.
+HTTP reader, transport, protected-context loader or approval store path. The trusted orchestrator loads the
+protected approved-digest context and protected `#31` paths, `#32` policy, receipts and approval, obtains a fresh
+live branch observation through `release_authority.verify_branch_ci_checks` using its own trusted reader and clock,
+and only then calls `reconcile_ci_evidence`. The bridge accepts an optional monotonic clock callable, defaulting to
+real UTC system time, for trusted orchestration and synthetic testing; no CLI time option exists. It uses that clock
+for receipt, authority-window, approval-window and observation-freshness checks, rejects future or stale
+observations against the policy `receipt_max_age_seconds`, requires the observation `decided_at` to fall inside the
+approval validity window at approval and promotion, and uses the clock date for staged bundle checks. After the last
+file read it samples the clock again and revalidates approval and operator designation, branch receipts, the
+observation and the staged sealed bundle with no new reads or network, reporting the completion time as
+`decided_at`; backwards clock movement fails closed. A worker cannot select its own approved context or endpoint
+through any bridge entry point.
 
 The synthetic offline tests are a separate pure testing API and never become a production entry point. They build
 disposable Ed25519, RSA and minisign 0.11 keys, a fake GET-only transport and synthetic GitHub responses in a
 temporary directory, obtain a synthetic observation through the same canonical `verify_branch_ci_checks` hook, and
-pass it to the library API. No test helper constructs an endpoint or clock input for production code.
+pass it to the library API with fake-advancing clocks to exercise expiry during the last read and backwards-time
+refusal. No test helper constructs an endpoint for production code.
 
 Every call requires a closed `release-ci-bridge-approved/v1` context supplied by protected policy or approval
 storage. It pins the raw digests of the `#31` policy, expectations, `ci-receipt.json`, its `.minisig`,
@@ -353,8 +371,24 @@ comparisons at all three phases:
   checks and approval checks;
 - run id, immutable run attempt and check suite id, including the nested live run `event`, `head_branch`,
   `repository_id` and `head_repository_id`, with every nested value matched against the approved policy, signed
-  receipts and approved repository, and exactly one shared run, suite and attempt for the approved CI job set. Any
-  contradictory nested value fails closed;
+  receipts and approved repository, and exactly one shared run, suite and attempt for the approved CI job set. A run
+  identifier cannot mix current attempt numbers or check suite ids across checks. Any contradictory nested value
+  fails closed;
+- exact workflow facts: `verify_branch_ci_checks` extracts job-level reusable workflow `uses` edges from the
+  verified workflow file content at the exact commit and blob OID. The bridge reconciles every
+  `referenced_workflows` entry against those exact workflow facts and resolution rules: local push references use
+  the exact commit and branch ref, pinned remote references use the requested commit, and mutable remote references
+  match their requested ref and resolved `refs/heads` or `refs/tags` ref. Matching includes the exact requested
+  revision, so the same callee path called at different pinned SHAs or with differing branch, tag or local ref
+  kinds is preserved, including local and remote references to the same path at different revisions. Every mutable
+  branch or tag reference in one repository must resolve to one SHA across all files and raw path forms in the run:
+  for example `@master` and `@refs/heads/master` denote the same mutable `refs/heads/master` ref and cannot carry
+  different SHAs. Explicitly pinned SHA references, local references, and different branch and tag refs remain
+  distinct. Duplicate path and SHA entries, contradictory or conflicting SHA entries for one path, conflicting
+  mutable refs and entries ungrounded in the exact workflow uses fail closed. Multiple genuinely distinct
+  references are preserved. This is reference-level
+  corroboration from the verified workflow content and run API only; it is not OIDC token proof and does not prove
+  a job executed the callee commit;
 - successful job ids, names and categories across approved `#31` expectations, signed `ci-receipt.json`, signed
   observations, signed `verification.json`, `#32` inventory categories, authenticated branch receipts, live current
   jobs and approval checks. Skipped, failed, stale, superseded, extra, duplicate or lookalike jobs fail.
@@ -367,11 +401,26 @@ validated receipts with the canonical receipt validation, rechecks revocations, 
 and receipt retraction against the current system clock, and rejects a new run attempt or a changed job, workflow
 blob or check state. `verification` refuses an approval record because none exists before approval.
 
-The bridge in `scripts/release_ci_bridge.py` reconciles branch CI evidence. Its offline tests are in
-`scripts/test_release_ci_bridge.py`. It validates policy through `release_authority` and reads the branch
-observation from `verify_branch_ci_checks`. Before promotion, `release_authority.verify` checks the candidate
-build workflow, publisher callee and runner environments against their separate policy entries. The sealed
-bundle digest and record digest bind those checks to the candidate without rewriting either input.
+Every nested live observation fact is validated closed against the policy, receipts and approved context: the
+check status and conclusion, the job and run status and conclusion, the reusable flag, active publication marker,
+runner fields, referenced workflows, repository owner, check, job, run and suite identities, workflow path, SHA,
+blob and ref, and the complete current-attempt jobs list. Missing, extra, duplicate or contradictory nested values
+fail closed. Comparable receipt, approval and nested observation values use strict typed equality, so JSON `true`
+never matches integer `1` and `false` never matches `0`. The bridge keeps its public APIs separately composable as
+inputs for issue #33:
+`validate_approved_context`, `load_verified_ci_evidence`, `validate_branch_receipts` and `reconcile_ci_evidence`
+each return records, never an authorisation decision. A partial receipt staging result and a bridge phase result
+are inputs to the trusted orchestrator, not permission to promote.
+
+`release_authority.verify` alone is insufficient to authorise promotion: it checks the #32 authority evidence but
+does not load or reconcile the signed #31 candidate evidence. The #33 orchestrator owns mandatory bridge integration
+and the final promotion decision. The bridge in `scripts/release_ci_bridge.py` reconciles branch CI evidence. Its
+offline tests are in `scripts/test_release_ci_bridge.py`. It validates policy through `release_authority` and reads
+the branch observation from `verify_branch_ci_checks`. Before promotion, `release_authority.verify` checks the
+candidate build workflow, publisher callee and runner environments against their separate policy entries. The sealed
+bundle digest and record digest bind those checks to the candidate without rewriting either input. Neither the
+bridge result nor a `verify` result replaces the #33 orchestration, durable ledger reconciliation and remote
+promotion checks.
 
 ### Future production join
 

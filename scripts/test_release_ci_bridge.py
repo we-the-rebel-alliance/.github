@@ -78,6 +78,19 @@ ADAPTER_ID = "isolated-adapter"
 ADAPTER_DIGEST = "ab" * 32
 NOW = datetime.now(timezone.utc).replace(microsecond=0)
 AUDIENCE = "https://github.com/example"
+
+
+class FakeClock:
+    def __init__(self, value: datetime):
+        self.value = value
+        self.samples = 0
+
+    def __call__(self) -> datetime:
+        self.samples += 1
+        return self.value
+
+    def advance(self, **kwargs) -> None:
+        self.value = self.value + timedelta(**kwargs)
 TRUSTED_CHECKS = [
     {"name": "ci", "category": "ci"},
     {"name": "plugin-conformance", "category": "plugin-conformance"},
@@ -1509,6 +1522,490 @@ class ReleaseCiBridgeTests(unittest.TestCase):
             "approval validity window",
         )
 
+    def test_live_observation_nested_facts_jobs_and_contradictions_fail_closed(self):
+        extra_job = {
+            "id": 9002,
+            "name": "extra",
+            "run_id": RUN_ID,
+            "run_attempt": RUN_ATTEMPT,
+            "head_sha": COMMIT,
+            "status": "completed",
+            "conclusion": "success",
+            "check_run_id": 1002,
+        }
+        cases = [
+            (
+                "check status",
+                lambda o: o["branch_checks"][0].update(
+                    {"check_status": "in_progress", "check_conclusion": None}
+                ),
+                "check_status",
+            ),
+            (
+                "check conclusion",
+                lambda o: o["branch_checks"][0].update({"check_conclusion": "failure"}),
+                "check_conclusion",
+            ),
+            (
+                "check reusable",
+                lambda o: o["branch_checks"][0].update({"reusable": True}),
+                "reusable",
+            ),
+            (
+                "active publication job",
+                lambda o: o["branch_checks"][0].update({"active_publication_job": True}),
+                "active_publication_job",
+            ),
+            (
+                "branch runner",
+                lambda o: o["branch_checks"][0].update({"runner": "boxd"}),
+                "runner",
+            ),
+            (
+                "branch runner labels",
+                lambda o: o["branch_checks"][0].update({"runner_labels": ["boxd"]}),
+                "runner",
+            ),
+            (
+                "missing jobs",
+                lambda o: o["branch_checks"][0].pop("jobs"),
+                "missing",
+            ),
+            (
+                "empty jobs",
+                lambda o: o["branch_checks"][0].update({"jobs": []}),
+                "jobs",
+            ),
+            (
+                "nested job failure",
+                lambda o: o["branch_checks"][0]["jobs"][0].update(
+                    {"status": "failure", "conclusion": "failure"}
+                ),
+                "jobs",
+            ),
+            (
+                "nested job wrong commit",
+                lambda o: o["branch_checks"][0]["jobs"][0].update({"head_sha": "f" * 40}),
+                "jobs",
+            ),
+            (
+                "nested job wrong check run",
+                lambda o: o["branch_checks"][0]["jobs"][0].update({"check_run_id": 9999}),
+                "jobs",
+            ),
+            (
+                "extra nested job",
+                lambda o: o["branch_checks"][0]["jobs"].append(copy.deepcopy(extra_job)),
+                "jobs",
+            ),
+            (
+                "missing nested job field",
+                lambda o: o["branch_checks"][0]["jobs"][0].pop("conclusion"),
+                "missing",
+            ),
+            (
+                "extra nested job field",
+                lambda o: o["branch_checks"][0]["jobs"][0].update({"extra": True}),
+                "unknown field",
+            ),
+            (
+                "missing check field",
+                lambda o: o["branch_checks"][0].pop("check_status"),
+                "missing",
+            ),
+            (
+                "extra check field",
+                lambda o: o["branch_checks"][0].update({"extra": True}),
+                "unknown field",
+            ),
+            (
+                "missing run field",
+                lambda o: o["branch_checks"][0]["run"].pop("status"),
+                "missing",
+            ),
+            (
+                "extra run field",
+                lambda o: o["branch_checks"][0]["run"].update({"extra": True}),
+                "unknown field",
+            ),
+            (
+                "nested run active",
+                lambda o: o["branch_checks"][0]["run"].update(
+                    {"status": "in_progress", "conclusion": None}
+                ),
+                "successful completed job",
+            ),
+            (
+                "nested run path",
+                lambda o: o["branch_checks"][0]["run"].update(
+                    {"path": ".github/workflows/other.yml"}
+                ),
+                "workflow",
+            ),
+            (
+                "nested run event",
+                lambda o: o["branch_checks"][0]["run"].update({"event": "pull_request"}),
+                "branch event",
+            ),
+            (
+                "nested run attempt",
+                lambda o: o["branch_checks"][0]["run"].update({"attempt": 2}),
+                "attempt",
+            ),
+            (
+                "nested run suite",
+                lambda o: o["branch_checks"][0]["run"].update({"check_suite_id": 2002}),
+                "suite",
+            ),
+            (
+                "referenced workflows wrong type",
+                lambda o: o["branch_checks"][0].update({"referenced_workflows": "none"}),
+                "referenced_workflows",
+            ),
+            (
+                "repository owner",
+                lambda o: o["repository"]["owner"].update({"id": 999}),
+                "owner",
+            ),
+            (
+                "receipt not object",
+                lambda o: o["ci_authority_receipts"].__setitem__(0, "x"),
+                "receipt",
+            ),
+        ]
+        for label, mutate, expected in cases:
+            with self.subTest(label=label):
+                observation = copy.deepcopy(self.base.observation)
+                mutate(observation)
+                self.assertProblem(
+                    self.base.kwargs("verification", live_observation=observation),
+                    expected,
+                )
+
+    def test_referenced_workflows_grounded_in_exact_uses_and_strict_types(self):
+        older_sha = "1" * 40
+        other_sha = "2" * 40
+        tag_sha = "c" * 40
+        custom_content = (
+            "name: ci\n"
+            "on: push\n"
+            "jobs:\n"
+            "  local_one:\n"
+            "    uses: ./.github/workflows/reusable-one.yml\n"
+            "  local_two:\n"
+            "    uses: ./.github/workflows/reusable-two.yml\n"
+            "  remote_same_path:\n"
+            f"    uses: {REPO}/.github/workflows/reusable-one.yml@{older_sha}\n"
+            "  pinned_one:\n"
+            f"    uses: {CENTRAL_REPO}/{CALLEE_PATH}@{CALLEE_SHA}\n"
+            "  pinned_two:\n"
+            f"    uses: {CENTRAL_REPO}/{CALLEE_PATH}@{other_sha}\n"
+            "  mutable_branch:\n"
+            f"    uses: {CENTRAL_REPO}/.github/workflows/reusable-other.yml@master\n"
+            "  mutable_full_same:\n"
+            f"    uses: {CENTRAL_REPO}/.github/workflows/reusable-other.yml@refs/heads/master\n"
+            "  mutable_full_tag:\n"
+            f"    uses: {CENTRAL_REPO}/.github/workflows/reusable-other.yml@refs/tags/v1\n"
+            "  mutable_other_file:\n"
+            f"    uses: {CENTRAL_REPO}/.github/workflows/reusable-extra.yml@master\n"
+            "  mutable_tag:\n"
+            f"    uses: {CENTRAL_REPO}/.github/workflows/reusable-other.yml@v1\n"
+        ).encode("utf-8")
+        custom_blob = authority.git_blob_oid(custom_content)
+        world = World(workflow_content=custom_content)
+        world.runs[0]["referenced_workflows"] = [
+            {
+                "path": f"{REPO}/.github/workflows/reusable-one.yml@{COMMIT}",
+                "sha": COMMIT,
+                "ref": "refs/heads/master",
+            },
+            {
+                "path": f"{REPO}/.github/workflows/reusable-one.yml@{older_sha}",
+                "sha": older_sha,
+                "ref": "refs/tags/v2",
+            },
+            {
+                "path": f"{REPO}/.github/workflows/reusable-two.yml@{COMMIT}",
+                "sha": COMMIT,
+                "ref": "refs/heads/master",
+            },
+            {
+                "path": f"{CENTRAL_REPO}/{CALLEE_PATH}@{CALLEE_SHA}",
+                "sha": CALLEE_SHA,
+            },
+            {
+                "path": f"{CENTRAL_REPO}/{CALLEE_PATH}@{other_sha}",
+                "sha": other_sha,
+                "ref": "refs/heads/master",
+            },
+            {
+                "path": f"{CENTRAL_REPO}/.github/workflows/reusable-other.yml@master",
+                "sha": "a" * 40,
+                "ref": "refs/heads/master",
+            },
+            {
+                "path": f"{CENTRAL_REPO}/.github/workflows/reusable-other.yml@refs/heads/master",
+                "sha": "a" * 40,
+                "ref": "refs/heads/master",
+            },
+            {
+                "path": f"{CENTRAL_REPO}/.github/workflows/reusable-other.yml@refs/tags/v1",
+                "sha": tag_sha,
+                "ref": "refs/tags/v1",
+            },
+            {
+                "path": f"{CENTRAL_REPO}/.github/workflows/reusable-extra.yml@master",
+                "sha": "a" * 40,
+                "ref": "refs/heads/master",
+            },
+            {
+                "path": f"{CENTRAL_REPO}/.github/workflows/reusable-other.yml@v1",
+                "sha": tag_sha,
+                "ref": "refs/tags/v1",
+            },
+        ]
+        policy = branch_policy_document(workflow_blob_sha=custom_blob)
+        _world, reader, receipts = stage_branch_receipts(policy, world=world)
+        approved = self._approved_for(policy, receipts)
+        approved["workflow_blob_sha"] = custom_blob
+        observation = self.base.observe(policy=policy, reader=reader, receipts=receipts)
+        self.assertEqual(
+            observation["branch_checks"][0]["workflow_uses"],
+            [
+                {"job_id": "local_one", "uses": "./.github/workflows/reusable-one.yml"},
+                {"job_id": "local_two", "uses": "./.github/workflows/reusable-two.yml"},
+                {"job_id": "mutable_branch", "uses": f"{CENTRAL_REPO}/.github/workflows/reusable-other.yml@master"},
+                {"job_id": "mutable_full_same", "uses": f"{CENTRAL_REPO}/.github/workflows/reusable-other.yml@refs/heads/master"},
+                {"job_id": "mutable_full_tag", "uses": f"{CENTRAL_REPO}/.github/workflows/reusable-other.yml@refs/tags/v1"},
+                {"job_id": "mutable_other_file", "uses": f"{CENTRAL_REPO}/.github/workflows/reusable-extra.yml@master"},
+                {"job_id": "mutable_tag", "uses": f"{CENTRAL_REPO}/.github/workflows/reusable-other.yml@v1"},
+                {"job_id": "pinned_one", "uses": f"{CENTRAL_REPO}/{CALLEE_PATH}@{CALLEE_SHA}"},
+                {"job_id": "pinned_two", "uses": f"{CENTRAL_REPO}/{CALLEE_PATH}@{other_sha}"},
+                {"job_id": "remote_same_path", "uses": f"{REPO}/.github/workflows/reusable-one.yml@{older_sha}"},
+            ],
+        )
+        result = bridge.reconcile_ci_evidence(
+            **self.base.kwargs(
+                "verification",
+                branch_policy=policy,
+                branch_receipts=receipts,
+                live_observation=observation,
+                approved_digests=approved,
+            )
+        )
+        self.assertEqual(result["repository"], REPO)
+
+        duplicate = copy.deepcopy(observation)
+        duplicate["branch_checks"][0]["referenced_workflows"].append(
+            copy.deepcopy(duplicate["branch_checks"][0]["referenced_workflows"][0])
+        )
+        self.assertProblem(
+            self.base.kwargs(
+                "verification",
+                branch_policy=policy,
+                branch_receipts=receipts,
+                live_observation=duplicate,
+                approved_digests=approved,
+            ),
+            "duplicate",
+        )
+        contradictory = copy.deepcopy(observation)
+        changed = copy.deepcopy(
+            contradictory["branch_checks"][0]["referenced_workflows"][0]
+        )
+        changed["sha"] = "b" * 40
+        contradictory["branch_checks"][0]["referenced_workflows"].append(changed)
+        self.assertProblem(
+            self.base.kwargs(
+                "verification",
+                branch_policy=policy,
+                branch_receipts=receipts,
+                live_observation=contradictory,
+                approved_digests=approved,
+            ),
+            "contradictory",
+        )
+        missing = copy.deepcopy(observation)
+        missing["branch_checks"][0]["referenced_workflows"].pop(0)
+        self.assertProblem(
+            self.base.kwargs(
+                "verification",
+                branch_policy=policy,
+                branch_receipts=receipts,
+                live_observation=missing,
+                approved_digests=approved,
+            ),
+            "matched 0 referenced workflows",
+        )
+        unmatched = copy.deepcopy(observation)
+        unmatched["branch_checks"][0]["referenced_workflows"].append(
+            {
+                "path": f"{REPO}/.github/workflows/fake.yml@{COMMIT}",
+                "sha": COMMIT,
+                "ref": "refs/heads/master",
+            }
+        )
+        self.assertProblem(
+            self.base.kwargs(
+                "verification",
+                branch_policy=policy,
+                branch_receipts=receipts,
+                live_observation=unmatched,
+                approved_digests=approved,
+            ),
+            "unmatched entries",
+        )
+        # Same mutable resolved ref with different raw path forms or files must keep one SHA.
+        same_ref_conflict = copy.deepcopy(observation)
+        for entry in same_ref_conflict["branch_checks"][0]["referenced_workflows"]:
+            if entry["path"].endswith("reusable-other.yml@refs/heads/master"):
+                entry["sha"] = "d" * 40
+                break
+        self.assertProblem(
+            self.base.kwargs(
+                "verification",
+                branch_policy=policy,
+                branch_receipts=receipts,
+                live_observation=same_ref_conflict,
+                approved_digests=approved,
+            ),
+            "conflicting mutable ref",
+        )
+        other_file_conflict = copy.deepcopy(observation)
+        for entry in other_file_conflict["branch_checks"][0]["referenced_workflows"]:
+            if entry["path"].endswith("reusable-extra.yml@master"):
+                entry["sha"] = "d" * 40
+                break
+        self.assertProblem(
+            self.base.kwargs(
+                "verification",
+                branch_policy=policy,
+                branch_receipts=receipts,
+                live_observation=other_file_conflict,
+                approved_digests=approved,
+            ),
+            "conflicting mutable ref",
+        )
+        # A single check cannot smuggle a reference when the exact workflow has no reusable uses.
+        single = copy.deepcopy(self.base.observation)
+        single["branch_checks"][0]["referenced_workflows"] = [
+            {
+                "path": f"{REPO}/{CI_PATH}@{COMMIT}",
+                "sha": COMMIT,
+                "ref": "refs/heads/master",
+            }
+        ]
+        self.assertProblem(
+            self.base.kwargs("verification", live_observation=single),
+            "exact verified workflow has no reusable uses",
+        )
+        # Strict typed equality keeps JSON true distinct from integer 1 in receipts and approval.
+        typed_receipt = copy.deepcopy(self.base.observation)
+        typed_receipt["ci_authority_receipts"][0]["run_attempt"] = True
+        self.assertProblem(
+            self.base.kwargs("verification", live_observation=typed_receipt),
+            "validated receipts",
+        )
+        typed_approval = self.base.observation_for_approval(self.base.approval)
+        typed_approval["approval"]["checks"][0]["run_attempt"] = True
+        self.assertProblem(
+            self.base.kwargs(
+                "approval",
+                approval=copy.deepcopy(self.base.approval),
+                live_observation=typed_approval,
+            ),
+            "approval does not match",
+        )
+
+    def test_live_observation_requires_unique_attempt_and_suite_per_run(self):
+        policy = branch_policy_document()
+        second_policy_check = copy.deepcopy(
+            policy["repositories"][REPO]["required_checks"][0]
+        )
+        second_policy_check["name"] = "ci2"
+        policy["repositories"][REPO]["required_checks"].append(second_policy_check)
+        policy_digest = authority.digest_json(policy)
+        approved = copy.deepcopy(self.base.approved)
+        approved["branch_policy_digest"] = policy_digest
+        base_check = copy.deepcopy(self.base.observation["branch_checks"][0])
+        base_receipt = copy.deepcopy(self.base.branch_receipts[0])
+
+        def build_observation(attempt: int, suite_id: int) -> tuple[dict, list[dict]]:
+            observation = copy.deepcopy(self.base.observation)
+            observation["policy_digest"] = policy_digest
+            observation["branch_protection"]["checks"].append(
+                {"name": "ci2", "app_id": APP_ID}
+            )
+            second_check = copy.deepcopy(base_check)
+            second_check.update(
+                {
+                    "name": "ci2",
+                    "check_run_id": 1002,
+                    "check_suite_id": suite_id,
+                    "job_id": 9002,
+                    "job_name": "ci2",
+                    "job_check_run_url": (
+                        f"https://api.github.com/repos/{REPO}/check-runs/1002"
+                    ),
+                    "run_attempt": attempt,
+                }
+            )
+            second_check["run"]["attempt"] = attempt
+            second_check["run"]["check_suite_id"] = suite_id
+            second_check["jobs"] = [
+                {
+                    "id": 9002,
+                    "name": "ci2",
+                    "run_id": RUN_ID,
+                    "run_attempt": attempt,
+                    "head_sha": COMMIT,
+                    "status": "completed",
+                    "conclusion": "success",
+                    "check_run_id": 1002,
+                }
+            ]
+            second_receipt = copy.deepcopy(base_receipt)
+            second_receipt.update(
+                {
+                    "check_name": "ci2",
+                    "check_run_id": 1002,
+                    "check_suite_id": suite_id,
+                    "run_check_suite_id": suite_id,
+                    "job_id": 9002,
+                    "job_name": "ci2",
+                    "job_check_run_url": (
+                        f"https://api.github.com/repos/{REPO}/check-runs/1002"
+                    ),
+                    "run_attempt": attempt,
+                }
+            )
+            observation["branch_checks"].append(second_check)
+            observation["ci_authority_receipts"] = [
+                copy.deepcopy(base_receipt),
+                second_receipt,
+            ]
+            return observation, [copy.deepcopy(base_receipt), second_receipt]
+
+        for attempt, suite_id, expected in (
+            (2, SUITE_ID, "mixes current attempts"),
+            (RUN_ATTEMPT, 2002, "mixes check suites"),
+        ):
+            with self.subTest(attempt=attempt, suite_id=suite_id):
+                observation, receipts = build_observation(attempt, suite_id)
+                with self.assertRaisesRegex(bridge.Problem, expected):
+                    bridge._validate_live_observation(
+                        observation,
+                        approved=approved,
+                        branch_policy=policy,
+                        repo=REPO,
+                        repo_id=REPO_ID,
+                        commit=COMMIT,
+                        receipts=receipts,
+                        approval_obj=None,
+                        phase="verification",
+                        current_time=NOW,
+                    )
+
     def test_commit_ref_event_and_repository_mismatches_fail_closed(self):
         # A validly re-signed #32 receipt for another commit is refused by the current-run binding.
         clean = copy.deepcopy(self.base.branch_receipts[0])
@@ -1819,6 +2316,76 @@ class ReleaseCiBridgeTests(unittest.TestCase):
             ),
             "revoked",
         )
+        # Build workflow commit sha revocation is enforced independently of the branch workflow commit.
+        build_sha = "b" * 40
+        policy = branch_policy_document()
+        policy["repositories"][REPO]["build"]["commit"] = build_sha
+        policy["revocations"]["workflow_shas"] = [build_sha]
+        receipt = re_sign_receipt(
+            copy.deepcopy(self.base.branch_receipts[0]),
+            {"policy_digest": authority.digest_json(policy)},
+        )
+        self.assertProblem(
+            self.base.kwargs(
+                "verification",
+                branch_policy=policy,
+                branch_receipts=[receipt],
+                approved_digests=self._approved_for(policy, [receipt]),
+            ),
+            "build workflow OID is revoked",
+        )
+
+    def test_approval_operator_designation_is_checked_at_issuance_and_decision(self):
+        operator = {
+            "login": "alice",
+            "id": 42,
+            "role": "owner",
+            "git_names": ["Alice Example"],
+            "git_emails": ["alice@example.invalid"],
+            "not_before": iso(NOW - timedelta(minutes=3)),
+        }
+        policy = branch_policy_document(operator=operator)
+        approval = copy.deepcopy(self.base.approval)
+        approval["policy_digest"] = authority.digest_json(policy)
+        approval["issued_at"] = iso(NOW - timedelta(minutes=5))
+        approval["expires_at"] = iso(NOW + timedelta(minutes=30))
+        approved = copy.deepcopy(self.base.approved)
+        approved["branch_policy_digest"] = authority.digest_json(policy)
+        self.assertProblem(
+            self.base.kwargs(
+                "approval",
+                branch_policy=policy,
+                approved_digests=approved,
+                approval=approval,
+                live_observation=self.base.observation_for_approval(approval),
+            ),
+            "not active yet",
+        )
+        operator = {
+            "login": "alice",
+            "id": 42,
+            "role": "owner",
+            "git_names": ["Alice Example"],
+            "git_emails": ["alice@example.invalid"],
+            "expires_at": iso(NOW - timedelta(minutes=1)),
+        }
+        policy = branch_policy_document(operator=operator)
+        approval = copy.deepcopy(self.base.approval)
+        approval["policy_digest"] = authority.digest_json(policy)
+        approval["issued_at"] = iso(NOW - timedelta(minutes=5))
+        approval["expires_at"] = iso(NOW + timedelta(minutes=30))
+        approved = copy.deepcopy(self.base.approved)
+        approved["branch_policy_digest"] = authority.digest_json(policy)
+        self.assertProblem(
+            self.base.kwargs(
+                "approval",
+                branch_policy=policy,
+                approved_digests=approved,
+                approval=approval,
+                live_observation=self.base.observation_for_approval(approval),
+            ),
+            "expired",
+        )
 
     def test_requires_distinct_issuer_identities_and_actual_key_material(self):
         # Honest paired issuers are distinct in both name and actual Ed25519 key material.
@@ -1916,6 +2483,11 @@ class ReleaseCiBridgeTests(unittest.TestCase):
         self.assertNotIn(
             "today", inspect.signature(bridge.load_verified_ci_evidence).parameters
         )
+        self.assertIn("clock", reconcile_parameters)
+        self.assertIn("clock", inspect.signature(bridge.validate_branch_receipts).parameters)
+        self.assertIn(
+            "clock", inspect.signature(bridge.load_verified_ci_evidence).parameters
+        )
         # Stale or future live observations and receipt mismatches fail closed against the system clock.
         stale = copy.deepcopy(self.base.observation)
         stale["decided_at"] = iso(NOW - timedelta(hours=2))
@@ -1953,6 +2525,108 @@ class ReleaseCiBridgeTests(unittest.TestCase):
                 live_observation=copy.deepcopy(self.base.observation),
             ),
             "approval does not match",
+        )
+
+    def test_clock_revalidation_after_reads_backwards_and_preservation(self):
+        from unittest import mock
+
+        original_loader = seal.load_verification_package
+
+        def advancing_loader(clock, **delta):
+            def load(*args, **kwargs):
+                result = original_loader(*args, **kwargs)
+                clock.advance(**delta)
+                return result
+
+            return load
+
+        # Approval expiry during the last bridge file read is rejected in the final completion pass.
+        clock = FakeClock(NOW)
+        approval = copy.deepcopy(self.base.approval)
+        approval["issued_at"] = iso(NOW - timedelta(minutes=5))
+        approval["expires_at"] = iso(NOW + timedelta(minutes=10))
+        observation = self.base.observation_for_approval(approval)
+        with mock.patch.object(
+            seal,
+            "load_verification_package",
+            side_effect=advancing_loader(clock, minutes=15),
+        ):
+            self.assertProblem(
+                self.base.kwargs(
+                    "approval",
+                    approval=approval,
+                    live_observation=observation,
+                    clock=clock,
+                ),
+                "expired",
+            )
+
+        # Branch receipt authority expiry during reads is rejected in the final completion pass.
+        policy = branch_policy_document(
+            authority_expires_at=iso(NOW + timedelta(minutes=10))
+        )
+        _world, reader, receipts = stage_branch_receipts(policy)
+        approved = self._approved_for(policy, receipts)
+        observation = self.base.observe(
+            policy=policy, reader=reader, receipts=receipts
+        )
+        clock = FakeClock(NOW)
+        with mock.patch.object(
+            seal,
+            "load_verification_package",
+            side_effect=advancing_loader(clock, minutes=15),
+        ):
+            self.assertProblem(
+                self.base.kwargs(
+                    "verification",
+                    branch_policy=policy,
+                    branch_receipts=receipts,
+                    live_observation=observation,
+                    approved_digests=approved,
+                    clock=clock,
+                ),
+                "expired",
+            )
+
+        # Live observation freshness is revalidated at completion, not at the pre-read sample.
+        clock = FakeClock(NOW)
+        with mock.patch.object(
+            seal,
+            "load_verification_package",
+            side_effect=advancing_loader(clock, hours=2),
+        ):
+            self.assertProblem(
+                self.base.kwargs("verification", clock=clock),
+                "stale",
+            )
+
+        class BackwardsClock:
+            def __init__(self):
+                self.calls = 0
+
+            def __call__(self):
+                self.calls += 1
+                return NOW if self.calls == 1 else NOW - timedelta(seconds=1)
+
+        self.assertProblem(
+            self.base.kwargs("verification", clock=BackwardsClock()),
+            "clock moved backwards",
+        )
+
+        # The completion clock is the injected clock, and result decided_at is the completion time.
+        clock = FakeClock(NOW + timedelta(minutes=5))
+        result = bridge.reconcile_ci_evidence(
+            **self.base.kwargs(
+                "approval",
+                approval=copy.deepcopy(self.base.approval),
+                live_observation=copy.deepcopy(self.base.approval_observation),
+                clock=clock,
+            )
+        )
+        self.assertGreaterEqual(clock.samples, 2)
+        self.assertEqual(result["decided_at"], iso(NOW + timedelta(minutes=5)))
+        self.assertNotEqual(
+            result["decided_at"], self.base.approval_observation["decided_at"]
         )
 
     def test_no_self_asserted_proof_and_canonical_validator_use(self):

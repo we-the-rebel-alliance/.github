@@ -16,7 +16,7 @@ import sys
 import tempfile
 import unittest
 import urllib.parse
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import jwt
@@ -36,6 +36,19 @@ NEGATIVE = json.loads((VECTORS / "negative.json").read_text(encoding="utf-8"))
 POS_BY_ID = {case["id"]: case for case in POSITIVE["cases"]}
 
 NOW = datetime(2026, 12, 22, 12, 30, 0, tzinfo=timezone.utc)
+
+
+class FakeClock:
+    def __init__(self, value: datetime):
+        self.value = value
+        self.samples = 0
+
+    def __call__(self) -> datetime:
+        self.samples += 1
+        return self.value
+
+    def advance(self, **kwargs) -> None:
+        self.value = self.value + timedelta(**kwargs)
 
 
 def iso(value: datetime) -> str:
@@ -871,6 +884,7 @@ class ScriptedTransport(authority.Transport):
 
 def run_verify(fixture: dict, **overrides):
     phase = overrides.pop("phase", "promotion")
+    clock = overrides.pop("clock", None)
     if "oidc_tokens" in overrides:
         oidc_tokens = overrides.pop("oidc_tokens")
     else:
@@ -893,8 +907,11 @@ def run_verify(fixture: dict, **overrides):
         "ledger_value": overrides.pop("ledger_value", fixture.get("ledger")),
         "oidc_tokens": oidc_tokens,
         "jwks": fixture["jwks"],
-        "now": fixture["now"],
     }
+    if clock is None:
+        arguments["now"] = fixture["now"]
+    else:
+        arguments["clock"] = clock
     arguments.update(overrides)
     return authority.verify(**arguments)
 
@@ -903,20 +920,27 @@ def stage_receipts(
     fixture: dict,
     *,
     now: datetime | None = None,
+    clock=None,
     tokens: list[str] | None = None,
     signing_key=CI_AUTHORITY_PRIVATE,
     policy: dict | None = None,
 ) -> list[dict]:
+    arguments = {
+        "oidc_tokens": [fixture["branch_token"]] if tokens is None else tokens,
+        "signing_key": signing_key,
+        "authority_id": CI_AUTHORITY_ID,
+        "jwks": fixture["jwks"],
+    }
+    if clock is None:
+        arguments["now"] = now or fixture["now"]
+    else:
+        arguments["clock"] = clock
     return authority.stage_ci_authority_receipts(
         policy if policy is not None else fixture["policy"],
         TARGET_REPO,
         COMMIT,
         fixture["reader"],
-        oidc_tokens=[fixture["branch_token"]] if tokens is None else tokens,
-        signing_key=signing_key,
-        authority_id=CI_AUTHORITY_ID,
-        jwks=fixture["jwks"],
-        now=now or fixture["now"],
+        **arguments,
     )
 
 
@@ -2696,6 +2720,61 @@ class CiAuthorityReceiptTests(unittest.TestCase):
                 ci_authority_receipts=[receipts[0]],
             )
 
+    def test_receipt_staging_and_branch_hook_enforce_all_revocations_and_operator_issuance(self):
+        for sha, message in (
+            (COMMIT, "branch CI workflow commit OID is revoked"),
+            (BUILD_SHA, "build workflow OID is revoked"),
+            (CALLEE_SHA, "publisher callee workflow OID is revoked"),
+        ):
+            with self.subTest(stage_revocation=sha):
+                fixture = make_fixture(phase="approval")
+                fixture["policy"]["revocations"]["workflow_shas"] = [sha]
+                add_ci_authority(fixture)
+                with self.assertRaisesRegex(authority.Problem, message):
+                    stage_receipts(fixture)
+
+        for sha, message in (
+            (BUILD_SHA, "build workflow OID is revoked"),
+            (COMMIT, "branch CI workflow commit OID is revoked"),
+            (CALLEE_SHA, "publisher callee workflow OID is revoked"),
+        ):
+            with self.subTest(hook_revocation=sha):
+                fixture = make_fixture(phase="approval")
+                add_ci_authority(fixture)
+                receipts = stage_receipts(fixture)
+                fixture["policy"]["revocations"]["workflow_shas"] = [sha]
+                fixture["approval"]["policy_digest"] = authority.digest_json(
+                    fixture["policy"]
+                )
+                with self.assertRaisesRegex(authority.Problem, message):
+                    authority.verify_branch_ci_checks(
+                        fixture["policy"],
+                        TARGET_REPO,
+                        COMMIT,
+                        fixture["reader"],
+                        ci_authority_receipts=receipts,
+                        approval_value=fixture["approval"],
+                        now=fixture["now"],
+                    )
+
+        fixture = make_fixture(phase="approval")
+        add_ci_authority(fixture)
+        receipts = stage_receipts(fixture)
+        fixture["policy"]["repositories"][TARGET_REPO]["operators"][0]["not_before"] = (
+            "2026-12-22T12:10:00Z"
+        )
+        fixture["approval"]["policy_digest"] = authority.digest_json(fixture["policy"])
+        with self.assertRaisesRegex(authority.Problem, "not active yet|operator designation"):
+            authority.verify_branch_ci_checks(
+                fixture["policy"],
+                TARGET_REPO,
+                COMMIT,
+                fixture["reader"],
+                ci_authority_receipts=receipts,
+                approval_value=fixture["approval"],
+                now=fixture["now"],
+            )
+
     def test_later_resume_and_promotion_use_receipt_while_tokens_and_approval_stay_fresh(self):
         promotion_time = datetime(2026, 12, 22, 12, 50, 0, tzinfo=timezone.utc)
         fixture = make_fixture(
@@ -2967,10 +3046,10 @@ class CiAuthorityReceiptTests(unittest.TestCase):
                         "--signing-key-file", str(key_path),
                         "--oidc-token-file", str(paths["branch_token"]),
                         "--out", str(receipt_path),
-                        "--now", "2026-12-22T12:30:00Z",
                     ],
                     api_transport=fixture["reader"].transport,
                     oidc_transport=JwksTransport(),
+                    clock=lambda: NOW,
                 )
             self.assertEqual(code, 0)
             rendered = output.getvalue()
@@ -2992,10 +3071,10 @@ class CiAuthorityReceiptTests(unittest.TestCase):
                         "--receipts", str(paths["receipts"]),
                         "--ci-receipt-file", str(receipt_path),
                         "--phase", "approval",
-                        "--now", "2026-12-22T12:30:00Z",
                     ],
                     api_transport=fixture["reader"].transport,
                     oidc_transport=JwksTransport(),
+                    clock=lambda: NOW,
                 )
             self.assertEqual(code, 0)
             rendered = output.getvalue()
@@ -3037,6 +3116,23 @@ class TagAndMasterTests(unittest.TestCase):
             with self.subTest(message=message):
                 with self.assertRaisesRegex(authority.Problem, message):
                     run_verify(fixture)
+
+    def test_tag_expiry_boundary_is_exclusive_for_new_and_resume(self):
+        fixture = make_fixture(phase="promotion")
+        fixture["world"].tag_object["tagger"]["date"] = "2026-12-22T13:00:00Z"
+        with self.assertRaisesRegex(authority.Problem, "outside the approval validity window"):
+            run_verify(fixture)
+        fixture = make_fixture(
+            phase="promotion",
+            resume=True,
+            approval_issued_at="2026-12-22T12:25:00Z",
+            approval_expires_at="2026-12-22T13:00:00Z",
+            auth_issued_at="2026-12-22T11:55:00Z",
+            auth_expires_at="2026-12-22T12:20:00Z",
+        )
+        fixture["world"].tag_object["tagger"]["date"] = "2026-12-22T12:20:00Z"
+        with self.assertRaisesRegex(authority.Problem, "outside the approval validity window"):
+            run_verify(fixture)
 
     def test_tag_allocation_rejects_existing_missing_malformed_skipped_and_duplicate_tags(self):
         fixture = make_fixture(phase="approval")
@@ -3118,6 +3214,91 @@ class ApprovalRecordTests(unittest.TestCase):
                 with self.assertRaisesRegex(authority.Problem, message):
                     run_verify(fixture)
 
+    def test_approval_operator_must_be_designated_at_issuance_and_decision_including_resume(self):
+        # A new approval issued before the operator designation starts is refused even at a later decision time.
+        for phase in ("approval", "promotion"):
+            with self.subTest(phase=phase):
+                fixture = make_fixture(phase=phase)
+                fixture["policy"]["repositories"][TARGET_REPO]["operators"][0]["not_before"] = (
+                    "2026-12-22T12:10:00Z"
+                )
+                fixture["approval"]["policy_digest"] = authority.digest_json(fixture["policy"])
+                with self.assertRaisesRegex(
+                    authority.Problem, "not active yet|operator designation"
+                ):
+                    run_verify(
+                        fixture,
+                        phase=phase,
+                        oidc_tokens=(
+                            [fixture["branch_token"], fixture["token"]]
+                            if phase == "promotion"
+                            else [fixture["branch_token"]]
+                        ),
+                    )
+        # Once the designation window covers the issuance and the decision, the same approval passes.
+        fixture = make_fixture(phase="approval")
+        fixture["policy"]["repositories"][TARGET_REPO]["operators"][0]["not_before"] = (
+            "2026-12-22T12:00:00Z"
+        )
+        fixture["approval"]["policy_digest"] = authority.digest_json(fixture["policy"])
+        run_verify(fixture, phase="approval", oidc_tokens=[fixture["branch_token"]])
+
+        # A fresh resume approval uses a new operator and is checked at its own issuance and decision.
+        fixture = make_fixture(
+            phase="approval",
+            resume=True,
+            approval_issued_at="2026-12-22T12:25:00Z",
+            approval_expires_at="2026-12-22T13:00:00Z",
+        )
+        fixture["policy"]["repositories"][TARGET_REPO]["operators"].append(
+            {
+                "login": "bob",
+                "id": 99,
+                "role": "delegate",
+                "git_names": ["Bob Delegate"],
+                "git_emails": ["bob@example.invalid"],
+                "not_before": "2026-12-22T12:30:00Z",
+            }
+        )
+        fixture["approval"]["operator"] = {"login": "bob", "id": 99}
+        fixture["approval"]["policy_digest"] = authority.digest_json(fixture["policy"])
+        fixture["world"].check_runs = [
+            run for run in fixture["world"].check_runs if run["id"] == 1001
+        ]
+        fixture["world"].suites = [
+            suite for suite in fixture["world"].suites if suite["id"] == 2001
+        ]
+        fixture["world"].runs = [run for run in fixture["world"].runs if run["id"] == 3001]
+        fixture["world"].jobs = {(3001, 1): fixture["world"].jobs[(3001, 1)]}
+        with self.assertRaisesRegex(authority.Problem, "not active yet|operator designation"):
+            run_verify(fixture, phase="approval", oidc_tokens=[fixture["branch_token"]])
+
+        # The historic immutable original approval keeps its own issuance window; a fresh resume operator may be
+        # current while the original operator designation has expired after the tag was created.
+        fixture = make_fixture(
+            phase="promotion",
+            resume=True,
+            approval_issued_at="2026-12-22T12:25:00Z",
+            approval_expires_at="2026-12-22T13:00:00Z",
+        )
+        fixture["policy"]["repositories"][TARGET_REPO]["operators"][0]["expires_at"] = (
+            "2026-12-22T12:15:00Z"
+        )
+        fixture["policy"]["repositories"][TARGET_REPO]["operators"].append(
+            {
+                "login": "bob",
+                "id": 99,
+                "role": "delegate",
+                "git_names": ["Bob Delegate"],
+                "git_emails": ["bob@example.invalid"],
+            }
+        )
+        fixture["approval"]["operator"] = {"login": "bob", "id": 99}
+        fixture["approval"]["policy_digest"] = authority.digest_json(fixture["policy"])
+        result = run_verify(fixture)
+        self.assertEqual(result["operator"]["login"], "bob")
+        self.assertEqual(result["tag_authorization"]["operator"]["login"], "alice")
+
     def test_approval_profile_policy_and_revocation_bindings_fail(self):
         fixture = make_fixture()
         fixture["approval"]["profile"] = "plugin"
@@ -3137,6 +3318,28 @@ class ApprovalRecordTests(unittest.TestCase):
         fixture["approval"]["policy_digest"] = authority.digest_json(fixture["policy"])
         with self.assertRaisesRegex(authority.Problem, "revoked"):
             run_verify(fixture)
+        fixture = make_fixture()
+        fixture["policy"]["revocations"]["workflow_shas"] = [BUILD_SHA]
+        fixture["approval"]["policy_digest"] = authority.digest_json(fixture["policy"])
+        with self.assertRaisesRegex(authority.Problem, "build workflow OID is revoked"):
+            run_verify(fixture)
+        for phase in ("approval", "promotion"):
+            with self.subTest(branch_revocation_phase=phase):
+                fixture = make_fixture(phase=phase)
+                fixture["policy"]["revocations"]["workflow_shas"] = [COMMIT]
+                fixture["approval"]["policy_digest"] = authority.digest_json(fixture["policy"])
+                with self.assertRaisesRegex(
+                    authority.Problem, "branch CI workflow commit OID is revoked"
+                ):
+                    run_verify(
+                        fixture,
+                        phase=phase,
+                        oidc_tokens=(
+                            [fixture["branch_token"], fixture["token"]]
+                            if phase == "promotion"
+                            else [fixture["branch_token"]]
+                        ),
+                    )
         fixture = make_fixture()
         fixture["approval"]["master_commit"] = "d" * 40
         with self.assertRaisesRegex(authority.Problem, "master_commit"):
@@ -3412,6 +3615,150 @@ class SealAttestationReceiptTests(unittest.TestCase):
         fixture["approval"]["dependencies"].append(copy.deepcopy(STAGED_DEPENDENCY))
         with self.assertRaisesRegex(authority.Problem, "repeats"):
             run_verify(fixture)
+
+
+class DecisionClockTests(unittest.TestCase):
+    class AdvancingTransport(authority.Transport):
+        def __init__(self, inner, clock, **delta):
+            self.inner = inner
+            self.clock = clock
+            self.delta = delta
+
+        def get(self, url, headers):
+            response = self.inner.get(url, headers)
+            self.clock.advance(**self.delta)
+            return response
+
+    class AdvancingJwksTransport(authority.Transport):
+        def __init__(self, clock, **delta):
+            self.clock = clock
+            self.delta = delta
+
+        def get(self, url, headers):
+            self.clock.advance(**self.delta)
+            return authority.RawResponse(200, {}, json.dumps(JWKS).encode("utf-8"))
+
+    def test_expiry_during_last_reads_is_revalidated_at_completion(self):
+        cases = [
+            (
+                "approval",
+                lambda f: (
+                    f["approval"].update({"expires_at": "2026-12-22T12:35:00Z"}),
+                ),
+                "approval has expired",
+            ),
+            (
+                "operator",
+                lambda f: (
+                    f["policy"]["repositories"][TARGET_REPO]["operators"][0].update(
+                        {"expires_at": "2026-12-22T12:35:00Z"}
+                    ),
+                    f["approval"].update(
+                        {"policy_digest": authority.digest_json(f["policy"])}
+                    ),
+                ),
+                "expired",
+            ),
+        ]
+        for label, mutate, expected in cases:
+            with self.subTest(label=label):
+                fixture = make_fixture(phase="approval")
+                mutate(fixture)
+                clock = FakeClock(NOW)
+                fixture["reader"] = authority.GitHubReader(
+                    self.AdvancingTransport(
+                        fixture["reader"].transport, clock, minutes=5
+                    )
+                )
+                with self.assertRaisesRegex(authority.Problem, expected):
+                    run_verify(
+                        fixture,
+                        phase="approval",
+                        oidc_tokens=[fixture["branch_token"]],
+                        clock=clock,
+                    )
+
+        # JWT expires during the final JWKS retrieval read.
+        fixture = make_fixture(phase="promotion")
+        clock = FakeClock(NOW)
+        with self.assertRaisesRegex(authority.Problem, "expired"):
+            run_verify(
+                fixture,
+                jwks=None,
+                jwks_transport=self.AdvancingJwksTransport(clock, minutes=15),
+                clock=clock,
+            )
+
+        # Staging verifies tokens after the last GitHub read rather than at entry.
+        fixture = make_fixture(phase="approval")
+        add_ci_authority(fixture)
+        clock = FakeClock(NOW)
+        fixture["reader"] = authority.GitHubReader(
+            self.AdvancingTransport(fixture["reader"].transport, clock, minutes=5)
+        )
+        with self.assertRaisesRegex(authority.Problem, "expired"):
+            stage_receipts(fixture, clock=clock)
+
+        # The branch hook revalidates approval/operator designation after its final read.
+        fixture = make_fixture(phase="approval")
+        fixture["policy"]["repositories"][TARGET_REPO]["operators"][0]["expires_at"] = (
+            "2026-12-22T12:35:00Z"
+        )
+        fixture["approval"]["policy_digest"] = authority.digest_json(fixture["policy"])
+        add_ci_authority(fixture)
+        receipts = stage_receipts(fixture, now=NOW)
+        clock = FakeClock(NOW)
+        advancing_reader = authority.GitHubReader(
+            self.AdvancingTransport(fixture["reader"].transport, clock, minutes=5)
+        )
+        with self.assertRaisesRegex(authority.Problem, "expired"):
+            authority.verify_branch_ci_checks(
+                fixture["policy"],
+                TARGET_REPO,
+                COMMIT,
+                advancing_reader,
+                ci_authority_receipts=receipts,
+                approval_value=fixture["approval"],
+                clock=clock,
+            )
+
+    def test_backwards_clock_and_clock_preservation(self):
+        class BackwardsClock:
+            def __init__(self):
+                self.calls = 0
+
+            def __call__(self):
+                self.calls += 1
+                return NOW if self.calls == 1 else NOW - timedelta(seconds=1)
+
+        fixture = make_fixture(phase="approval")
+        with self.assertRaisesRegex(authority.Problem, "clock moved backwards"):
+            run_verify(
+                fixture,
+                phase="approval",
+                oidc_tokens=[fixture["branch_token"]],
+                clock=BackwardsClock(),
+            )
+
+        fixture = make_fixture(phase="approval")
+        clock = FakeClock(NOW)
+        fixture["reader"] = authority.GitHubReader(
+            self.AdvancingTransport(fixture["reader"].transport, clock, seconds=1)
+        )
+        result = run_verify(
+            fixture,
+            phase="approval",
+            oidc_tokens=[fixture["branch_token"]],
+            clock=clock,
+        )
+        self.assertGreater(clock.value, NOW)
+        self.assertGreaterEqual(clock.samples, 2)
+        self.assertEqual(
+            result["decided_at"], authority._format_timestamp(clock.value)
+        )
+        self.assertNotEqual(
+            result["decided_at"], authority._format_timestamp(NOW)
+        )
 
 
 class ResumeAuthorizationTests(unittest.TestCase):
@@ -4311,10 +4658,10 @@ class CliAndProofTests(unittest.TestCase):
                         "--oidc-token-file", str(paths["branch_token"]),
                         "--oidc-token-file", str(paths["token"]),
                         "--phase", "promotion",
-                        "--now", "2026-12-22T12:30:00Z",
                     ],
                     api_transport=fixture["reader"].transport,
                     oidc_transport=JwksTransport(),
+                    clock=lambda: NOW,
                 )
             self.assertEqual(code, 0)
             rendered = output.getvalue()
@@ -4330,10 +4677,10 @@ class CliAndProofTests(unittest.TestCase):
                         "--run-id", "3002",
                         "--check-run-id", "1002",
                         "--token-file", str(paths["token"]),
-                        "--now", "2026-12-22T12:30:00Z",
                     ],
                     api_transport=fixture["reader"].transport,
                     oidc_transport=JwksTransport(),
+                    clock=lambda: NOW,
                 )
             self.assertEqual(code, 0)
             rendered = output.getvalue()
@@ -4353,14 +4700,30 @@ class CliAndProofTests(unittest.TestCase):
                         "--receipts", str(paths["receipts"]),
                         "--oidc-token-file", str(paths["branch_token"]),
                         "--oidc-token-file", str(paths["token"]),
-                        "--now", "2026-12-22T12:30:00Z",
                     ],
                     api_transport=fixture["reader"].transport,
                     oidc_transport=JwksTransport(),
+                    clock=lambda: NOW,
                 )
             self.assertEqual(code, 1)
             self.assertIn("unknown fields", errors.getvalue())
             self.assertNotIn(fixture["token"], errors.getvalue())
+
+    def test_no_frozen_cli_time_option(self):
+        import contextlib
+        import io
+
+        errors = io.StringIO()
+        with contextlib.redirect_stderr(errors):
+            with self.assertRaises(SystemExit):
+                authority.main(
+                    [
+                        "prove-callee",
+                        "--repo", TARGET_REPO,
+                        "--run-id", "3002",
+                        "--now", "2026-12-22T12:30:00Z",
+                    ]
+                )
 
     def test_docs_reference_official_apis_and_pending_canary(self):
         page = HERE.parent / "docs" / "reference" / "release-authority.md"

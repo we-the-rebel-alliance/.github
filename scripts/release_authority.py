@@ -16,7 +16,9 @@ record whose 64-hex digest matches the immutable accepted #30 ledger evidence an
 ambiguous, stale, skipped, failed, superseded or lookalike evidence fails closed.
 
 The final workflow integration, the shared schema types, the seal producer and the durable ledger are owned by the
-other release lanes. This module keeps those joins as closed, explicit records and adapters.
+other release lanes. This module keeps those joins as closed, explicit records and adapters. `verify` alone is not
+sufficient to authorise promotion: it does not load or reconcile the signed #31 candidate evidence. Issue #33 owns
+that mandatory bridge integration, the durable ledger and the final promotion decision.
 
 Run: python3 scripts/release_authority.py --help
 """
@@ -35,9 +37,10 @@ import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import jwt
+import yaml
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
@@ -267,6 +270,52 @@ def _now(value: datetime | None) -> datetime:
     return value.astimezone(timezone.utc)
 
 
+class _DecisionClock:
+    """Monotonic-invocation decision clock that rejects backwards time."""
+
+    def __init__(self, source: Callable[[], datetime]):
+        if not callable(source):
+            raise Problem("clock must be callable")
+        self._source = source
+        self._last: datetime | None = None
+
+    def sample(self) -> datetime:
+        value = self._source()
+        if not isinstance(value, datetime):
+            raise Problem("the decision clock did not return a datetime")
+        if value.tzinfo is None:
+            raise Problem("the decision clock must be timezone aware")
+        value = value.astimezone(timezone.utc)
+        if self._last is not None and value < self._last:
+            raise Problem("the decision clock moved backwards")
+        self._last = value
+        return value
+
+    def __call__(self) -> datetime:
+        return self.sample()
+
+
+def _resolve_clock(
+    now: datetime | Callable[[], datetime] | None = None,
+    clock: Callable[[], datetime] | None = None,
+) -> _DecisionClock:
+    if now is not None and clock is not None:
+        raise Problem("pass either now or clock, not both")
+    selected: Any = clock if clock is not None else now
+    if isinstance(selected, _DecisionClock):
+        return selected
+    if selected is None:
+        return _DecisionClock(lambda: datetime.now(timezone.utc))
+    if isinstance(selected, datetime):
+        if selected.tzinfo is None:
+            raise Problem("now must be timezone aware")
+        fixed = selected.astimezone(timezone.utc)
+        return _DecisionClock(lambda: fixed)
+    if callable(selected):
+        return _DecisionClock(selected)
+    raise Problem("now must be a timezone-aware datetime or clock")
+
+
 def _seconds_between(earlier: datetime, later: datetime) -> float:
     return (later - earlier).total_seconds()
 
@@ -346,6 +395,32 @@ def _validate_revocations(value: Any) -> dict[str, Any]:
         if len(set(authority_ids)) != len(authority_ids):
             raise Problem("policy.revocations.ci_authority_ids has duplicates")
     return rev
+
+
+def _check_policy_revocations(
+    policy: dict[str, Any],
+    repo: str,
+    *,
+    branch_commit: str | None = None,
+    callee_sha: str | None = None,
+    build_commit: str | None = None,
+) -> None:
+    """Enforce every repository and workflow SHA revocation on every authority path.
+
+    The branch CI workflow, the central publisher callee and the independently reviewed build workflow are
+    separate identities. A decision, receipt staging call, branch observation hook or bridge reconciliation must
+    reject revocation of any of them, not only the subset that path happens to name directly.
+    """
+    revocations = policy["revocations"]
+    if repo.casefold() in {item.casefold() for item in revocations["repositories"]}:
+        raise Problem(f"repository {repo!r} is revoked by policy")
+    revoked = set(revocations["workflow_shas"])
+    if branch_commit is not None and branch_commit in revoked:
+        raise Problem("the branch CI workflow commit OID is revoked by policy")
+    if callee_sha is not None and callee_sha in revoked:
+        raise Problem("the publisher callee workflow OID is revoked by policy")
+    if build_commit is not None and build_commit in revoked:
+        raise Problem("the build workflow OID is revoked by policy")
 
 
 def _decode_ed25519_public_key(value: Any, where: str) -> bytes:
@@ -446,6 +521,39 @@ def _inventory_entry(policy: dict[str, Any], repo: str) -> dict[str, Any]:
         if entry["repository"] == repo:
             return entry
     raise Problem(f"policy.inventory has no entry for {repo!r}")
+
+
+def _workflow_job_uses(content: bytes, where: str) -> list[dict[str, str]]:
+    """Extract exact job-level reusable workflow `uses` edges from verified workflow bytes."""
+    try:
+        document = yaml.safe_load(content.decode("utf-8"))
+    except (UnicodeDecodeError, yaml.YAMLError) as error:
+        raise Problem(f"{where} is not valid UTF-8 workflow YAML") from error
+    if document is None:
+        return []
+    if not isinstance(document, dict):
+        raise Problem(f"{where} workflow root is not a mapping")
+    jobs = document.get("jobs")
+    if jobs is None:
+        return []
+    if not isinstance(jobs, dict):
+        raise Problem(f"{where} workflow jobs is not a mapping")
+    uses_entries: list[dict[str, str]] = []
+    for job_id, job in jobs.items():
+        if not isinstance(job_id, str) or not job_id:
+            raise Problem(f"{where} workflow has an invalid job id")
+        if not isinstance(job, dict):
+            raise Problem(f"{where} workflow job {job_id!r} is not a mapping")
+        uses = job.get("uses")
+        if uses is None:
+            continue
+        if not isinstance(uses, str):
+            raise Problem(f"{where} workflow job {job_id!r} uses is not a string")
+        uses = uses.strip()
+        if not uses or any(character.isspace() for character in uses):
+            raise Problem(f"{where} workflow job {job_id!r} uses is invalid")
+        uses_entries.append({"job_id": job_id, "uses": uses})
+    return sorted(uses_entries, key=lambda item: (item["job_id"], item["uses"]))
 
 
 def _validate_workflow_path(value: Any, where: str) -> str:
@@ -1513,6 +1621,8 @@ def validate_tag_authorization(
         raise Problem("tag_authorization.expires_at must be after issued_at")
     if _seconds_between(issued_at, expires_at) > repo_policy["approval_max_age_seconds"]:
         raise Problem("tag_authorization lifetime exceeds the policy maximum")
+    # The original approval is historic and immutable. Keep its existing operator membership and revocation check;
+    # do not re-evaluate its historic operator designation against the current policy at decision time.
     operator_policy = _policy_operator(repo_policy, policy, operator, "tag authorization")
     _validate_tagger_against_operator(
         authorization["tagger"], operator_policy, "tag_authorization.tagger"
@@ -3277,6 +3387,13 @@ def validate_ci_authority_receipt(
     if receipt["ref_type"] != "branch":
         raise Problem("CI authority receipt.ref_type must be branch")
     commit = _oid(receipt["commit"], "CI authority receipt.commit")
+    _check_policy_revocations(
+        policy,
+        repo,
+        branch_commit=commit,
+        callee_sha=repo_policy["publisher"]["callee"]["sha"],
+        build_commit=repo_policy["build"]["commit"],
+    )
     workflow_path = _validate_workflow_path(
         receipt["workflow_path"], "CI authority receipt.workflow_path"
     )
@@ -3589,7 +3706,8 @@ def stage_ci_authority_receipts(
     oidc_tokens: list[str] | None = None,
     signing_key: Any,
     authority_id: str,
-    now: datetime | None = None,
+    now: datetime | Callable[[], datetime] | None = None,
+    clock: Callable[[], datetime] | None = None,
     jwks: dict[str, Any] | None = None,
     jwks_transport: Transport | None = None,
 ) -> list[dict[str, Any]]:
@@ -3600,17 +3718,21 @@ def stage_ci_authority_receipts(
     receipts to the completed successful branch run, live checks and full required job set, revalidating policy,
     authority window and retraction every time. A partial set of receipts can be staged, but never approves a release.
     """
-    current_time = _now(now)
+    decision_clock = _resolve_clock(now, clock)
+    current_time = decision_clock.sample()
     _repo(repo, "repository")
     _oid(commit, "commit")
     policy = validate_policy(policy_value)
     if repo not in policy["repositories"]:
         raise Problem(f"policy has no repository entry for {repo!r}")
     repo_policy = policy["repositories"][repo]
-    if repo.casefold() in {item.casefold() for item in policy["revocations"]["repositories"]}:
-        raise Problem(f"repository {repo!r} is revoked by policy")
-    if repo_policy["publisher"]["callee"]["sha"] in policy["revocations"]["workflow_shas"]:
-        raise Problem("the publisher callee workflow OID is revoked by policy")
+    _check_policy_revocations(
+        policy,
+        repo,
+        branch_commit=commit,
+        callee_sha=repo_policy["publisher"]["callee"]["sha"],
+        build_commit=repo_policy["build"]["commit"],
+    )
     authority = _trusted_ci_authority(policy, repo, authority_id, current_time)
     signing = _load_ed25519_private_key(signing_key)
     signing_public = signing.public_key().public_bytes(
@@ -3656,7 +3778,9 @@ def stage_ci_authority_receipts(
     run_cache: dict[int, dict[str, Any]] = {}
     jobs_cache: dict[tuple[int, int], list[dict[str, Any]]] = {}
     seen_check_ids: set[int] = set()
-    staged: list[tuple[dict[str, Any], dict[str, Any], dict[str, Any]]] = []
+    staged_identities: list[
+        tuple[dict[str, Any], dict[str, Any], str, dict[str, Any]]
+    ] = []
     for token in tokens:
         try:
             check_run_id = _peek_oidc_claim_int(token, "check_run_id")
@@ -3703,7 +3827,14 @@ def stage_ci_authority_receipts(
             "run_attempt": identity["run_attempt"],
             "check_run_id": identity["check_run_id"],
         }
-        result = verify_branch_oidc_token(token, jwks, expected_branch, current_time)
+        staged_identities.append((policy_check, identity, token, expected_branch))
+    # Verify tokens and sign receipts only at completion after every GitHub/JWKS read, with no new network access.
+    completed_time = decision_clock.sample()
+    current_time = completed_time
+    authority = _trusted_ci_authority(policy, repo, authority_id, completed_time)
+    staged: list[tuple[dict[str, Any], dict[str, Any], dict[str, Any]]] = []
+    for policy_check, identity, token, expected_branch in staged_identities:
+        result = verify_branch_oidc_token(token, jwks, expected_branch, completed_time)
         result["check_name"] = identity["check_name"]
         staged.append((policy_check, identity, result))
     receipts: list[dict[str, Any]] = []
@@ -3809,18 +3940,60 @@ def _policy_operator(
     return matches[0]
 
 
+def _check_operator_designation_at(
+    current: dict[str, Any],
+    moment: datetime,
+    when: str,
+) -> None:
+    if "not_before" in current and moment < _timestamp(
+        current["not_before"], "operator.not_before"
+    ):
+        if when == "issuance":
+            raise Problem(
+                f"the operator {current['login']!r} is not active yet: the approval was issued "
+                "before the operator designation started"
+            )
+        raise Problem(f"the operator {current['login']!r} was not active yet at {when}")
+    if "expires_at" in current and moment >= _timestamp(
+        current["expires_at"], "operator.expires_at"
+    ):
+        if when == "issuance":
+            raise Problem(
+                f"the operator {current['login']!r} has expired: the approval was issued after "
+                "the operator designation expired"
+            )
+        raise Problem(f"the operator {current['login']!r} had expired at {when}")
+
+
 def _check_current_operator(
     repo_policy: dict[str, Any],
     policy: dict[str, Any],
     operator: dict[str, Any],
     now: datetime,
+    *,
+    issued_at: datetime | None = None,
 ) -> dict[str, Any]:
     current = _policy_operator(repo_policy, policy, operator, "approval")
+    if issued_at is not None:
+        _check_operator_designation_at(current, issued_at, "issuance")
     if "not_before" in current and now < _timestamp(current["not_before"], "operator.not_before"):
         raise Problem(f"the operator {current['login']!r} is not active yet")
     if "expires_at" in current and now >= _timestamp(current["expires_at"], "operator.expires_at"):
         raise Problem(f"the operator {current['login']!r} has expired")
     return current
+
+
+def _check_approval_operator(
+    repo_policy: dict[str, Any],
+    policy: dict[str, Any],
+    approval: dict[str, Any],
+    now: datetime,
+) -> dict[str, Any]:
+    """Check the current approval operator at its issuance and at the decision time."""
+    issued_at = _timestamp(approval["issued_at"], "approval.issued_at")
+    return _check_current_operator(
+        repo_policy, policy, approval["operator"], now, issued_at=issued_at
+    )
 
 
 def _validate_approval_window(
@@ -3983,12 +4156,16 @@ def _resolve_required_checks(
         raise Problem("check resolution requires the pinned run_actor")
     check_runs, suites = reader.check_runs_for_commit(repo, commit)
     workflow_blobs: dict[str, str] = {}
+    workflow_uses_by_path: dict[str, list[dict[str, str]]] = {}
     for check in required_checks:
         if check["workflow_path"] not in workflow_blobs:
             contents = reader.contents(repo, check["workflow_path"], commit)
             if "workflow_blob_sha" in check and contents["blob_sha"] != check["workflow_blob_sha"]:
                 raise Problem(f"workflow {check['workflow_path']} blob OID does not match the policy pin")
             workflow_blobs[check["workflow_path"]] = contents["blob_sha"]
+            workflow_uses_by_path[check["workflow_path"]] = _workflow_job_uses(
+                contents["content"], f"workflow {check['workflow_path']}"
+            )
         elif "workflow_blob_sha" in check and workflow_blobs[check["workflow_path"]] != check["workflow_blob_sha"]:
             raise Problem(f"workflow {check['workflow_path']} blob OID does not match the policy pin")
 
@@ -4363,6 +4540,7 @@ def _resolve_required_checks(
                 "head_branch": detail.get("head_branch"),
                 "branch": check.get("branch"),
                 "reusable": check["reusable"],
+                "workflow_uses": workflow_uses_by_path[check["workflow_path"]],
                 "referenced_workflows": detail.get("referenced_workflows") or [],
                 "repository": repo,
                 "repository_id": repo_id,
@@ -4569,6 +4747,7 @@ def _validate_decision_check_shape(value: Any, where: str) -> dict[str, Any]:
         "head_branch",
         "branch",
         "reusable",
+        "workflow_uses",
         "referenced_workflows",
         "repository",
         "repository_id",
@@ -4609,6 +4788,16 @@ def _validate_decision_check_shape(value: Any, where: str) -> dict[str, Any]:
     if check["branch"] is not None:
         _string(check["branch"], f"{where}.branch", pattern=BRANCH_NAME)
     _bool(check["reusable"], f"{where}.reusable")
+    workflow_uses = _list(check["workflow_uses"], f"{where}.workflow_uses")
+    observed_job_ids: set[str] = set()
+    for index, item in enumerate(workflow_uses):
+        use_where = f"{where}.workflow_uses[{index}]"
+        use = _dict(item, use_where, ("job_id", "uses"), ("job_id", "uses"))
+        job_id = _string(use["job_id"], f"{use_where}.job_id", minimum=1, maximum=256)
+        if job_id in observed_job_ids:
+            raise Problem(f"{where}.workflow_uses repeats the job id {job_id!r}")
+        observed_job_ids.add(job_id)
+        _string(use["uses"], f"{use_where}.uses", minimum=1, maximum=1024)
     referenced = _list(check["referenced_workflows"], f"{where}.referenced_workflows")
     for index, item in enumerate(referenced):
         entry_where = f"{where}.referenced_workflows[{index}]"
@@ -5717,9 +5906,15 @@ def verify(
     ci_receipts: list[Any] | None = None,
     jwks: dict[str, Any] | None = None,
     jwks_transport: Transport | None = None,
-    now: datetime | None = None,
+    now: datetime | Callable[[], datetime] | None = None,
+    clock: Callable[[], datetime] | None = None,
 ) -> dict[str, Any]:
-    """Verify trusted platform evidence and return a fail-closed authority decision."""
+    """Verify trusted platform evidence and return a fail-closed authority decision.
+
+    This checks the #32 authority evidence only. It does not load or reconcile the signed #31 candidate evidence,
+    so its result alone is insufficient to authorise promotion; issue #33 must require the bridge reconciliation
+    as part of its protected orchestration.
+    """
     if phase not in ("approval", "promotion"):
         raise Problem("phase must be approval or promotion")
     if ledger_value is not None and ledger is not None:
@@ -5731,7 +5926,8 @@ def verify(
     ci_receipt_values = list(
         ci_authority_receipts if ci_authority_receipts is not None else (ci_receipts or [])
     )
-    current_time = _now(now)
+    decision_clock = _resolve_clock(now, clock)
+    current_time = decision_clock.sample()
     policy = validate_policy(policy_value)
     approval_repo = approval_value.get("repository") if isinstance(approval_value, dict) else None
     if not isinstance(approval_repo, str):
@@ -5739,14 +5935,15 @@ def verify(
     approval = validate_approval(approval_value, policy, approval_repo)
     repo = approval["repository"]
     repo_policy = policy["repositories"][repo]
-    if repo.casefold() in {item.casefold() for item in policy["revocations"]["repositories"]}:
-        raise Problem(f"repository {repo!r} is revoked by policy")
-    if approval["callee"]["sha"] in policy["revocations"]["workflow_shas"]:
-        raise Problem("the publisher callee workflow OID is revoked by policy")
-    if repo_policy["build"]["commit"] in policy["revocations"]["workflow_shas"]:
-        raise Problem("the build workflow OID is revoked by policy")
-    operator = _check_current_operator(repo_policy, policy, approval["operator"], current_time)
+    _check_policy_revocations(
+        policy,
+        repo,
+        branch_commit=approval["commit"],
+        callee_sha=approval["callee"]["sha"],
+        build_commit=repo_policy["build"]["commit"],
+    )
     issued_at, expires_at = _validate_approval_window(approval, repo_policy, current_time)
+    operator = _check_approval_operator(repo_policy, policy, approval, current_time)
     seal = validate_seal(seal_value, policy, repo, approval, current_time)
     receipts = validate_receipts(receipts_value, policy, repo, approval, current_time)
     attestation = validate_family_attestation(
@@ -5967,6 +6164,7 @@ def verify(
     token_checks = token_branch_checks + publisher_checks
     pre_tag_evidence: list[dict[str, Any]] = []
     callee_evidence: list[dict[str, Any]] = []
+    token_records: list[tuple[str, str, dict[str, Any], dict[str, Any] | None]] = []
     if tokens:
         if jwks is None:
             if jwks_transport is None:
@@ -5996,6 +6194,7 @@ def verify(
                 result = _verify_branch_oidc_for_check(
                     token, jwks, policy, repo, repo_policy, repository, check_item, current_time
                 )
+                token_records.append((token, "branch", check_item, None))
                 branch_results.append(result)
             else:
                 expected_publisher = {
@@ -6020,6 +6219,7 @@ def verify(
                     "check_run_id": check_item["check_run_id"],
                 }
                 result = verify_oidc_token(token, jwks, expected_publisher, current_time)
+                token_records.append((token, "publisher", check_item, expected_publisher))
                 result["check_name"] = check_item["name"]
                 result["evidence_kind"] = "publisher_callee"
                 callee_results.append(result)
@@ -6070,6 +6270,33 @@ def verify(
     verified_checks = sorted(
         verified_pre_tag + verified_publication, key=lambda item: item["name"]
     )
+
+    # Final time-sensitive pass at decision completion after every GitHub/JWKS read, with no new network access.
+    completed_time = decision_clock.sample()
+    _validate_approval_window(approval, repo_policy, completed_time)
+    operator = _check_approval_operator(repo_policy, policy, approval, completed_time)
+    seal = validate_seal(seal_value, policy, repo, approval, completed_time)
+    receipts = validate_receipts(receipts_value, policy, repo, approval, completed_time)
+    attestation = validate_family_attestation(
+        attestation_value, policy, repo, approval, seal, receipts, completed_time
+    )
+    for index, value in enumerate(ci_receipt_values):
+        try:
+            validate_ci_authority_receipt(value, policy, repo, completed_time)
+        except Problem as error:
+            raise Problem(f"CI authority receipt[{index}]: {error}") from error
+    if tokens:
+        if jwks is None:
+            raise Problem("OIDC JWKS evidence is unavailable for final validation")
+        for token, kind, check_item, expected_publisher in token_records:
+            if kind == "branch":
+                _verify_branch_oidc_for_check(
+                    token, jwks, policy, repo, repo_policy, repository, check_item, completed_time
+                )
+            else:
+                assert expected_publisher is not None
+                verify_oidc_token(token, jwks, expected_publisher, completed_time)
+    current_time = completed_time
 
     receipt_binding = {
         entry["repository"].casefold(): entry["receipt_digest"]
@@ -6217,7 +6444,7 @@ def verify(
             key=lambda item: (item["repository"], item["tag"]),
         ),
         "branch_protection": protection,
-        "decided_at": current_time.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "decided_at": _format_timestamp(current_time),
     }
     evidence["decision_digest"] = digest_json(evidence)
     validate_decision(evidence, policy=policy, approval=approval)
@@ -6262,14 +6489,16 @@ def prove_callee(
     audience: str | None = None,
     jwks: dict[str, Any] | None = None,
     jwks_transport: Transport | None = None,
-    now: datetime | None = None,
+    now: datetime | Callable[[], datetime] | None = None,
+    clock: Callable[[], datetime] | None = None,
 ) -> dict[str, Any]:
     """Read one real workflow run on demand and report caller and callee evidence without writes."""
     _repo(repo, "repository")
     _int(run_id, "run_id", minimum=1)
     if check_run_id is not None:
         _int(check_run_id, "check_run_id", minimum=1)
-    current_time = _now(now)
+    decision_clock = _resolve_clock(now, clock)
+    current_time = decision_clock.sample()
     repository = reader.repository(repo)
     run = reader.workflow_run(repo, run_id)
     attempt = run["run_attempt"]
@@ -6326,6 +6555,8 @@ def prove_callee(
             if jwks_transport is None:
                 jwks_transport = HttpTransport("https://token.actions.githubusercontent.com")
             jwks = fetch_jwks(OIDC_JWKS_URI, jwks_transport)
+        completed_time = decision_clock.sample()
+        current_time = completed_time
         owner_login = repository["owner"]["login"]
         expected_audience = audience or f"https://github.com/{owner_login}"
         # Verify signature, issuer, audience, lifetime and repository binding, then cross-check run facts.
@@ -6365,6 +6596,8 @@ def prove_callee(
             "workflow_ref": proof_claims["job_workflow_ref"],
             "job_workflow_sha": proof_claims["job_workflow_sha"],
         }
+    if token is None:
+        decision_clock.sample()
     result["proof_digest"] = digest_json(result)
     return result
 
@@ -6454,28 +6687,32 @@ def verify_branch_ci_checks(
     *,
     ci_authority_receipts: list[Any] | None = None,
     approval_value: Any = None,
-    now: datetime | None = None,
+    now: datetime | Callable[[], datetime] | None = None,
+    clock: Callable[[], datetime] | None = None,
 ) -> dict[str, Any]:
     """Resolve current pre-tag branch checks and bind signed CI authority receipts.
 
     This is the narrow #32 hook used by scripts/release_ci_bridge.py. It reuses the same policy, revocation,
     approval, branch protection and check-resolution path as verify() without importing the bridge, staging OIDC
     tokens, validating any #31 document or performing writes. Every required pre-tag branch check must have exactly
-    one successful current-attempt job and exactly one bound signed receipt.
+    one successful current-attempt job and exactly one bound signed receipt. The observation it returns is input to
+    the bridge and issue #33 orchestration; it is not by itself a promotion authorisation.
     """
-    current_time = _now(now)
+    decision_clock = _resolve_clock(now, clock)
+    current_time = decision_clock.sample()
     policy = validate_policy(policy_value)
     _repo(repo, "repository")
     _oid(commit, "commit")
     if repo not in policy["repositories"]:
         raise Problem(f"policy has no repository entry for {repo!r}")
     repo_policy = policy["repositories"][repo]
-    if repo.casefold() in {item.casefold() for item in policy["revocations"]["repositories"]}:
-        raise Problem(f"repository {repo!r} is revoked by policy")
-    if repo_policy["publisher"]["callee"]["sha"] in policy["revocations"]["workflow_shas"]:
-        raise Problem("the publisher callee workflow OID is revoked by policy")
-    if commit in policy["revocations"]["workflow_shas"]:
-        raise Problem("the branch CI workflow commit OID is revoked by policy")
+    _check_policy_revocations(
+        policy,
+        repo,
+        branch_commit=commit,
+        callee_sha=repo_policy["publisher"]["callee"]["sha"],
+        build_commit=repo_policy["build"]["commit"],
+    )
 
     approval: dict[str, Any] | None = None
     approval_checks: dict[str, dict[str, Any]] | None = None
@@ -6483,8 +6720,8 @@ def verify_branch_ci_checks(
         approval = validate_approval(approval_value, policy, repo)
         if approval["commit"] != commit:
             raise Problem("the release approval commit does not match the branch CI commit")
-        _check_current_operator(repo_policy, policy, approval["operator"], current_time)
         _validate_approval_window(approval, repo_policy, current_time)
+        _check_approval_operator(repo_policy, policy, approval, current_time)
         approval_checks = {item["name"]: item for item in approval["checks"]}
     elif approval_value is None:
         approval = None
@@ -6521,6 +6758,12 @@ def verify_branch_ci_checks(
     if len(branch_checks) != len(pre_tag_policy_checks):
         raise Problem("resolved pre-tag branch check set does not match the policy branch checks")
 
+    # Final time-sensitive pass after every GitHub read, with no new network access.
+    completed_time = decision_clock.sample()
+    if approval is not None:
+        _validate_approval_window(approval, repo_policy, completed_time)
+        _check_approval_operator(repo_policy, policy, approval, completed_time)
+    current_time = completed_time
     receipts = list(ci_authority_receipts or [])
     if not receipts:
         raise Problem("CI evidence reconciliation requires authenticated branch job receipts")
@@ -6629,7 +6872,13 @@ def _write_new_json(path: str, value: Any) -> None:
         raise Problem(f"the CI authority receipt output cannot be written: {error}") from error
 
 
-def _cmd_verify(args: argparse.Namespace, *, api_transport: Transport | None = None, oidc_transport: Transport | None = None) -> dict[str, Any]:
+def _cmd_verify(
+    args: argparse.Namespace,
+    *,
+    api_transport: Transport | None = None,
+    oidc_transport: Transport | None = None,
+    clock: Callable[[], datetime] | None = None,
+) -> dict[str, Any]:
     policy = load_json_file(Path(args.policy), "policy")
     approval = load_json_file(Path(args.approval), "approval")
     seal = load_json_file(Path(args.seal), "seal")
@@ -6641,7 +6890,6 @@ def _cmd_verify(args: argparse.Namespace, *, api_transport: Transport | None = N
         else None
     )
     ledger = load_json_file(Path(args.ledger), "ledger") if args.ledger else None
-    now = parse_timestamp(args.now, "--now") if args.now else datetime.now(timezone.utc)
     token = _token_from_env(args.token_env)
     if api_transport is None:
         api_transport = HttpTransport(args.api_url, token=token)
@@ -6665,7 +6913,7 @@ def _cmd_verify(args: argparse.Namespace, *, api_transport: Transport | None = N
         oidc_tokens=tokens,
         ci_authority_receipts=ci_receipts,
         jwks_transport=oidc_transport,
-        now=now,
+        clock=clock,
     )
 
 
@@ -6674,9 +6922,9 @@ def _cmd_stage_ci_receipts(
     *,
     api_transport: Transport | None = None,
     oidc_transport: Transport | None = None,
+    clock: Callable[[], datetime] | None = None,
 ) -> dict[str, Any]:
     policy = load_json_file(Path(args.policy), "policy")
-    now = parse_timestamp(args.now, "--now") if args.now else datetime.now(timezone.utc)
     token = _token_from_env(args.token_env)
     if api_transport is None:
         api_transport = HttpTransport(args.api_url, token=token)
@@ -6694,7 +6942,7 @@ def _cmd_stage_ci_receipts(
         signing_key=signing_key,
         authority_id=args.authority_id,
         jwks_transport=oidc_transport,
-        now=now,
+        clock=clock,
     )
     result = {
         "schema": SCHEMA,
@@ -6706,13 +6954,18 @@ def _cmd_stage_ci_receipts(
     return result
 
 
-def _cmd_prove_callee(args: argparse.Namespace, *, api_transport: Transport | None = None, oidc_transport: Transport | None = None) -> dict[str, Any]:
+def _cmd_prove_callee(
+    args: argparse.Namespace,
+    *,
+    api_transport: Transport | None = None,
+    oidc_transport: Transport | None = None,
+    clock: Callable[[], datetime] | None = None,
+) -> dict[str, Any]:
     token = _token_from_env(args.token_env)
     if api_transport is None:
         api_transport = HttpTransport(args.api_url, token=token)
     reader = GitHubReader(api_transport, args.api_url)
     oidc_token = _read_text(args.token_file, "OIDC token file").strip() if args.token_file else None
-    now = parse_timestamp(args.now, "--now") if args.now else datetime.now(timezone.utc)
     return prove_callee(
         reader,
         args.repo,
@@ -6721,7 +6974,7 @@ def _cmd_prove_callee(args: argparse.Namespace, *, api_transport: Transport | No
         token=oidc_token,
         audience=args.audience,
         jwks_transport=oidc_transport,
-        now=now,
+        clock=clock,
     )
 
 
@@ -6746,7 +6999,6 @@ def build_parser() -> argparse.ArgumentParser:
         action="append",
         default=[],
     )
-    verify_parser.add_argument("--now", default="")
     verify_parser.add_argument("--api-url", default=DEFAULT_API_URL)
     verify_parser.add_argument("--token-env", default="GITHUB_TOKEN")
 
@@ -6762,7 +7014,6 @@ def build_parser() -> argparse.ArgumentParser:
     stage_parser.add_argument("--signing-key-file", required=True)
     stage_parser.add_argument("--oidc-token-file", action="append", required=True)
     stage_parser.add_argument("--out", default="")
-    stage_parser.add_argument("--now", default="")
     stage_parser.add_argument("--api-url", default=DEFAULT_API_URL)
     stage_parser.add_argument("--token-env", default="GITHUB_TOKEN")
 
@@ -6775,7 +7026,6 @@ def build_parser() -> argparse.ArgumentParser:
     proof_parser.add_argument("--check-run-id", type=int, default=None)
     proof_parser.add_argument("--token-file", default="", help="GitHub Actions OIDC JWT file, or - for stdin")
     proof_parser.add_argument("--audience", default="")
-    proof_parser.add_argument("--now", default="")
     proof_parser.add_argument("--api-url", default=DEFAULT_API_URL)
     proof_parser.add_argument("--token-env", default="GITHUB_TOKEN")
     return parser
@@ -6786,18 +7036,29 @@ def main(
     *,
     api_transport: Transport | None = None,
     oidc_transport: Transport | None = None,
+    clock: Callable[[], datetime] | None = None,
 ) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     try:
         if args.command == "verify":
-            result = _cmd_verify(args, api_transport=api_transport, oidc_transport=oidc_transport)
+            result = _cmd_verify(
+                args, api_transport=api_transport, oidc_transport=oidc_transport, clock=clock
+            )
         elif args.command in ("stage-ci-receipt", "stage-ci-receipts"):
             result = _cmd_stage_ci_receipts(
-                args, api_transport=api_transport, oidc_transport=oidc_transport
+                args,
+                api_transport=api_transport,
+                oidc_transport=oidc_transport,
+                clock=clock,
             )
         else:
-            result = _cmd_prove_callee(args, api_transport=api_transport, oidc_transport=oidc_transport)
+            result = _cmd_prove_callee(
+                args,
+                api_transport=api_transport,
+                oidc_transport=oidc_transport,
+                clock=clock,
+            )
         print(json.dumps(result, indent=2, sort_keys=True, ensure_ascii=False))
         return 0
     except Problem as error:

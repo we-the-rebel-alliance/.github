@@ -16,11 +16,30 @@ expectations and the signed candidate verification evidence. The same reconcilia
 verification, approval and promotion phases.
 
 This module is a library API for a trusted orchestrator only. It has no command line entry point and takes no
-caller-selected GitHub endpoint, token environment, approval store or decision clock. The orchestrator must load
-the protected approved-digest context and protected policy/approval inputs, obtain a fresh live branch observation
-through `release_authority.verify_branch_ci_checks` with its trusted reader and clock, and call this library. The
-current system UTC clock is used only for revocation, approval-window and observation-freshness checks. Offline
-tests build synthetic observations with disposable keys and a fake transport outside this production API.
+caller-selected GitHub endpoint, token environment or approval store, and no frozen CLI time option. The
+orchestrator must load the protected approved-digest context and protected policy/approval inputs, obtain a fresh
+live branch observation through `release_authority.verify_branch_ci_checks` with its trusted reader and clock, and
+call this library. An optional monotonic clock callable defaults to real UTC system time; the clock is sampled again
+after the last file read and all time-sensitive evidence is revalidated at completion with no new reads or network,
+with backwards time rejected. Offline tests build synthetic observations with disposable keys, fake transports and
+fake-advancing clocks outside this production API.
+
+The public functions stay separately composable for issue #33: `validate_approved_context`,
+`load_verified_ci_evidence`, `validate_branch_receipts` and `reconcile_ci_evidence` each accept canonical inputs and
+return records, never an authorisation decision. A reconciliation record is an input for the protected orchestrator,
+not proof and not permission to promote. `release_authority.verify` alone is also insufficient to authorise
+promotion: it does not load or reconcile the signed #31 candidate evidence. The #33 orchestrator owns mandatory
+bridge integration, the durable ledger and the final promotion decision; no partial receipt staging or phase result
+may be treated as authorisation.
+
+Live observations carry exact job-level `uses` edges extracted from the verified workflow content at the exact
+commit and blob OID. The bridge reconciles `referenced_workflows` entries against those facts and the exact
+requested revision, allowing the same callee path at different pinned SHAs or with differing branch, tag and local
+ref kinds, while requiring one SHA for each mutable branch or tag ref in a repository across files and raw path
+forms such as `@master` and `@refs/heads/master`. Duplicate or conflicting path/SHA entries and entries not grounded
+in the exact workflow uses are rejected. `referenced_workflows` is reference-level corroboration only; it does not prove OIDC token claims, active
+job-to-callee binding or job execution identity. Comparable receipt, approval and nested observation values are
+compared with strict JSON types so booleans never match integers.
 """
 
 from __future__ import annotations
@@ -32,7 +51,7 @@ import sys
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, Callable
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
@@ -93,6 +112,13 @@ def _sha256_hex(data: bytes) -> str:
 
 def _system_now() -> datetime:
     return datetime.now(timezone.utc)
+
+
+def _resolve_bridge_clock(clock: Callable[[], datetime] | None = None) -> Any:
+    source = clock if clock is not None else (lambda: _system_now())
+    if not isinstance(source, authority._DecisionClock) and not callable(source):
+        raise Problem("clock must be callable")
+    return authority._resolve_clock(clock=source)
 
 
 def _minisign_key_material(public_key: Any, where: str) -> bytes:
@@ -239,6 +265,7 @@ def load_verified_ci_evidence(
     staged_dir: str | Path | None = None,
     exception: str | Path = "",
     approved_digests: Any,
+    clock: Callable[[], datetime] | None = None,
 ) -> dict[str, Any]:
     """Load #31 signed CI evidence through the canonical release_seal validators only.
 
@@ -250,6 +277,8 @@ def load_verified_ci_evidence(
     approved = validate_approved_context(approved_digests)
     if verification_dir is None and staged_dir is None:
         raise Problem("#31 evidence requires verification_dir or staged_dir verified by release_seal")
+    decision_clock = _resolve_bridge_clock(clock)
+    started_time = decision_clock.sample()
     policy, policy_sha256 = seal.load_policy(policy_path)
     expectations, expectations_sha256 = seal.load_expectations(expectations_path)
     if policy_sha256 != approved["policy_sha256"]:
@@ -267,7 +296,7 @@ def load_verified_ci_evidence(
         str(dependency_lock) if dependency_lock else "", expectations, candidate, policy
     )
 
-    today_text = _system_now().date().isoformat()
+    today_text = started_time.date().isoformat()
     package: dict[str, Any] | None = None
     verified_staged: dict[str, Any] | None = None
     if verification_dir is not None:
@@ -373,6 +402,15 @@ def load_verified_ci_evidence(
             raise Problem(
                 f"#31 {filename} digest does not match the approved independent context"
             )
+    completed_time = decision_clock.sample()
+    if verified_staged is not None:
+        try:
+            protocol.validate_bundle(
+                verified_staged["sealed_bundle"],
+                as_of=completed_time.date().isoformat(),
+            )
+        except protocol.Problem as error:
+            raise Problem(f"staged sealed bundle: {error}") from error
     return {
         "policy": policy,
         "policy_sha256": policy_sha256,
@@ -416,6 +454,15 @@ def _validate_branch_receipts_at(
     policy_digest = authority.digest_json(policy)
     if policy_digest != approved["branch_policy_digest"]:
         raise Problem("branch policy digest does not match the approved independent context")
+    if repo not in policy["repositories"]:
+        raise Problem(f"branch policy has no repository entry for {repo!r}")
+    repo_policy = policy["repositories"][repo]
+    authority._check_policy_revocations(
+        policy,
+        repo,
+        callee_sha=repo_policy["publisher"]["callee"]["sha"],
+        build_commit=repo_policy["build"]["commit"],
+    )
     raw_receipts = _normalise_receipts(receipts_value)
     if not raw_receipts:
         raise Problem("branch CI receipts must not be empty")
@@ -449,11 +496,14 @@ def validate_branch_receipts(
     repo: str,
     receipts_value: Any,
     approved_digests: Any,
+    clock: Callable[[], datetime] | None = None,
 ) -> list[dict[str, Any]]:
     """Validate #32 branch receipts through the single canonical authority validator."""
     approved = validate_approved_context(approved_digests)
+    decision_clock = _resolve_bridge_clock(clock)
+    current_time = decision_clock.sample()
     return _validate_branch_receipts_at(
-        branch_policy, repo, receipts_value, approved, _system_now()
+        branch_policy, repo, receipts_value, approved, current_time
     )
 
 
@@ -486,6 +536,257 @@ def _inventory_required_check_categories(
     return categories
 
 
+OBSERVATION_CHECK_KEYS = {
+    "name",
+    "app_id",
+    "app_slug",
+    "check_run_id",
+    "check_suite_id",
+    "check_status",
+    "check_conclusion",
+    "job_id",
+    "job_name",
+    "job_status",
+    "job_conclusion",
+    "job_check_run_url",
+    "active_publication_job",
+    "runner",
+    "runner_labels",
+    "run_id",
+    "run_attempt",
+    "workflow_path",
+    "workflow_blob_sha",
+    "workflow_ref",
+    "event",
+    "head_branch",
+    "branch",
+    "reusable",
+    "workflow_uses",
+    "referenced_workflows",
+    "repository",
+    "repository_id",
+    "commit",
+    "run",
+    "jobs",
+}
+OBSERVATION_RUN_KEYS = {
+    "id",
+    "attempt",
+    "path",
+    "event",
+    "head_sha",
+    "head_branch",
+    "status",
+    "conclusion",
+    "check_suite_id",
+    "repository_id",
+    "head_repository_id",
+    "actor",
+}
+OBSERVATION_JOB_KEYS = {
+    "id",
+    "name",
+    "run_id",
+    "run_attempt",
+    "head_sha",
+    "status",
+    "conclusion",
+    "check_run_id",
+}
+
+
+def _observation_text(value: Any, label: str) -> str:
+    if not isinstance(value, str) or not value:
+        raise Problem(f"{label} must be a non-empty string")
+    return value
+
+
+def _observation_int(value: Any, label: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise Problem(f"{label} must be a positive integer")
+    return value
+
+
+def _observation_bool(value: Any, label: str) -> bool:
+    if not isinstance(value, bool):
+        raise Problem(f"{label} must be a boolean")
+    return value
+
+
+def _observation_conclusion(value: Any, label: str) -> str | None:
+    if value is not None and not isinstance(value, str):
+        raise Problem(f"{label} must be a string or null")
+    return value
+
+
+def _strict_equal(left: Any, right: Any) -> bool:
+    """Compare JSON values without Python's True == 1 and False == 0 coercion."""
+    if type(left) is not type(right):
+        return False
+    if isinstance(left, dict):
+        if set(left) != set(right):
+            return False
+        return all(_strict_equal(left[key], right[key]) for key in left)
+    if isinstance(left, list):
+        if len(left) != len(right):
+            return False
+        return all(_strict_equal(a, b) for a, b in zip(left, right))
+    return left == right
+
+
+def _parse_referenced_workflow(entry: dict[str, Any], where: str) -> dict[str, Any]:
+    raw_path = _observation_text(entry["path"], f"{where}.path")
+    if raw_path.count("@") != 1:
+        raise Problem(f"{where}.path must be owner/repo/workflow@ref")
+    repo_and_path, suffix = raw_path.rsplit("@", 1)
+    if not suffix or any(character.isspace() for character in suffix):
+        raise Problem(f"{where}.path has an invalid ref suffix")
+    parts = repo_and_path.split("/")
+    if len(parts) < 4:
+        raise Problem(f"{where}.path is missing a repository or workflow path")
+    ref_repository = parts[0] + "/" + parts[1]
+    workflow_path = "/".join(parts[2:])
+    authority._repo(ref_repository, f"{where}.path repository")
+    authority._validate_workflow_path(workflow_path, f"{where}.path workflow")
+    sha = _oid(entry["sha"], f"{where}.sha")
+    ref = entry.get("ref")
+    if ref is not None:
+        if not isinstance(ref, str) or not ref or any(character.isspace() for character in ref):
+            raise Problem(f"{where}.ref must be a non-empty ref string or null")
+    return {
+        "raw_path": raw_path,
+        "repository": ref_repository,
+        "workflow_path": workflow_path,
+        "suffix": suffix,
+        "sha": sha,
+        "ref": ref,
+    }
+
+
+def _mutable_reference_full_ref(parsed: dict[str, Any], where: str) -> str | None:
+    """Return the resolved branch or tag ref for a mutable reference, or None for pinned/local OIDs."""
+    suffix = parsed["suffix"]
+    if authority.OID.fullmatch(suffix) is not None:
+        return None
+    ref = parsed["ref"]
+    if suffix.startswith("refs/heads/") or suffix.startswith("refs/tags/"):
+        if ref is not None and ref != suffix:
+            raise Problem(f"{where} path suffix {suffix!r} conflicts with ref {ref!r}")
+        return suffix
+    if ref is None or not (
+        ref.startswith("refs/heads/") or ref.startswith("refs/tags/")
+    ):
+        raise Problem(f"{where} mutable workflow reference needs a branch or tag ref")
+    if ref not in (f"refs/heads/{suffix}", f"refs/tags/{suffix}"):
+        raise Problem(f"{where} mutable path suffix {suffix!r} conflicts with ref {ref!r}")
+    return ref
+
+
+def _parse_workflow_use(use: Any, source_repo: str, where: str) -> dict[str, Any]:
+    if not isinstance(use, str) or not use or any(character.isspace() for character in use):
+        raise Problem(f"{where}.uses must be a non-empty reusable workflow reference")
+    if use.startswith("./"):
+        target_path = use[2:]
+        authority._validate_workflow_path(target_path, f"{where}.uses")
+        return {
+            "kind": "local",
+            "target_repository": source_repo,
+            "target_path": target_path,
+            "requested_ref": None,
+        }
+    if use.count("@") != 1:
+        raise Problem(f"{where}.uses remote reference must be ref-qualified")
+    target, requested_ref = use.rsplit("@", 1)
+    if not requested_ref or any(character.isspace() for character in requested_ref):
+        raise Problem(f"{where}.uses remote reference has an invalid ref")
+    parts = target.split("/")
+    if len(parts) < 4:
+        raise Problem(f"{where}.uses remote reference is missing a repository or workflow path")
+    target_repository = parts[0] + "/" + parts[1]
+    target_path = "/".join(parts[2:])
+    authority._repo(target_repository, f"{where}.uses repository")
+    authority._validate_workflow_path(target_path, f"{where}.uses workflow")
+    return {
+        "kind": "remote",
+        "target_repository": target_repository,
+        "target_path": target_path,
+        "requested_ref": requested_ref,
+    }
+
+
+def _reconcile_referenced_workflows(
+    check: dict[str, Any],
+    parsed_refs: list[dict[str, Any]],
+    *,
+    default_branch: str,
+    commit: str,
+) -> None:
+    """Ground referenced_workflows in the exact verified workflow `uses` edges and run resolution facts."""
+    name = check["name"]
+    workflow_uses = check["workflow_uses"]
+    if not workflow_uses:
+        if parsed_refs:
+            raise Problem(
+                f"branch check {name!r} referenced_workflows has entries but the exact verified workflow has no reusable uses"
+            )
+        return
+    remaining = {index: parsed for index, parsed in enumerate(parsed_refs)}
+    source_repo = check["repository"]
+    for use_index, use_entry in enumerate(workflow_uses):
+        job_id = use_entry["job_id"]
+        use = use_entry["uses"]
+        parsed_use = _parse_workflow_use(
+            use, source_repo, f"branch check {name!r} workflow_uses[{use_index}]"
+        )
+        expected_suffix = (
+            commit if parsed_use["kind"] == "local" else parsed_use["requested_ref"]
+        )
+        matches = [
+            index
+            for index, item in remaining.items()
+            if item["repository"] == parsed_use["target_repository"]
+            and item["workflow_path"] == parsed_use["target_path"]
+            and item["suffix"] == expected_suffix
+        ]
+        if len(matches) != 1:
+            raise Problem(
+                f"branch check {name!r} workflow use from job {job_id!r} is unmatched: matched {len(matches)} referenced workflows for the exact requested revision; expected exactly one"
+            )
+        parsed = remaining.pop(matches[0])
+        where = f"branch check {name!r} referenced workflow for job {job_id!r}"
+        if parsed_use["kind"] == "local":
+            if parsed["sha"] != commit:
+                raise Problem(f"{where} local SHA does not equal the exact run commit")
+            if parsed["suffix"] != parsed["sha"]:
+                raise Problem(f"{where} local path suffix does not match its SHA")
+            if parsed["ref"] != f"refs/heads/{default_branch}":
+                raise Problem(f"{where} local ref does not match the branch ref")
+        else:
+            requested_ref = parsed_use["requested_ref"]
+            if authority.OID.fullmatch(requested_ref) is not None:
+                if parsed["sha"] != requested_ref:
+                    raise Problem(f"{where} pinned SHA does not match the requested commit")
+                if parsed["suffix"] not in (requested_ref, parsed["sha"]):
+                    raise Problem(f"{where} pinned path suffix contradicts its SHA")
+            else:
+                if parsed["suffix"] != requested_ref:
+                    raise Problem(f"{where} mutable path suffix does not match the requested ref")
+                expected_refs = (
+                    {requested_ref}
+                    if requested_ref.startswith("refs/")
+                    else {
+                        f"refs/heads/{requested_ref}",
+                        f"refs/tags/{requested_ref}",
+                    }
+                )
+                if parsed["ref"] is not None and parsed["ref"] not in expected_refs:
+                    raise Problem(f"{where} mutable ref does not match the requested ref")
+    if remaining:
+        raise Problem(
+            f"branch check {name!r} referenced_workflows has unmatched entries not grounded in the exact verified workflow uses"
+        )
+
+
 def _validate_live_observation(
     observation: Any,
     *,
@@ -499,7 +800,12 @@ def _validate_live_observation(
     phase: str,
     current_time: datetime,
 ) -> dict[str, Any]:
-    """Validate the closed live branch observation supplied by a trusted orchestrator."""
+    """Validate the closed live branch observation supplied by a trusted orchestrator.
+
+    Every nested fact is checked against the protected branch policy, the validated signed branch receipts and the
+    independent approved context. Missing or extra fields, contradictory nested values and incomplete job lists fail
+    closed; the bridge never trusts the observation merely because it is a dictionary.
+    """
     label = "live branch observation"
     obj = _object(observation, label)
     _keys(
@@ -522,14 +828,14 @@ def _validate_live_observation(
     repo_policy = branch_policy["repositories"][repo]
     repository = _object(obj["repository"], f"{label}.repository")
     _keys(repository, {"id", "full_name", "owner"}, f"{label}.repository")
-    if repository["id"] != repo_id or repository["full_name"] != repo:
+    if _observation_int(repository["id"], f"{label}.repository.id") != repo_id:
+        raise Problem("live branch observation repository does not match the approved repository")
+    if repository["full_name"] != repo:
         raise Problem("live branch observation repository does not match the approved repository")
     owner = _object(repository["owner"], f"{label}.repository.owner")
     _keys(owner, {"login", "id"}, f"{label}.repository.owner")
-    if not isinstance(owner["login"], str) or not owner["login"]:
-        raise Problem("live branch observation repository owner login is invalid")
-    if isinstance(owner["id"], bool) or not isinstance(owner["id"], int) or owner["id"] < 1:
-        raise Problem("live branch observation repository owner id is invalid")
+    owner_login = _observation_text(owner["login"], f"{label}.repository.owner.login")
+    owner_id = _observation_int(owner["id"], f"{label}.repository.owner.id")
     if obj["default_branch"] != repo_policy["default_branch"]:
         raise Problem("live branch observation default branch does not match the branch policy")
     if obj["commit"] != commit:
@@ -582,74 +888,419 @@ def _validate_live_observation(
     observed_receipts = obj["ci_authority_receipts"]
     if not isinstance(observed_receipts, list):
         raise Problem("live branch observation receipts must be a list")
-    observed_receipts_sorted = sorted(
-        observed_receipts,
-        key=lambda item: (
-            item.get("check_name") if isinstance(item, dict) else "",
-            item.get("check_run_id") if isinstance(item, dict) else 0,
-        ),
-    )
-    if observed_receipts_sorted != receipts:
+    for index, item in enumerate(observed_receipts):
+        if not isinstance(item, dict):
+            raise Problem(f"live branch observation receipts[{index}] must be a JSON object")
+    def receipt_key(item: dict[str, Any]) -> tuple[str, int]:
+        check_name = item.get("check_name")
+        check_run_id = item.get("check_run_id")
+        if not isinstance(check_name, str):
+            raise Problem("live branch observation receipt check_name is invalid")
+        if isinstance(check_run_id, bool) or not isinstance(check_run_id, int):
+            raise Problem("live branch observation receipt check_run_id is invalid")
+        return (check_name, check_run_id)
+    observed_receipts_sorted = sorted(observed_receipts, key=receipt_key)
+    if not _strict_equal(
+        observed_receipts_sorted,
+        sorted(receipts, key=lambda item: (item["check_name"], item["check_run_id"])),
+    ):
         raise Problem("live branch observation receipts do not match the validated receipts")
+    for receipt in receipts:
+        if not _strict_equal(receipt["owner_login"], owner_login) or not _strict_equal(
+            receipt["owner_id"], owner_id
+        ):
+            raise Problem("live branch observation repository owner does not match the validated receipts")
     if phase == "verification":
         if obj["approval"] is not None or approval_obj is not None:
             raise Problem("the verification phase live observation must not carry an approval")
     else:
-        if approval_obj is None or obj["approval"] != approval_obj:
+        if approval_obj is None or not _strict_equal(obj["approval"], approval_obj):
             raise Problem("live branch observation approval does not match the protected approval")
     branch_checks = obj["branch_checks"]
     if not isinstance(branch_checks, list) or not branch_checks:
         raise Problem("live branch observation branch checks are missing")
-    required_check_keys = {
-        "name",
-        "app_id",
-        "app_slug",
-        "check_run_id",
-        "check_suite_id",
-        "job_id",
-        "job_name",
-        "job_status",
-        "job_conclusion",
-        "job_check_run_url",
-        "run_id",
-        "run_attempt",
-        "workflow_path",
-        "workflow_blob_sha",
-        "workflow_ref",
-        "event",
-        "head_branch",
-        "branch",
-        "reusable",
-        "repository",
-        "repository_id",
-        "commit",
-        "run",
+    policy_branch_checks = {
+        check["name"]: check for check in repo_policy["required_checks"] if "branch" in check
     }
-    required_run_keys = {
-        "id",
-        "attempt",
-        "path",
-        "event",
-        "head_sha",
-        "head_branch",
-        "status",
-        "conclusion",
-        "check_suite_id",
-        "repository_id",
-        "head_repository_id",
-    }
+    if len(policy_branch_checks) != sum(
+        1 for check in repo_policy["required_checks"] if "branch" in check
+    ):
+        raise Problem("branch policy repeats a pre-tag branch check name")
+    receipt_by_check_run_id: dict[int, dict[str, Any]] = {}
+    for receipt in receipts:
+        if receipt["check_run_id"] in receipt_by_check_run_id:
+            raise Problem("validated branch receipts repeat a check run id")
+        receipt_by_check_run_id[receipt["check_run_id"]] = receipt
+    observed_names: set[str] = set()
+    checks_by_run: dict[int, list[tuple[dict[str, Any], dict[str, Any]]]] = {}
+    run_identity_by_id: dict[int, tuple[int, int]] = {}
     for index, item in enumerate(branch_checks):
-        check = _object(item, f"{label}.branch_checks[{index}]")
-        missing = sorted(required_check_keys - set(check))
-        if missing:
+        where = f"{label}.branch_checks[{index}]"
+        check = _object(item, where)
+        _keys(check, OBSERVATION_CHECK_KEYS, where)
+        name = _observation_text(check["name"], f"{where}.name")
+        if name in observed_names:
+            raise Problem(f"live branch observation repeats the branch check {name!r}")
+        observed_names.add(name)
+        policy_check = policy_branch_checks.get(name)
+        if policy_check is None:
+            raise Problem(f"live branch observation branch check {name!r} is not a policy branch check")
+        app_id = _observation_int(check["app_id"], f"{where}.app_id")
+        app_slug = _observation_text(check["app_slug"], f"{where}.app_slug")
+        check_run_id = _observation_int(check["check_run_id"], f"{where}.check_run_id")
+        check_suite_id = _observation_int(check["check_suite_id"], f"{where}.check_suite_id")
+        check_status = _observation_text(check["check_status"], f"{where}.check_status")
+        check_conclusion = _observation_conclusion(
+            check["check_conclusion"], f"{where}.check_conclusion"
+        )
+        job_id = _observation_int(check["job_id"], f"{where}.job_id")
+        job_name = _observation_text(check["job_name"], f"{where}.job_name")
+        job_status = _observation_text(check["job_status"], f"{where}.job_status")
+        job_conclusion = _observation_conclusion(
+            check["job_conclusion"], f"{where}.job_conclusion"
+        )
+        job_check_run_url = _observation_text(
+            check["job_check_run_url"], f"{where}.job_check_run_url"
+        )
+        active_publication_job = _observation_bool(
+            check["active_publication_job"], f"{where}.active_publication_job"
+        )
+        runner = check["runner"]
+        if runner is not None and not isinstance(runner, str):
+            raise Problem(f"{where}.runner must be a string or null")
+        runner_labels = check["runner_labels"]
+        if not isinstance(runner_labels, list) or any(
+            not isinstance(value, str) for value in runner_labels
+        ):
+            raise Problem(f"{where}.runner_labels must be a list of strings")
+        run_id = _observation_int(check["run_id"], f"{where}.run_id")
+        run_attempt = _observation_int(check["run_attempt"], f"{where}.run_attempt")
+        workflow_path = _observation_text(check["workflow_path"], f"{where}.workflow_path")
+        workflow_blob_sha = _oid(check["workflow_blob_sha"], f"{where}.workflow_blob_sha")
+        workflow_ref = _observation_text(check["workflow_ref"], f"{where}.workflow_ref")
+        event = _observation_text(check["event"], f"{where}.event")
+        head_branch = _observation_text(check["head_branch"], f"{where}.head_branch")
+        branch = _observation_text(check["branch"], f"{where}.branch")
+        reusable = _observation_bool(check["reusable"], f"{where}.reusable")
+        workflow_uses = check["workflow_uses"]
+        if not isinstance(workflow_uses, list):
+            raise Problem(f"{where}.workflow_uses must be a list")
+        observed_job_ids: set[str] = set()
+        for use_index, item in enumerate(workflow_uses):
+            use_where = f"{where}.workflow_uses[{use_index}]"
+            use_entry = _object(item, use_where)
+            _keys(use_entry, {"job_id", "uses"}, use_where)
+            use_job_id = _observation_text(use_entry["job_id"], f"{use_where}.job_id")
+            if use_job_id in observed_job_ids:
+                raise Problem(f"{where}.workflow_uses repeats the job id {use_job_id!r}")
+            observed_job_ids.add(use_job_id)
+            use_text = _observation_text(use_entry["uses"], f"{use_where}.uses")
+            _parse_workflow_use(use_text, check["repository"], use_where)
+        referenced_workflows = check["referenced_workflows"]
+        if not isinstance(referenced_workflows, list):
+            raise Problem(f"{where}.referenced_workflows must be a list")
+        parsed_refs: list[dict[str, Any]] = []
+        seen_reference_pairs: set[tuple[str, str]] = set()
+        seen_reference_paths: dict[str, str] = {}
+        mutable_reference_shas: dict[tuple[str, str], str] = {}
+        for entry_index, entry in enumerate(referenced_workflows):
+            entry_where = f"{where}.referenced_workflows[{entry_index}]"
+            if not isinstance(entry, dict):
+                raise Problem(f"{entry_where} must be a JSON object")
+            unknown = sorted(set(entry) - {"path", "sha", "ref"})
+            if unknown:
+                raise Problem(f"{entry_where} has unknown field {', '.join(unknown)}")
+            if "path" not in entry or "sha" not in entry:
+                raise Problem(f"{entry_where} is missing path or sha")
+            parsed = _parse_referenced_workflow(entry, entry_where)
+            pair = (parsed["raw_path"], parsed["sha"])
+            if pair in seen_reference_pairs:
+                raise Problem(
+                    f"{where}.referenced_workflows has a duplicate path and SHA entry"
+                )
+            if parsed["raw_path"] in seen_reference_paths:
+                raise Problem(
+                    f"{where}.referenced_workflows has contradictory or conflicting SHA entries for path {parsed['raw_path']!r}"
+                )
+            seen_reference_pairs.add(pair)
+            seen_reference_paths[parsed["raw_path"]] = parsed["sha"]
+            full_ref = _mutable_reference_full_ref(parsed, entry_where)
+            if full_ref is not None:
+                mutable_key = (parsed["repository"].casefold(), full_ref)
+                previous_sha = mutable_reference_shas.get(mutable_key)
+                if previous_sha is not None and previous_sha != parsed["sha"]:
+                    raise Problem(
+                        f"{where}.referenced_workflows has conflicting mutable ref {full_ref!r} SHAs in repository {parsed['repository']!r}"
+                    )
+                mutable_reference_shas[mutable_key] = parsed["sha"]
+            parsed_refs.append(parsed)
+        repository_name = _observation_text(check["repository"], f"{where}.repository")
+        check_repository_id = _observation_int(
+            check["repository_id"], f"{where}.repository_id"
+        )
+        check_commit = _oid(check["commit"], f"{where}.commit")
+        if check_status != "completed" or check_conclusion != "success":
             raise Problem(
-                f"{label}.branch_checks[{index}] is missing {', '.join(missing)}"
+                f"current branch check {name!r} check_status or check_conclusion is not completed success"
             )
-        run = _object(check["run"], f"{label}.branch_checks[{index}].run")
-        missing_run = sorted(required_run_keys - set(run))
-        if missing_run:
+        if job_status != "completed" or job_conclusion != "success":
+            raise Problem(f"current branch check {name!r} is not a successful completed job")
+        if reusable is not False or policy_check["reusable"] is not False:
+            raise Problem(f"current branch check {name!r} reusable flag contradicts the branch policy")
+        if active_publication_job is not False:
             raise Problem(
-                f"{label}.branch_checks[{index}].run is missing {', '.join(missing_run)}"
+                f"current branch check {name!r} active_publication_job contradicts pre-tag branch evidence"
+            )
+        if runner is not None or runner_labels:
+            raise Problem(
+                f"current branch check {name!r} runner or runner_labels contradicts pre-tag branch evidence"
+            )
+        if (
+            app_id != policy_check["app_id"]
+            or app_slug != policy_check["app_slug"]
+        ):
+            raise Problem(f"branch check {name!r} App does not match the policy branch check")
+        if (
+            workflow_path != policy_check["workflow_path"]
+            or branch != policy_check["branch"]
+            or workflow_blob_sha != approved["workflow_blob_sha"]
+            or (
+                "workflow_blob_sha" in policy_check
+                and policy_check["workflow_blob_sha"] != workflow_blob_sha
+            )
+        ):
+            raise Problem(
+                f"branch workflow path, SHA, blob or ref does not match for {name!r}"
+            )
+        expected_workflow_ref = (
+            f"{repo}/{policy_check['workflow_path']}@refs/heads/{policy_check['branch']}"
+        )
+        if workflow_ref != expected_workflow_ref:
+            raise Problem(
+                f"branch workflow path, SHA, blob or ref does not match for {name!r}"
+            )
+        receipt = receipt_by_check_run_id.get(check_run_id)
+        if receipt is None:
+            raise Problem(
+                f"branch receipt for {name!r} does not bind the live check, job and run"
+            )
+        run = _object(check["run"], f"{where}.run")
+        _keys(run, OBSERVATION_RUN_KEYS, f"{where}.run")
+        run_id_nested = _observation_int(run["id"], f"{where}.run.id")
+        run_attempt_nested = _observation_int(run["attempt"], f"{where}.run.attempt")
+        run_path = _observation_text(run["path"], f"{where}.run.path")
+        run_event = _observation_text(run["event"], f"{where}.run.event")
+        run_head_sha = _oid(run["head_sha"], f"{where}.run.head_sha")
+        run_head_branch = _observation_text(run["head_branch"], f"{where}.run.head_branch")
+        run_status = _observation_text(run["status"], f"{where}.run.status")
+        run_conclusion = _observation_conclusion(run["conclusion"], f"{where}.run.conclusion")
+        run_check_suite_id = _observation_int(
+            run["check_suite_id"], f"{where}.run.check_suite_id"
+        )
+        run_repository_id = _observation_int(
+            run["repository_id"], f"{where}.run.repository_id"
+        )
+        run_head_repository_id = _observation_int(
+            run["head_repository_id"], f"{where}.run.head_repository_id"
+        )
+        run_actor = _object(run["actor"], f"{where}.run.actor")
+        _keys(run_actor, {"id", "login"}, f"{where}.run.actor")
+        run_actor_login = _observation_text(run_actor["login"], f"{where}.run.actor.login")
+        run_actor_id = _observation_int(run_actor["id"], f"{where}.run.actor.id")
+        if (
+            run_actor_login.casefold() != repo_policy["run_actor"]["login"].casefold()
+            or run_actor_id != repo_policy["run_actor"]["id"]
+        ):
+            raise Problem(
+                f"current branch check {name!r} run actor does not match the pinned run_actor"
+            )
+        if run_status != "completed" or run_conclusion != "success":
+            raise Problem(f"current branch check {name!r} is not a successful completed job or run")
+        if (
+            event != "push"
+            or run_event != "push"
+            or policy_check["event"] != "push"
+            or head_branch != repo_policy["default_branch"]
+            or branch != repo_policy["default_branch"]
+            or run_head_branch != repo_policy["default_branch"]
+            or repository_name != repo
+            or check_repository_id != repo_id
+            or run_repository_id != repo_id
+            or run_head_repository_id != repo_id
+            or check_commit != commit
+            or run_head_sha != commit
+        ):
+            raise Problem(
+                f"branch event, ref, repository or commit does not match for {name!r}"
+            )
+        if (
+            run_id != run_id_nested
+            or run_attempt != run_attempt_nested
+            or check_suite_id != run_check_suite_id
+        ):
+            raise Problem(
+                f"branch run, suite or attempt does not match for {name!r}"
+            )
+        if (
+            receipt["check_name"] != name
+            or receipt["app_id"] != app_id
+            or receipt["app_slug"] != app_slug
+            or receipt["check_run_id"] != check_run_id
+            or receipt["check_suite_id"] != check_suite_id
+            or receipt["job_id"] != job_id
+            or receipt["job_name"] != job_name
+            or receipt["job_check_run_url"] != job_check_run_url
+            or receipt["run_id"] != run_id
+            or receipt["run_attempt"] != run_attempt
+            or receipt["workflow_path"] != workflow_path
+            or receipt["workflow_sha"] != commit
+            or receipt["workflow_blob_sha"] != workflow_blob_sha
+            or receipt["workflow_ref"] != workflow_ref
+            or receipt["run_path"] != run_path
+            or receipt["run_event"] != run_event
+            or receipt["run_head_sha"] != run_head_sha
+            or receipt["run_head_branch"] != run_head_branch
+            or receipt["run_check_suite_id"] != run_check_suite_id
+            or receipt["run_repository_id"] != run_repository_id
+            or receipt["run_head_repository_id"] != run_head_repository_id
+            or receipt["branch"] != branch
+            or receipt["ref"] != f"refs/heads/{branch}"
+            or receipt["commit"] != check_commit
+            or run_path != workflow_path
+        ):
+            raise Problem(
+                f"branch receipt for {name!r} does not bind the live check, job, run, workflow, App or repository"
+            )
+        jobs_value = check["jobs"]
+        if not isinstance(jobs_value, list) or not jobs_value:
+            raise Problem(f"branch check {name!r} jobs list is missing or incomplete")
+        jobs: list[dict[str, Any]] = []
+        job_ids: set[int] = set()
+        job_names: set[str] = set()
+        job_check_ids: set[int] = set()
+        for job_index, job_value in enumerate(jobs_value):
+            job_where = f"{where}.jobs[{job_index}]"
+            job = _object(job_value, job_where)
+            _keys(job, OBSERVATION_JOB_KEYS, job_where)
+            nested_job_id = _observation_int(job["id"], f"{job_where}.id")
+            nested_job_name = _observation_text(job["name"], f"{job_where}.name")
+            nested_job_run_id = _observation_int(job["run_id"], f"{job_where}.run_id")
+            nested_job_run_attempt = _observation_int(
+                job["run_attempt"], f"{job_where}.run_attempt"
+            )
+            nested_job_head_sha = _oid(job["head_sha"], f"{job_where}.head_sha")
+            nested_job_status = _observation_text(job["status"], f"{job_where}.status")
+            nested_job_conclusion = _observation_conclusion(
+                job["conclusion"], f"{job_where}.conclusion"
+            )
+            nested_job_check_run_id = _observation_int(
+                job["check_run_id"], f"{job_where}.check_run_id"
+            )
+            if (
+                nested_job_id in job_ids
+                or nested_job_name in job_names
+                or nested_job_check_run_id in job_check_ids
+            ):
+                raise Problem(f"branch check {name!r} jobs list repeats a job identity")
+            job_ids.add(nested_job_id)
+            job_names.add(nested_job_name)
+            job_check_ids.add(nested_job_check_run_id)
+            if (
+                nested_job_status != "completed"
+                or nested_job_conclusion != "success"
+                or nested_job_head_sha != commit
+                or nested_job_run_id != run_id
+                or nested_job_run_attempt != run_attempt
+            ):
+                raise Problem(
+                    f"branch check {name!r} jobs list contains a contradictory or incomplete job"
+                )
+            jobs.append(job)
+        matching_jobs = [job for job in jobs if job["id"] == job_id]
+        if len(matching_jobs) != 1:
+            raise Problem(f"branch check {name!r} jobs list is missing the observed job")
+        matching_job = matching_jobs[0]
+        if (
+            matching_job["name"] != job_name
+            or matching_job["check_run_id"] != check_run_id
+            or matching_job["status"] != job_status
+            or matching_job["conclusion"] != job_conclusion
+        ):
+            raise Problem(f"branch check {name!r} jobs list contradicts the observed job")
+        _reconcile_referenced_workflows(
+            check,
+            parsed_refs,
+            default_branch=repo_policy["default_branch"],
+            commit=commit,
+        )
+        if run_id in run_identity_by_id:
+            previous_attempt, previous_suite = run_identity_by_id[run_id]
+            if previous_attempt != run_attempt:
+                raise Problem(
+                    f"branch run {run_id} mixes current attempts {previous_attempt} and {run_attempt}; one current attempt is required"
+                )
+            if previous_suite != check_suite_id:
+                raise Problem(
+                    f"branch run {run_id} mixes check suites {previous_suite} and {check_suite_id}; one suite is required per run"
+                )
+        else:
+            run_identity_by_id[run_id] = (run_attempt, check_suite_id)
+        checks_by_run.setdefault(run_id, []).append((check, receipt))
+    if observed_names != set(policy_branch_checks):
+        missing = sorted(set(policy_branch_checks) - observed_names)
+        extra = sorted(observed_names - set(policy_branch_checks))
+        raise Problem(
+            f"live branch observation branch checks do not match the policy "
+            f"(missing={missing!r}, extra={extra!r})"
+        )
+    observed_check_ids = [check["check_run_id"] for check in branch_checks]
+    if len(set(observed_check_ids)) != len(observed_check_ids):
+        raise Problem("live branch observation repeats a branch check run id")
+    if set(observed_check_ids) != set(receipt_by_check_run_id):
+        raise Problem(
+            "live branch observation branch checks do not match the validated CI authority receipts"
+        )
+    if len(checks_by_run) != 1:
+        raise Problem(
+            "live branch observation branch checks do not share exactly one current workflow run"
+        )
+    for run_id, group in checks_by_run.items():
+        run_attempt, check_suite_id = run_identity_by_id[run_id]
+        expected_jobs = {
+            (check["job_id"], check["name"], check["check_run_id"]) for check, _receipt in group
+        }
+        job_lists = [check["jobs"] for check, _receipt in group]
+        canonical_jobs = sorted(job_lists[0], key=lambda job: job["id"])
+        if any(len(jobs) != len(canonical_jobs) for jobs in job_lists):
+            raise Problem(
+                f"branch run {run_id} attempt {run_attempt} checks carry incomplete jobs lists"
+            )
+        for jobs in job_lists[1:]:
+            if not _strict_equal(sorted(jobs, key=lambda job: job["id"]), canonical_jobs):
+                raise Problem(
+                    f"branch run {run_id} attempt {run_attempt} checks carry contradictory jobs lists"
+                )
+        referenced_lists = [check["referenced_workflows"] for check, _receipt in group]
+        if any(not _strict_equal(item, referenced_lists[0]) for item in referenced_lists[1:]):
+            raise Problem(
+                f"branch run {run_id} attempt {run_attempt} checks carry contradictory referenced workflows"
+            )
+        if any(
+            check["workflow_path"] != group[0][0]["workflow_path"]
+            or check["workflow_ref"] != group[0][0]["workflow_ref"]
+            or check["workflow_blob_sha"] != group[0][0]["workflow_blob_sha"]
+            or check["workflow_uses"] != group[0][0]["workflow_uses"]
+            for check, _receipt in group
+        ):
+            raise Problem(
+                f"branch run {run_id} attempt {run_attempt} checks carry contradictory workflow facts"
+            )
+        observed_jobs = {
+            (job["id"], job["name"], job["check_run_id"]) for job in canonical_jobs
+        }
+        if observed_jobs != expected_jobs:
+            raise Problem(
+                f"branch run {run_id} attempt {run_attempt} jobs list is not the complete observed job set"
             )
     return obj
 
@@ -670,17 +1321,22 @@ def reconcile_ci_evidence(
     branch_receipts: Any,
     live_observation: Any,
     approval: Any = None,
+    clock: Callable[[], datetime] | None = None,
 ) -> dict[str, Any]:
     """Reconcile verified #31 evidence, #32 receipts and a fresh trusted live observation.
 
     This library entry point is for a trusted orchestrator only. It accepts no endpoint, token environment,
-    reader, caller clock or protected-context loader. The caller must supply the protected approved-digest
-    context, protected policy/evidence/approval inputs, and a fresh live observation produced by
-    `release_authority.verify_branch_ci_checks` with the orchestrator's trusted reader and clock.
+    reader or protected-context loader. The caller must supply the protected approved-digest context, protected
+    policy/evidence/approval inputs, and a fresh live observation produced by
+    `release_authority.verify_branch_ci_checks` with the orchestrator's trusted reader and clock. An optional
+    monotonic clock callable defaults to real UTC system time. The returned record is a reconciliation input for
+    issue #33, not an authorisation decision or proof; issue #33 owns the mandatory bridge integration and final
+    promotion decision.
     """
     if phase not in PHASES:
         raise Problem(f"phase must be one of {', '.join(PHASES)}")
-    current_time = _system_now()
+    decision_clock = _resolve_bridge_clock(clock)
+    current_time = decision_clock.sample()
     approved = validate_approved_context(approved_digests)
     verified = load_verified_ci_evidence(
         policy_path=policy_path,
@@ -692,6 +1348,7 @@ def reconcile_ci_evidence(
         staged_dir=staged_dir,
         exception=exception,
         approved_digests=approved,
+        clock=decision_clock,
     )
     policy31 = verified["policy"]
     expectations = verified["expectations"]
@@ -733,13 +1390,13 @@ def reconcile_ci_evidence(
     )
     if inventory_entry is None or inventory_entry["profile"] != expectations["profile"]:
         raise Problem("branch policy inventory profile does not match the approved profile")
-    revocations = branch_policy_value["revocations"]
-    if repo.casefold() in {item.casefold() for item in revocations["repositories"]}:
-        raise Problem(f"repository {repo!r} is revoked by policy")
-    if repo_policy["publisher"]["callee"]["sha"] in revocations["workflow_shas"]:
-        raise Problem("the publisher callee workflow OID is revoked by policy")
-    if commit in revocations["workflow_shas"]:
-        raise Problem("the branch CI workflow commit OID is revoked by policy")
+    authority._check_policy_revocations(
+        branch_policy_value,
+        repo,
+        branch_commit=commit,
+        callee_sha=repo_policy["publisher"]["callee"]["sha"],
+        build_commit=repo_policy["build"]["commit"],
+    )
     producer_keys, branch_keys = _validate_issuer_separation(
         policy31, branch_policy_value, repo
     )
@@ -758,10 +1415,10 @@ def reconcile_ci_evidence(
             if approved[field] is None:
                 raise Problem(f"the {phase} phase requires approved independent {field}")
         approval_obj = authority.validate_approval(approval, branch_policy_value, repo)
-        authority._check_current_operator(
-            repo_policy, branch_policy_value, approval_obj["operator"], current_time
-        )
         authority._validate_approval_window(approval_obj, repo_policy, current_time)
+        authority._check_approval_operator(
+            repo_policy, branch_policy_value, approval_obj, current_time
+        )
 
     validated_receipts = _validate_branch_receipts_at(
         branch_policy_value,
@@ -927,6 +1584,10 @@ def reconcile_ci_evidence(
             or check["job_check_run_url"] != receipt["job_check_run_url"]
         ):
             raise Problem(f"branch receipt for {name!r} does not bind the live check, job and run")
+        if check["check_status"] != "completed" or check["check_conclusion"] != "success":
+            raise Problem(f"current branch check {name!r} check_status or check_conclusion is not completed success")
+        if check["reusable"] is not False:
+            raise Problem(f"current branch check {name!r} reusable flag contradicts the branch policy")
         if (
             check["job_status"] != "completed"
             or check["job_conclusion"] != "success"
@@ -934,6 +1595,25 @@ def reconcile_ci_evidence(
             or check["run"]["conclusion"] != "success"
         ):
             raise Problem(f"current branch check {name!r} is not a successful completed job")
+        if (
+            check["run"]["id"] != check["run_id"]
+            or check["run"]["attempt"] != check["run_attempt"]
+            or check["run"]["check_suite_id"] != check["check_suite_id"]
+        ):
+            raise Problem(f"current branch check {name!r} nested run facts contradict the check")
+        if not isinstance(check.get("jobs"), list) or not check["jobs"] or not any(
+            isinstance(job, dict)
+            and job.get("id") == check["job_id"]
+            and job.get("name") == check["job_name"]
+            and job.get("check_run_id") == check["check_run_id"]
+            and job.get("run_id") == check["run_id"]
+            and job.get("run_attempt") == check["run_attempt"]
+            and job.get("head_sha") == commit
+            and job.get("status") == "completed"
+            and job.get("conclusion") == "success"
+            for job in check.get("jobs", [])
+        ):
+            raise Problem(f"current branch check {name!r} jobs list is incomplete or contradictory")
         if (
             receipt["job_id"] != expected_job["id"]
             or receipt["job_name"] != expected_job["name"]
@@ -1108,6 +1788,41 @@ def reconcile_ci_evidence(
         if approved["bundle_digest"] is None:
             raise Problem("staged #31 evidence requires an approved independent bundle digest")
 
+    # Final time-sensitive pass at decision completion after every file/read step, with no new reads or network.
+    completed_time = decision_clock.sample()
+    if approval_obj is not None:
+        authority._validate_approval_window(approval_obj, repo_policy, completed_time)
+        authority._check_approval_operator(
+            repo_policy, branch_policy_value, approval_obj, completed_time
+        )
+    completed_receipts = _validate_branch_receipts_at(
+        branch_policy_value,
+        repo,
+        branch_receipts,
+        approved,
+        completed_time,
+    )
+    live = _validate_live_observation(
+        live_observation,
+        approved=approved,
+        branch_policy=branch_policy_value,
+        repo=repo,
+        repo_id=repo_id,
+        commit=commit,
+        receipts=completed_receipts,
+        approval_obj=approval_obj,
+        phase=phase,
+        current_time=completed_time,
+    )
+    if verified["staged"] is not None:
+        try:
+            protocol.validate_bundle(
+                verified["staged"]["sealed_bundle"],
+                as_of=completed_time.date().isoformat(),
+            )
+        except protocol.Problem as error:
+            raise Problem(f"staged sealed bundle: {error}") from error
+
     run_id, run_attempt, check_suite_id = next(iter(observed_run_suite))
     result: dict[str, Any] = {
         "schema": SCHEMA_RECONCILIATION,
@@ -1183,7 +1898,7 @@ def reconcile_ci_evidence(
             "seal_record_digest": approved["seal_record_digest"],
         },
         "approval": approval_summary,
-        "decided_at": live["decided_at"],
+        "decided_at": authority._format_timestamp(completed_time),
     }
     result["reconciliation_digest"] = authority.digest_json(result)
     return result
