@@ -4,6 +4,10 @@ Every change to the organisation's defaults, newest first.
 
 ## 2026-12-23
 
+- Adds `scripts/release_promote.py` for recoverable beta promotion. It records the approved tag and sealed files
+  under a lock, reconciles interrupted requests, verifies owned drafts before publication and checks the published
+  prerelease again by asset identity and content. Confirmed drift quarantines the release and blocks dependants.
+  An incomplete observation cannot establish deletion. The workflow continues to block publication.
 - Adds `scripts/release_authority.py` to check the operator, approval window, annotated tag, workflow identities
   and required checks on the approved commit. It verifies the current candidate seal, family attestation and upstream
   receipts at approval and promotion. The read-only evidence command distinguishes the reusable workflow from its

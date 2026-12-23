@@ -181,6 +181,133 @@ state `tagged` with no Release ID and no later evidence references. Mixed append
 appends at once, unresolved prefix appends, state rewrites of more than one existing entry, illegal state
 transitions and removal of entries or attempts are rejected.
 
+## Promotion engine
+
+`scripts/release_promote.py` owns the recoverable remote promotion boundary for `#33`. It uses the shared ledger and
+validators above for every state change and remote ref check:
+
+- `PromotionStore` and `RepositoryLedger` keep one durable per-repository `flock` lock, a hash-chained append-only
+  transition ledger and a compare-and-set revision. Every transition validates the before and after ledger with
+  `validate_ledger` and `validate_ledger_transition`, and every remote tag reconciliation calls `reconcile_ledger`.
+  A missing, moved, malformed, lightweight, unrecorded or out-of-order beta ref stops promotion. A head pointer
+  detects truncated transition history.
+- `GitHubClient` is the production GitHub REST client and takes an injected `HttpTransport`. The production
+  `UrllibTransport` is never used by tests, which exercise the client through synthetic in-memory HTTP. The client
+  has no delete or overwrite operation. It lists every page of refs, releases and assets, creates an annotated tag
+  only for the next numeric patch, creates one owned draft, and publishes it once with `draft=false`,
+  `prerelease=true` and `make_latest=false`.
+- `ReleasePromoter` verifies the sealed bytes, release manifest, `SHA256SUMS` and detached signature or reviewed
+  exception locally before any mutation. It reconciles an interrupted tag ref, asset upload or publish response from
+  remote IDs and digests instead of repeating the mutation, records the expected tag object OID before writing a tag
+  ref, and never adopts an unrecorded annotated tag or a draft whose creation response had no recorded release ID.
+  It checks the expected publisher identity from the authority grant on release authors and asset uploaders, uploads
+  only missing assets, and downloads and verifies the complete draft before publication and the non-draft release
+  again afterwards. A retry revalidates an existing verified staged receipt in place without regenerating its
+  timestamp or digest, and requires current approval matching the original authorisation. The complete recorded
+  asset ID set is authoritative: before issuing or reusing any receipt, the exact downloaded asset identity set must
+  equal the complete recorded history, so a replaced, missing, extra or reassigned ID, or competing asset history,
+  quarantines the draft and retains the original receipt and records for investigation rather than uploading a
+  replacement or publishing. Publication requires a durable `publish_intent` recorded before the
+  mutation, bound to the current approval grant, the verified staged receipt digest, the Release ID and the exact
+  publish payload; recovery without a unique matching intent is rejected. Live verification requires the GitHub
+  `immutable` flag, exact staged and live asset IDs, digests and sizes, `prerelease=true`, `draft=false`, and confirms
+  the release is not returned by the real `releases/latest` endpoint instead of trusting echoed response fields.
+  Each verified draft and live release writes an immutable staged or publication receipt. Any mismatch quarantines
+  the tag or release in the ledger and stops dependants; the original tag, draft or release is never moved, deleted
+  or overwritten. Proven incompatible tag objects, including annotated tags targeting trees or nested tags, are
+  propagated through reconciliation so verified receipts are revoked, and restoring the old ref cannot resurrect a
+  quarantined receipt; transport or API outages do not count as confirmed drift. A created tag stays spent, and a
+  published fault requires a new approved patch. `StorePrerequisiteProvider` requires an injected GitHub client to
+  reconcile dependency tag drift plus the verified Release's current state, fields and assets before dependent use;
+  tag refs alone are insufficient. Dependency observations are acquired while holding the dependency ledger lock,
+  serialized with concurrent upstream promotion so stale refs or release reads cannot revoke a newly verified
+  receipt. Public dependency reconciliation refuses precomputed remote refs and requires fresh ref and Release
+  observers inside the ordered locks; confirmed tag drift is evaluated and revoked before the Release observation,
+  so a later Release read failure cannot discard confirmed drift. The public `PromotionStore.verified_receipt`
+  lookup also requires fresh observations and reconciliation under those locks instead of returning a local receipt
+  directly. Release observers must return a typed `ReleaseObservation` (`intact`, `drift` or `inconclusive`); `None`
+  or untyped results never authenticate or revoke. Before annotated tag objects are fetched, observed tag ref heads
+  are checked against expected ledger refs using explicit per-ref outcomes; known drift is preserved even alongside
+  malformed, duplicate/ambiguous or unrelated failing refs, and unresolved expected refs are never represented as
+  deleted or revoked while confirmed drift still quarantines its own tag. Injected prerequisite ref providers are
+  structurally validated so `None` or partial ref objects become inconclusive outcomes instead of missing or
+  non-annotated drift. Typed observations must include an explicit validated outcome and matching observed ref for
+  the requested target; missing outcomes, empty outcomes/ref lists or inconsistent observed refs stop uncertain
+  without revocation or authentication. Annotated remote refs require a complete non-empty embedded tag name;
+  injected annotated refs with valid IDs but missing/null names are malformed/inconclusive, never confirmed drift.
+  Consistency of every typed outcome against its matching, duplicate, malformed or absent remote refs is checked
+  before any irreversible write: contradictory drift against an intact matching ref, duplicate target refs or a
+  malformed target ref do not revoke. Named valid target-ref evidence that independently differs from the ledger
+  proves drift and quarantines that target even alongside unrelated nameless or malformed entries in any order;
+  unrelated malformed data never authenticates a receipt or proves target deletion, and absence of target evidence
+  is ambiguous when the observation is malformed, incomplete or contains duplicate unrelated refs (while clean
+  explicit absence drift still conforms). Genuine live drift evidence preserves only the actually observed ref head
+  fields (`name`, `object_type`, `object_id`) when the object was not verified, never invented `tag_name` or
+  `peeled_commit` values; embedded/peeled drift records use only values verified from the fetched tag object. Moved
+  heads differing from the expected tag object prove drift regardless of reported object type, while any partial
+  head whose SHA still matches the expected annotated tag object, reported as tag, commit, tree or blob, is
+  contradictory and cannot prove drift. Full refs claiming the same expected tag-object SHA with a non-tag type or
+  unverified contradictory embedded/peeled fields are likewise inconclusive; only a genuinely different named head
+  or metadata independently verified from the fetched tag object establishes revocation. Independent tags with
+  validated proven named drift reconcile without revoking inconsistent or duplicate-unrelated tags. Every
+  independently
+  confirmed tag drift is reconciled in one pass with fresh persisted quarantine evidence, including already
+  quarantined tags, in either ledger order, so an earlier quarantine cannot repeatedly mask later confirmed drift.
+  Expected tag objects are hydrated before
+  unrelated refs so a moved, missing or non-annotated expected ref or embedded-name/peeled-commit drift is revoked
+  without an unrelated tag-object failure masking it; duplicate expected refs stay ambiguous, tag-object GET
+  responses must match the requested SHA, and a Release GET by ID returning another Release ID is
+  malformed/inconclusive rather than proven drift. Returned asset observations are fully type/state/uploader
+  validated before any extra-set quarantine, recorded asset IDs are compared before any asset download so
+  same-size/same-digest/same-uploader replacements quarantine without first downloading, all observed identity
+  metadata is compared before any asset download, and confirmed byte drift or inconclusive download failures are
+  ordered so earlier inconclusive failures do not mask known later drift. Promotions and dependency reconciliations
+  acquire
+  an ordered store-wide promotion lock before any per-repository ledger lock and reconcile dependencies one at a
+  time, so dependency lock ordering cannot invert or deadlock. Successful API responses for repository identity,
+  tag refs, tag objects, Release listings, Release/latest objects and Release assets are type- and
+  completeness-checked on read; malformed or partial successful responses raise inconclusive observations that
+  cannot be mistaken for confirmed ID, field, asset or tag drift and never trigger revocation or quarantine.
+  Verified
+  dependency Releases that are missing, reverted to draft, changed in fields/author or have missing, extra, moved,
+  uploader-changed or byte-changed assets are confirmed drift and quarantine the upstream receipt; transient or
+  ambiguous 404 observations stay uncertain without revocation. Release bytes use the shared canonical UTF-8
+  JSON with a final newline, and ledger transitions follow the shared validator rules. Every allocation and resume
+  passes the sealed bundle to `plan_tag` and stores its immutable unique `bundle_digest`. Every ledger entry carries
+  the original `approval_digest` at append and across transitions; fresh stage or publish approvals remain separate
+  and never overwrite it. The `publication_receipt_digest` and `verification_digest` pair is written only on the
+  `published` to `verified` transition after live verification, points at immutable receipt and verification
+  records, and both digests plus the approval and bundle digests are recomputed on reread and recovery. Draft
+  quarantine carries only the observed unique draft Release ID and preserves the approval evidence exactly.
+  Abandonment and quarantine preserve evidence unchanged. Durable publication intent is reconciled before local
+  bundle, prerequisite or new authority checks: a published Release from a lost response is verified or quarantined
+  from its stored intent evidence without new authority, and stale checks cannot abandon or strand a draft or live
+  Release. Durable live recovery requires the observed GitHub `published_at` timestamp and binds expiry checks to
+  that publication date, including the inclusive expiry boundary, never to a retry request date or the earlier
+  pre-authorised intent validation date; missing or invalid publication time stays uncertain, while new publication
+  effects still require current authority and expiry. After reconciling, a stale or mismatched caller commit or
+  bundle is refused separately rather than returned as recovery success or conflated with recovery outcomes, and
+  draft prepublish retries remain non-repeating. A lone 404 is never proof of absence: confirmed missing releases
+  require corroboration by a complete paginated release listing before quarantine, while ambiguous 404s, failed or
+  incomplete pagination, and transient reads remain uncertain and cannot return stale verified evidence until
+  reconciled. Previously verified releases reconcile confirmed missing releases, reverted drafts and remote drift
+  regardless of stale retry data, preserve durable evidence, and treat transport or rate-limit errors as transient
+  and uncertain API errors as non-revoking failures. Before a missing Release may be confirmed from a 404, the
+  authenticated repository response must prove the expected durable repository identity and effective push
+  permission, because draft Releases can otherwise be invisible while a listing silently omits them; without that
+  proof or complete pagination, absence remains uncertain. GitHub 403 rate-limit responses are transient and never
+  revoke verified evidence without proof of drift.
+- `load_bundle_directory` and `workflow_request` are the eventual workflow adapter from a sealed bundle JSON and its
+  immutable artifact directory. No workflow invokes this adapter yet, and no release trigger has been added.
+
+The protected `#31` seal must supply the `sealed-bundle.v1` document, exact immutable bytes and a trusted minisign
+verifier (or an unexpired reviewed exception carried by the bundle). The protected `#32` verifier must supply an
+`AuthorityGrant` from server-side evidence at the `tag`, `stage` and `publish` phases, including the expected
+`PublisherIdentity` (GitHub user id and login) of the release publisher. `FailClosedAuthority` refuses until that
+verifier is integrated. Repository dependency receipts are checked with `validate_dependency_receipts`, and
+dependent use reconciles remote refs to revoke receipts on confirmed tag drift; the final inventory, trusted
+publisher identity map and trusted receipt provider join remains with `#31`, `#32` and `#34`.
+
 ## Disabled until verified
 
 Publication is disabled in this change. `GATE_IMPLEMENTATION` marks `#31` (sealed candidate, immutable storage and
@@ -189,7 +316,8 @@ promotion and remote draft verification) and `#34` (disposable public and privat
 `validate_publication_preconditions` and the workflow's `publication` subcommand fail closed with those gate names.
 The `#31` staging adapter validates every release, bundle, dependency lock, profile, SBOM and inventory document
 with this shared validator, and its uninstalled example stays outside `.github/workflows`; see
-[sealing a beta candidate](release-sealing.md). Publication remains blocked.
+[sealing a beta candidate](release-sealing.md). The promotion engine has offline tests. The workflow continues
+to refuse publication until all four gates pass together.
 
 The disabled beta workflow contains one read-only `guard` job with `contents: read` only. It declares no secrets,
 no publish job, no write scope, no signing or cleanup, no `gh release` commands and no artifact upload or download.
