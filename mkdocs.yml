@@ -104,3 +104,4 @@ nav:
       - Reusable workflows: reference/reusable-workflows.md
   - Development:
       - CI: development/ci.md
+      - Release canary: development/release-canary.md

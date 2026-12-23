@@ -351,3 +351,6 @@ These are static fail-closed boundaries; no live workflow, GitHub API check, reg
 verification, seal or canary has been run in this repository. The validator takes inventory, remote refs, sealed
 bundles and registry evidence as inputs supplied by the protected gate. It does not fetch remote state, verify a
 minisign key or implement the separate `#31` to `#34` work.
+
+The offline canary plan, synthetic local stores and independent recorded-evidence verifier for `#34` are documented
+in [the release canary](../development/release-canary.md). They never enable publication.

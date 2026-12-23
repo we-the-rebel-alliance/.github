@@ -30,6 +30,28 @@ Every change to the organisation's defaults, newest first.
   refusal, atomic no-replace staged publication without racy fallback, copied digest revalidation at seal, symlink
   refusal and focused regression tests. Publication stays disabled and no callable staging workflow is installed
   pending the #32 and #33 joins. CI installs pinned minisign 0.11 by SHA-256 so the signing tests never skip.
+- Adds the operator-controlled offline canary suite in `scripts/release_canary.py`, its tests and
+  `docs/development/release-canary.md`. It defines the bounded public and private disposable plan, authority grantor
+  and grantee bound to the owner and operator identities, the approved central workflow pin and restricted evidence.
+  Synthetic local stores run the real git, tag, SHA-256, minisign and `#30` contract validators through passing and
+  failing controls for signatures, bounded exceptions, counters including a real numeric 9 to 10 exercise, caller
+  and callee identity, approval, evidence, interrupted upload, mirrors, upstream receipts, spent patches, failed
+  final root inventory preservation, post-publication quarantine and legacy retirement. Every outcome names and
+  re-executes its gate; pending gates stay unverified and cannot count toward qualification. Legacy retirement
+  requires complete, current, evidence-bound qualification, the exact replacement commit, independently rederived
+  canonical case-coverage digests with fresh recursive verification of every prerequisite control from its current
+  store on every retirement attempt before retirement (cached earlier passes are never trusted),
+  seeded route and inventory fixtures read rather than synthesised and preserved byte for byte on refusal, exact
+  route and inventory transition proofs, and approval binding the executing operator, dependency set, policy and
+  current checks. The verifier enforces the canonical case-directory, run-index and identity bijection with a
+  mandatory coverage cross-check, and missing, duplicate and extra evidence each execute their own rejection gates;
+  the extra-file proof shows the actual stored extra entry against the exact canonical expected payload set while
+  keeping every expected payload intact and separate from missing or changed entries. The independent
+  verifier recomputes recorded state, signatures, Release counts and ledger transitions, blocks qualification on any
+  coverage or evidence gap, and never claims production qualification from local simulation or self-asserted
+  operator evidence. A missing minisign prerequisite fails the tests instead of skipping. No live workflow, ref,
+  Release, provider or GitHub write was run, the `#31` to `#33` joins are identified in the documentation, and
+  publication remains disabled.
 - Defines the closed release contract in `scripts/release-contract/` (`release.v1`, `release-profile.v1`,
   `release-inventory.v1`, `staged-dependency.v1`, `sealed-bundle.v1`, `publication-receipt.v1` and
   `release-ledger.v1`) with shared positive and negative vectors. `scripts/release_protocol.py` now enforces exact

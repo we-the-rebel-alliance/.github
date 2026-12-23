@@ -23,6 +23,7 @@ and where this file is silent, [principles](https://github.com/we-the-rebel-alli
 | `scripts/release_ci_bridge.py` | Reconciles signed candidate evidence with authenticated branch jobs and the current approval |
 | `scripts/release_promote.py` | Recoverable remote promotion, durable per-repository locking, append-only transitions, draft and live verification, receipts, quarantine and the eventual workflow adapter |
 | `scripts/release-contract/` | Closed release schemas and shared positive and negative vectors |
+| `scripts/release_canary.py` | The operator-controlled offline release canary plan, synthetic local stores and recorded-evidence verifier for `.github#34` |
 | `scripts/repo-check` | The organisation repository standards checker, FIGlet `standard` banner renderer and `--fix` tool |
 | `scripts/fonts/standard.flf` | SHA-256-pinned FIGlet `standard` font (BSD 3-Clause) used by `scripts/repo-check` |
 | `scripts/test_*.py` | Unit tests for `check.py` and `repo-check` |
