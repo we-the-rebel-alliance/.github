@@ -246,8 +246,10 @@ The disabled beta protocol guard for every non-legacy repository: plugins, servi
 contracts. A `beta-v0.0.N` annotated tag on a `master` ancestor is the intended release trigger, but publication is
 disabled. `N` is ASCII `0` or `[1-9][0-9]*`; the manifest version (`package.json`, `Cargo.toml` or `VERSION`) must
 be `0.0.N-beta`. Leading zeros, aliases, non-ASCII digits, malformed beta tags, contradictory version sources and
-non-numeric ordering are rejected; patch 10 follows 9. The first release is `beta-v0.0.0` and every next release is
-exactly one numeric patch above the highest beta tag; legacy `v*` tags are ignored.
+non-numeric ordering are rejected; patch 10 follows 9. The manifest and inventory `version_source.file` must be a raw
+portable relative path; ambiguous forms such as `./package.json`, `a//b`, `.` and `a/` are rejected. The first release
+is `beta-v0.0.0` and every next release is exactly one numeric patch above the highest beta tag; legacy `v*` tags are
+ignored.
 
 The disabled workflow has one `guard` job holding only `contents: read`, with no secrets, no publish job, no write
 scope, no signing or cleanup, no artifact upload or download and no `gh release` commands. It validates the beta

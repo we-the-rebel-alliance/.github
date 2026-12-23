@@ -490,6 +490,35 @@ class ClosedSchemasAndVectors(unittest.TestCase):
         ):
             self.assertIn(required, ids)
 
+    def test_relative_version_source_paths_are_checked_raw_and_portable(self):
+        for value in (
+            "package.json",
+            "sub/package.json",
+            "versions/plugin.json",
+            ".github/workflows/release.yml",
+            "...",
+        ):
+            with self.subTest(valid=value):
+                self.assertEqual(protocol._require_relative_text(value, "$.version_source.file"), value)
+        invalid = {
+            "": "expected a non-empty relative path",
+            ".": "path is not normalized",
+            "./package.json": "path is not normalized",
+            "a//b": "path is not normalized",
+            "a/./b": "path is not normalized",
+            "a/": "path is not normalized",
+            "a/../b": "path is outside the repository",
+            "../package.json": "path is outside the repository",
+            "/package.json": "path must be relative and portable",
+            "a\\b.json": "path must be relative and portable",
+            "a\u0000b": "path must be relative and portable",
+            "C:/package.json": "path must be relative and portable",
+            "package.json\n": "path must be relative and portable",
+        }
+        for value, message in invalid.items():
+            with self.subTest(invalid=value), self.assertRaisesRegex(protocol.Problem, re.escape(message)):
+                protocol._require_relative_text(value, "$.version_source.file")
+
     def test_every_exported_pattern_is_full_string_and_newline_safe(self):
         def patterns(node):
             if isinstance(node, dict):
@@ -668,6 +697,21 @@ class IndependentJsonSchemaChecks(unittest.TestCase):
 
     def test_the_independent_validator_rejects_schema_negative_vectors(self):
         document = json.loads((self.CONTRACT / "vectors" / "negative.json").read_text(encoding="utf-8"))
+        path_slugs = (
+            "empty",
+            "dot",
+            "dot-prefix",
+            "double-slash",
+            "dot-segment",
+            "trailing-slash",
+            "parent-segment",
+            "leading-parent",
+            "absolute",
+            "backslash",
+            "nul",
+            "drive-prefix",
+            "newline",
+        )
         ids = {
             "release/unknown-field",
             "release/wrong-schema",
@@ -688,6 +732,10 @@ class IndependentJsonSchemaChecks(unittest.TestCase):
             "release/uppercase-workflow-repository",
             "ledger/uppercase-repository",
             "ledger/missing-bundle-digest",
+        } | {
+            f"{validator}/version-source-file-{slug}"
+            for validator in ("release", "inventory")
+            for slug in path_slugs
         }
         for case in document["cases"]:
             if case["id"] not in ids:
