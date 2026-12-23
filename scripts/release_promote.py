@@ -225,8 +225,8 @@ class UncertainRemoteError(PromotionError):
     """A remote read failed in a way that is neither confirmed drift nor a transient interruption."""
 
 
-def utc_timestamp() -> str:
-    return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+def utc_timestamp() -> datetime.datetime:
+    return datetime.datetime.now(datetime.timezone.utc)
 
 
 def _canonical(value: Any) -> bytes:

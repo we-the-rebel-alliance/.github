@@ -7680,6 +7680,38 @@ class PromotionJoinContractTests(unittest.TestCase):
                 "2026-12-22T12:20:00.750001Z",
             )
 
+    def test_default_clock_refuses_fractional_expiry_with_microsecond_precision(self):
+        fixture = make_fixture()
+        real_datetime = datetime.datetime
+
+        class FixedDateTime(real_datetime):
+            @classmethod
+            def now(cls, tz=None):
+                value = cls(2026, 12, 22, 12, 20, 0, 750000)
+                return value if tz is None else value.replace(tzinfo=tz)
+
+        with mock.patch.object(promote.datetime, "datetime", FixedDateTime):
+            self.assertEqual(
+                promote.utc_timestamp(),
+                FixedDateTime(2026, 12, 22, 12, 20, 0, 750000, tzinfo=datetime.timezone.utc),
+            )
+            transport = FakeGitHubTransport()
+            authority = FakeAuthority(
+                issued_at="2026-12-22T11:55:00Z",
+                expires_at="2026-12-22T12:20:00.500000Z",
+            )
+            with tempfile.TemporaryDirectory() as directory:
+                store = promote.PromotionStore(directory)
+                ledger = store.open("example/plugin", 1)
+                self.assertEqual(ledger._timestamp(), "2026-12-22T12:20:00.750000Z")
+                self.assertEqual(ledger._timestamp_seconds(), "2026-12-22T12:20:00Z")
+                promoter = make_promoter(store, transport, authority, full=False)
+                with self.assertRaisesRegex(promote.AuthorityError, "expired"):
+                    promoter.allocate(fixture.request())
+                self.assertEqual(transport.refs, {})
+                self.assertEqual(requests_for(transport.log, "POST", "/git/tags"), [])
+                self.assertEqual(requests_for(transport.log, "POST", "/git/refs"), [])
+
     def test_no_worker_phase_or_identity_is_accepted_by_public_entry_points(self):
         import inspect
 
@@ -7946,6 +7978,45 @@ class ReviewHardeningTests(unittest.TestCase):
                     self.assertEqual(ledger.read().ledger["entries"], [])
                     self.assertEqual(transport.refs, {})
                     self.assertEqual(requests_for(transport.log, "POST", "/git/refs"), [])
+
+    def test_fractional_tagger_at_exclusive_expiry_is_refused(self):
+        fixture = make_fixture()
+        transport = FakeGitHubTransport()
+        authority = FakeAuthority(
+            issued_at="2026-12-22T11:55:00.250000Z",
+            expires_at="2026-12-22T12:20:00.750000Z",
+        )
+
+        def hook(stage, info, *rest):
+            if (
+                stage == "before"
+                and info["method"] == "GET"
+                and "/git/tags/" in info["path"]
+                and "/matching-refs/" not in info["path"]
+            ):
+                sha = info["path"].rsplit("/", 1)[-1]
+                tag_object = copy.deepcopy(transport.tag_objects[sha])
+                tag_object["tagger"]["date"] = "2026-12-22T12:20:00.750000Z"
+                return promote.HttpResponse(
+                    200,
+                    {"content-type": "application/json"},
+                    json.dumps(tag_object).encode("utf-8"),
+                )
+            return None
+
+        transport.hook = hook
+        with tempfile.TemporaryDirectory() as directory:
+            store = promote.PromotionStore(directory, clock=lambda: FIXED_TIME)
+            promoter = make_promoter(store, transport, authority, full=False)
+            with self.assertRaisesRegex(promote.AuthorityError, "exclusive expiry"):
+                promoter.allocate(fixture.request())
+            ledger = store.open("example/plugin", 1)
+            events = [record["event"] for record in ledger.history()]
+            self.assertNotIn("tag_object_prepared", events)
+            self.assertNotIn("tag_created", events)
+            self.assertEqual(ledger.read().ledger["entries"], [])
+            self.assertEqual(transport.refs, {})
+            self.assertEqual(requests_for(transport.log, "POST", "/git/refs"), [])
 
     def test_unrecorded_and_mismatching_refs_quarantine_permanently_after_removal(self):
         # Unrecorded valid annotated ref with no durable intent.
