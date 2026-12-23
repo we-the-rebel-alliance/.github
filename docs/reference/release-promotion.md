@@ -133,7 +133,7 @@ transport, server and permission failures, uncorroborated 404 responses, and mal
 confirmed ref or object identity evidence, remains retryable and is not quarantined. An existing ledger entry whose
 remote ref drifted is quarantined through the normal ledger path.
 
-Already-published evidence and already-authorized tag intents are recovered without new authority. Every new
+Already-published evidence and already-authorised tag intents are recovered without new authority. Every new
 draft, asset upload or publication effect still requires a fresh, unexpired authority decision.
 
 ## Fresh prerequisite evidence in authorization context

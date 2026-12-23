@@ -220,7 +220,7 @@ validators above for every state change and remote ref check:
   published fault requires a new approved patch. `StorePrerequisiteProvider` requires an injected GitHub client to
   reconcile dependency tag drift plus the verified Release's current state, fields and assets before dependent use;
   tag refs alone are insufficient. Dependency observations are acquired while holding the dependency ledger lock,
-  serialized with concurrent upstream promotion so stale refs or release reads cannot revoke a newly verified
+  serialised with concurrent upstream promotion so stale refs or release reads cannot revoke a newly verified
   receipt. Public dependency reconciliation refuses precomputed remote refs and requires fresh ref and Release
   observers inside the ordered locks; confirmed tag drift is evaluated and revoked before the Release observation,
   so a later Release read failure cannot discard confirmed drift. The public `PromotionStore.verified_receipt`
