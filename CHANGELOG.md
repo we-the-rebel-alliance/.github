@@ -2,6 +2,12 @@
 
 Every change to the organisation's defaults, newest first.
 
+## 2026-12-24
+
+- `reusable-tear-nightly.yml` no longer fails when only the report upload fails, for example when the artifact quota is
+  full. The run shows a warning and keeps the merged report in its summary. A Tear failure still fails the run and still
+  opens or updates an issue.
+
 ## 2026-12-22
 
 - Adds `scripts/release_seal.py`, `scripts/test_release_seal.py`, an uninstalled safe example at

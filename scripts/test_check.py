@@ -390,6 +390,29 @@ class TearPrivateGit(unittest.TestCase):
                 self.assertEqual(check.tear_private_git_failures(workflow), [])
 
 
+class NightlyUpload(unittest.TestCase):
+    """A full artifact quota must not turn a clean nightly exploration red, and a Tear failure still must."""
+
+    def setUp(self):
+        self.steps = check.steps(check.load_yaml(check.WORKFLOWS / "reusable-tear-nightly.yml"))
+
+    def step(self, name):
+        return next(step for step in self.steps if step.get("name") == name)
+
+    def test_only_the_upload_may_fail_without_failing_the_run(self):
+        tolerated = [step.get("name") for step in self.steps if step.get("continue-on-error")]
+        self.assertEqual(tolerated, ["Upload nightly Tear reports"])
+
+    def test_a_failed_upload_keeps_the_report_in_the_summary(self):
+        upload = self.step("Upload nightly Tear reports")
+        keep = self.step("Keep the merged report in the run summary when the upload failed")
+        self.assertEqual(keep["if"], "${{ always() && steps.%s.outcome == 'failure' }}" % upload["id"])
+        self.assertIn("GITHUB_STEP_SUMMARY", keep["run"])
+
+    def test_a_tear_failure_still_files_an_issue(self):
+        self.assertTrue(self.step("File deduplicated failure issues")["if"].startswith("${{ failure() &&"))
+
+
 class Triggers(unittest.TestCase):
     def test_workflow_call_is_found_under_the_boolean_on_key(self):
         workflow = yaml.safe_load(
