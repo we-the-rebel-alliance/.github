@@ -168,7 +168,8 @@ permission changes, so every check above still runs in full.
 Runs non-gating nightly Tear exploration (Decision 0061): discovers every `testId`, runs each test independently via
 `--test <id>` with its own `--runs` and `--time` budget (preventing multi-test wall-clock starvation), fails on zero-run
 starvation, always uploads `target/tear/` artefacts, and on scheduled failure opens or comments on a deduplicated GitHub
-Issue without auto-closing issues on green runs.
+Issue without auto-closing issues on green runs. A failed upload, for example when the artifact quota is full, does not
+fail the run: the run shows a warning and keeps the merged report in its summary.
 
 ```yaml
 name: tear-nightly

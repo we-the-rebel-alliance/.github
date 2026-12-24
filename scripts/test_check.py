@@ -390,6 +390,40 @@ class TearPrivateGit(unittest.TestCase):
                 self.assertEqual(check.tear_private_git_failures(workflow), [])
 
 
+class NightlyUpload(unittest.TestCase):
+    """A full artifact quota must not turn a clean nightly exploration red, and a Tear failure still must."""
+
+    def setUp(self):
+        self.workflow = check.load_yaml(check.WORKFLOWS / "reusable-tear-nightly.yml")
+        self.steps = check.steps(self.workflow)
+
+    def step(self, name):
+        return next(step for step in self.steps if step.get("name") == name)
+
+    def test_only_the_upload_may_fail_without_failing_the_run(self):
+        tolerated = [step.get("name") for step in self.steps if step.get("continue-on-error")]
+        self.assertEqual(tolerated, ["Upload nightly Tear reports"])
+        self.assertFalse(any(job.get("continue-on-error") for job in self.workflow["jobs"].values()))
+        exploration = self.step("Run per-test nightly exploration")["run"].rstrip()
+        self.assertTrue(exploration.endswith('\npython3 "$runner" "${args[@]}"'), "the exploration's exit code is the step's")
+
+    def test_an_earlier_night_s_reports_are_removed_before_the_build(self):
+        names = [step.get("name") for step in self.steps]
+        removal = names.index("Remove the reports that the cache restored")
+        self.assertLess(names.index("Restore Rust Tear build cache"), removal)
+        self.assertLess(removal, names.index("Build harness"))
+        self.assertIn("rm -rf target/tear", self.steps[removal]["run"])
+
+    def test_a_failed_upload_keeps_the_report_in_the_summary(self):
+        upload = self.step("Upload nightly Tear reports")
+        keep = self.step("Keep the merged report in the run summary when the upload failed")
+        self.assertEqual(keep["if"], "${{ always() && steps.%s.outcome == 'failure' }}" % upload["id"])
+        self.assertIn("GITHUB_STEP_SUMMARY", keep["run"])
+
+    def test_a_tear_failure_still_files_an_issue(self):
+        self.assertTrue(self.step("File deduplicated failure issues")["if"].startswith("${{ failure() &&"))
+
+
 class Triggers(unittest.TestCase):
     def test_workflow_call_is_found_under_the_boolean_on_key(self):
         workflow = yaml.safe_load(

@@ -2,8 +2,9 @@ name: reusable tear nightly
 
 # Runs non-gating nightly Tear exploration (Decision 0061): discovers every `testId`, runs each test independently
 # via `--test <id>` with its own `--runs` and `--time` budget (preventing multi-test wall-clock starvation), fails
-# loudly on 0-run starvation, always uploads `target/tear/` artefacts, and on scheduled failure files or comments on
-# a deduplicated GitHub Issue without ever auto-closing issues on green runs.
+# loudly on 0-run starvation, always uploads `target/tear/` artefacts (or keeps the merged report in the run summary
+# when the upload fails), and on scheduled failure files or comments on a deduplicated GitHub Issue without ever
+# auto-closing issues on green runs.
 #
 # A repository whose Cargo git dependency lives in a private repository, such as models depending on
 # `we-the-rebel-alliance/speech`, passes `private-git-repo` and the read-only deploy key
@@ -165,6 +166,14 @@ jobs:
           key: tear-rust-${{ github.repository }}-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust-toolchain.outputs.compiler }}-${{ hashFiles('**/rust-toolchain.toml', '**/Cargo.lock') }}
           restore-keys: |
             tear-rust-${{ github.repository }}-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust-toolchain.outputs.compiler }}-
+      # The build cache covers `target`, so it brings back an earlier night's reports. A run must not show them as its own.
+      - name: Remove the reports that the cache restored
+        env:
+          WORK_DIR: ${{ inputs.working-directory }}
+        run: |
+          set -euo pipefail
+          cd "$WORK_DIR"
+          rm -rf target/tear
       - name: Ensure pinned tear binary
         env:
           TEAR_VERSION: ${{ inputs.tear-version }}
@@ -255,13 +264,33 @@ jobs:
             args+=(--seed "$SEED")
           fi
           python3 "$runner" "${args[@]}"
+      # A full artifact quota is not a Tear finding, so a failed upload leaves the result of the exploration as it is.
       - name: Upload nightly Tear reports
+        id: upload
         if: always()
+        continue-on-error: true
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: tear-nightly-reports
           path: ${{ inputs.working-directory }}/target/tear
           if-no-files-found: ignore
+      - name: Keep the merged report in the run summary when the upload failed
+        if: ${{ always() && steps.upload.outcome == 'failure' }}
+        env:
+          WORK_DIR: ${{ inputs.working-directory }}
+        run: |
+          set -euo pipefail
+          report="$WORK_DIR/target/tear/nightly.json"
+          if [ ! -f "$report" ]; then
+            echo "::warning::The nightly Tear reports were not uploaded, and the run wrote no merged report."
+            exit 0
+          fi
+          echo "::warning::The nightly Tear reports were not uploaded. The run summary holds the merged report, up to 500,000 bytes."
+          {
+            printf '### Nightly Tear report\n\n```json\n'
+            head -c 500000 "$report"
+            printf '\n```\n'
+          } >> "$GITHUB_STEP_SUMMARY"
       - name: File deduplicated failure issues
         if: ${{ failure() && inputs.file-issues && github.event_name == 'schedule' }}
         env:
