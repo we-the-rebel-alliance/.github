@@ -394,7 +394,8 @@ class NightlyUpload(unittest.TestCase):
     """A full artifact quota must not turn a clean nightly exploration red, and a Tear failure still must."""
 
     def setUp(self):
-        self.steps = check.steps(check.load_yaml(check.WORKFLOWS / "reusable-tear-nightly.yml"))
+        self.workflow = check.load_yaml(check.WORKFLOWS / "reusable-tear-nightly.yml")
+        self.steps = check.steps(self.workflow)
 
     def step(self, name):
         return next(step for step in self.steps if step.get("name") == name)
@@ -402,6 +403,16 @@ class NightlyUpload(unittest.TestCase):
     def test_only_the_upload_may_fail_without_failing_the_run(self):
         tolerated = [step.get("name") for step in self.steps if step.get("continue-on-error")]
         self.assertEqual(tolerated, ["Upload nightly Tear reports"])
+        self.assertFalse(any(job.get("continue-on-error") for job in self.workflow["jobs"].values()))
+        exploration = self.step("Run per-test nightly exploration")["run"].rstrip()
+        self.assertTrue(exploration.endswith('\npython3 "$runner" "${args[@]}"'), "the exploration's exit code is the step's")
+
+    def test_an_earlier_night_s_reports_are_removed_before_the_build(self):
+        names = [step.get("name") for step in self.steps]
+        removal = names.index("Remove the reports that the cache restored")
+        self.assertLess(names.index("Restore Rust Tear build cache"), removal)
+        self.assertLess(removal, names.index("Build harness"))
+        self.assertIn("rm -rf target/tear", self.steps[removal]["run"])
 
     def test_a_failed_upload_keeps_the_report_in_the_summary(self):
         upload = self.step("Upload nightly Tear reports")

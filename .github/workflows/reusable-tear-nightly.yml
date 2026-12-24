@@ -166,6 +166,14 @@ jobs:
           key: tear-rust-${{ github.repository }}-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust-toolchain.outputs.compiler }}-${{ hashFiles('**/rust-toolchain.toml', '**/Cargo.lock') }}
           restore-keys: |
             tear-rust-${{ github.repository }}-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust-toolchain.outputs.compiler }}-
+      # The build cache covers `target`, so it brings back an earlier night's reports. A run must not show them as its own.
+      - name: Remove the reports that the cache restored
+        env:
+          WORK_DIR: ${{ inputs.working-directory }}
+        run: |
+          set -euo pipefail
+          cd "$WORK_DIR"
+          rm -rf target/tear
       - name: Ensure pinned tear binary
         env:
           TEAR_VERSION: ${{ inputs.tear-version }}
@@ -272,9 +280,12 @@ jobs:
           WORK_DIR: ${{ inputs.working-directory }}
         run: |
           set -euo pipefail
-          echo "::warning::The nightly Tear reports were not uploaded. The merged report is in the run summary."
           report="$WORK_DIR/target/tear/nightly.json"
-          if [ ! -f "$report" ]; then exit 0; fi
+          if [ ! -f "$report" ]; then
+            echo "::warning::The nightly Tear reports were not uploaded, and the run wrote no merged report."
+            exit 0
+          fi
+          echo "::warning::The nightly Tear reports were not uploaded. The run summary holds the merged report, up to 500,000 bytes."
           {
             printf '### Nightly Tear report\n\n```json\n'
             head -c 500000 "$report"
