@@ -2496,7 +2496,9 @@ class ReleaseCiBridgeTests(unittest.TestCase):
             self.base.kwargs("verification", live_observation=stale), "stale"
         )
         future = copy.deepcopy(self.base.observation)
-        future["decided_at"] = iso(NOW + timedelta(minutes=5))
+        future["decided_at"] = iso(
+            datetime.now(timezone.utc).replace(microsecond=0) + timedelta(minutes=5)
+        )
         self.assertProblem(
             self.base.kwargs("verification", live_observation=future), "future"
         )
