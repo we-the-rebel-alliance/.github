@@ -2,6 +2,11 @@
 
 Every change to the organisation's defaults, newest first.
 
+## 2026-12-27
+
+- `reusable-plugin-release.yml` makes every packed file readable before `npm pack`. The runner checks files out for its own
+  account only, and the package kept those modes, so an account other than the one that unpacked it could not read it.
+
 ## 2026-12-24
 
 - `reusable-tear-nightly.yml` no longer fails when only the report upload fails, for example when the artifact quota is
