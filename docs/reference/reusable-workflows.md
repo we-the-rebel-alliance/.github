@@ -298,7 +298,7 @@ legacy workflows.
 
 A `v*` tag on a commit of the default branch makes a non-draft GitHub Release from the committed `dist/`: the packed
 package, `conformance.json` from `plugin-kit check --json`, and bare-filename `SHA256SUMS`. It never publishes to npm
-and never uses `--clobber`.
+and never uses `--clobber`. Every packed file can be read by every account, whatever modes the checkout has.
 
 ```yaml
 name: release

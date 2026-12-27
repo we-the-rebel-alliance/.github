@@ -112,6 +112,8 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/pack"
+          # The runner checks files out for its own account only, and npm pack keeps their modes: everyone may read a package.
+          git ls-files -z | xargs -0 chmod a+rX --
           npm pack --ignore-scripts --pack-destination "$RUNNER_TEMP/pack"
           mv "$RUNNER_TEMP/pack"/*.tgz release/
       - name: The extra artifact's files join the release

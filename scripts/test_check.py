@@ -7,11 +7,16 @@ Run: python3 -m unittest discover -s scripts -p 'test_*.py'
 from __future__ import annotations
 
 import copy
+import os
+import subprocess
 import sys
+import tarfile
+import tempfile
 import unittest
 from pathlib import Path
 
 import yaml
+
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -497,6 +502,29 @@ class PluginRelease(unittest.TestCase):
         return check.plugin_release_failures(
             self.workflow(self.INPUT if call is None else call, self.STEPS if steps is None else steps)
         )
+
+    def test_every_packed_file_can_be_read(self):
+        """The pack step of the real workflow, run on a checkout with modes for its owner only."""
+        workflow = check.load_yaml(check.WORKFLOWS / "reusable-plugin-release.yml")
+        steps = [step for job in workflow["jobs"].values() for step in job.get("steps", [])]
+        pack = next(step["run"] for step in steps if step.get("name") == "Pack the package")
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root / "pack").mkdir()
+            repo = root / "repo"
+            (repo / "dist").mkdir(parents=True)
+            (repo / "release").mkdir()
+            (repo / "package.json").write_text('{"name": "example", "version": "0.0.0", "files": ["dist"]}')
+            (repo / "dist" / "a file.js").write_text("export {}\n")
+            subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+            subprocess.run(["git", "add", "-A"], cwd=repo, check=True)
+            for path in (repo / "package.json", repo / "dist" / "a file.js"):
+                path.chmod(0o600)
+            environment = {**os.environ, "RUNNER_TEMP": str(root)}
+            subprocess.run(["bash", "-c", pack], cwd=repo, env=environment, check=True, capture_output=True)
+            with tarfile.open(next((repo / "release").glob("*.tgz"))) as package:
+                modes = {member.name: member.mode & 0o444 for member in package.getmembers()}
+        self.assertEqual(modes, {"package/package.json": 0o444, "package/dist/a file.js": 0o444})
 
     def test_the_optional_input_with_one_sums_writer_passes(self):
         self.assertEqual(self.problems(), [])
