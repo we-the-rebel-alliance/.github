@@ -1,0 +1,317 @@
+#!/usr/bin/env python3
+"""Fails when a product names the deployment of the people who make it.
+
+Whoever installs a release runs it with their own provider, sign-in and domain, so our addresses, cloud
+projects, machines, company and colleagues belong in the deployment repository and nowhere else.
+
+    own-names [--root DIR]            every tracked file, without tests, recorded cases, licences and lock files
+    own-names --tests                 those too
+    own-names --built PATH...         release files, programs and unpacked images, read as bytes
+    own-names --self-test             plants names and proves that they are found
+
+Exceptions stand in `.github/own-names.txt`, one on a line: `path-glob  name  # why it stays`.
+The name is written as this check prints it, and `*` stands for every name. An exception that nothing needs any more fails as well.
+One for a release file starts with `built:` and its file name: `built:program-linux-*  name  # why it stays`.
+"""
+import argparse, fnmatch, hashlib, pathlib, re, subprocess, sys, tempfile
+
+NAMES = re.compile(
+    rb"(?<![a-zA-Z])(?i:hey-?)?(?:jelly|Jelly)(?![a-z])|(?<=[a-z])Jelly(?![a-z])|(?<![a-zA-Z])(?i:hey-?)?JELLY(?![A-Z]{2})|(?i:toqan)\w*|(?i:itsnormal)\w*(?i:\.ai)?|(?i:normalapps\.ai)"
+    rb"|(?i:(?<![a-z0-9.-])[a-z0-9.-]{1,63}@[a-z0-9-]{1,63}\.iam\.gserviceaccount\.com)"
+    rb"|(?i:(?<![a-z0-9.-])(?!(?:www|docs|app|api|console)\.boxd\.sh)(?:[a-z0-9-]{1,63}\.)+boxd\.sh\b)"
+    rb"|(?i:(?<![a-z0-9-])[a-z0-9-]{1,63}-[a-z0-9]{10}-[a-z]{2}\.a\.run\.app\b)"
+)
+# More names, as the first 16 digits of their SHA-256: hidden from a reader, not from somebody who guesses.
+WORD = re.compile(rb"[a-z0-9]+(?:-[a-z0-9]+)*")
+HIDDEN = {
+    "302aa746912ad383",
+    "dba92ef294034385",
+    "3e8a524765897b2e",
+    "c26e08523c7e662b",
+    "eb149e807de0466b",
+    "222945d0997762e7",
+    "c8f3332a252adf6a",
+    "637b52412451abc2",
+    "269670e3a560efbb",
+    "8efad88691bade4f",
+    "bc0a62a475df3a7d",
+    "e242ce6929fc84a5",
+    "ff78b5447d6e1160",
+    "f2872310e9200045",
+    "4c95a4651cb4e386",
+}
+SKIP = re.compile(r"(?:^|/)(?:tests?|e2e|__tests__|fixtures?|golden|testdata|snapshots?|bench(?:es)?|qa|node_modules)/|[._-](?:test|spec)\.\w+$|(?:^|/)tests\w*\.rs$|_test\.\w+$")
+LOCK = re.compile(r"^\.github/own-names\.txt$|^(?:[^/]+/)*scripts/(?:own-names|check-brand[\w.-]*)$|(?:^|/)(?:[\w-]+\.lock|bun\.lockb|package-lock\.json|pnpm-lock\.yaml|go\.sum|CHANGELOG[^/]*|(?:LICEN[CS]E|NOTICE|THIRD_PARTY)(?:-(?:APACHE|MIT|BSD|GPL|LGPL|MPL|ISC|CC0|BIN|[0-9]+)|\.(?:txt|md|rst))?)$")
+EXCEPTIONS = ".github/own-names.txt"
+
+
+CLEAN = set()
+
+
+def digest(word):
+    return hashlib.sha256(word).hexdigest()[:16]
+
+
+def found(data):
+    """Every name in the bytes, with its offset."""
+    for m in NAMES.finditer(data):
+        yield m.start(), m.group().decode("latin1").lower()
+    lower = data.lower()
+    matched_hidden = set()
+    for word in set(WORD.findall(lower)) - CLEAN:
+        parts = word.split(b"-")
+        names = {b"-".join(parts[i:j]) for i in range(len(parts)) for j in range(i + 1, min(i + 3, len(parts)) + 1)}
+        hidden = [n for n in names if len(n) > 5 and digest(n) in HIDDEN]
+        if not hidden:
+            if len(CLEAN) < 50000:
+                CLEAN.add(word)
+        else:
+            matched_hidden.update(hidden)
+    for name in sorted(matched_hidden):
+        for m in re.finditer(rb"(?<![a-z0-9])" + re.escape(name) + rb"(?![a-z0-9])", lower):
+            yield m.start(), name.decode()
+
+
+_RUST_CHAR = re.compile(rb"'(?:\\(?:x[0-9a-fA-F]{2}|u\{[0-9a-fA-F_]+\}|.)|[^'\\])'")
+
+
+def _scan_rust_line(s, state, depth=None):
+    """Advances Rust lexer state across one line. Returns (new_depth, close_col) when tracking braces."""
+    in_raw, in_str, block_comment = state
+    j, n = 0, len(s)
+    while j < n:
+        c, nxt = s[j : j + 1], s[j : j + 2]
+        if block_comment:
+            if nxt == b"/*":
+                block_comment += 1; j += 2
+            elif nxt == b"*/":
+                block_comment -= 1; j += 2
+            else:
+                j += 1
+        elif in_raw is not None:
+            if c == b'"' and s[j + 1 : j + 1 + in_raw] == b"#" * in_raw:
+                j += 1 + in_raw; in_raw = None
+            else:
+                j += 1
+        elif in_str:
+            if c == b"\\":
+                j += 2
+            elif c == b'"':
+                in_str = False; j += 1
+            else:
+                j += 1
+        elif nxt == b"//":
+            break
+        elif nxt == b"/*":
+            block_comment = 1; j += 2
+        elif c == b"r" and (j == 0 or not re.match(rb"[a-zA-Z0-9_]", s[j - 1 : j]) or (s[j - 1 : j] in (b"b", b"c") and (j == 1 or not re.match(rb"[a-zA-Z0-9_]", s[j - 2 : j - 1])))) and j + 1 < n and s[j + 1 : j + 2] in (b"#", b'"'):
+            hashes, p = 0, j + 1
+            while p < n and s[p : p + 1] == b"#":
+                hashes += 1; p += 1
+            if p < n and s[p : p + 1] == b'"':
+                in_raw = hashes; j = p + 1
+            else:
+                j += 1
+        elif c == b'"':
+            in_str = True; j += 1
+        elif c == b"'" and (m := _RUST_CHAR.match(s, j)):
+            j = m.end()
+        elif depth is not None and c == b"{":
+            depth += 1; j += 1
+        elif depth is not None and c == b"}":
+            depth -= 1
+            if depth == 0:
+                state[:] = [in_raw, in_str, block_comment]
+                return 0, j
+            j += 1
+        else:
+            j += 1
+    state[:] = [in_raw, in_str, block_comment]
+    return depth, None
+
+
+def _rust_brace_end(lines, start_line):
+    """Finds (line_index, col_index) of the matching `}` for the `{` on start_line, skipping strings/comments/chars."""
+    state, depth = [None, False, 0], 0
+    for k in range(start_line, len(lines)):
+        depth, close_col = _scan_rust_line(lines[k], state, depth)
+        if close_col is not None:
+            return k, close_col
+    return None, None
+
+
+def without_rust_tests(data):
+    """Blanks each `#[cfg(test)] mod x { … }` outside strings/comments by tracking real brace depth."""
+    lines, i, state = data.split(b"\n"), 0, [None, False, 0]
+    while i < len(lines):
+        line_clean = lines[i].lstrip(b"\xef\xbb\xbf") if i == 0 else lines[i]
+        if state == [None, False, 0] and re.match(rb"\s*#\[cfg\((?:test(?![a-zA-Z0-9_])|all\(\s*test(?![a-zA-Z0-9_]))", line_clean):
+            j = i + 1
+            while j < len(lines) and re.match(rb"\s*(?:#\[|//)", lines[j]):
+                j += 1
+            if j < len(lines) and re.match(rb"\s*(?:pub(?:\([^)]*\))? )?mod \w+ \{\s*$", lines[j]):
+                end_line, close_col = _rust_brace_end(lines, j)
+                if end_line is not None:
+                    for k in range(i, end_line):
+                        lines[k] = b""
+                    lines[end_line] = lines[end_line][close_col + 1 :]
+                    i = end_line
+                    continue
+        _scan_rust_line(lines[i], state)
+        i += 1
+    return b"\n".join(lines)
+
+
+def text_views(path):
+    data = path.read_bytes()
+    if data[:4] == b"\xff\xfe\x00\x00":
+        return [data, data.decode("utf-32-le", "ignore").encode()]
+    if data[:4] == b"\x00\x00\xfe\xff":
+        return [data, data.decode("utf-32-be", "ignore").encode()]
+    if data[:2] in (b"\xff\xfe", b"\xfe\xff"):
+        return [data, data.decode("utf-16", "ignore").encode()]
+    return [data]
+
+
+def exceptions(root):
+    path = root / EXCEPTIONS
+    rows = []
+    for n, line in enumerate(path.read_text(encoding="utf-8-sig").splitlines() if path.exists() else [], 1):
+        rule, _, why = line.partition("#")
+        if not rule.strip():
+            continue
+        parts = rule.split()
+        if len(parts) != 2 or not why.strip():
+            raise SystemExit(f"{EXCEPTIONS}:{n}: write `path-glob  name  # why it stays`")
+        rows.append([parts[0], parts[1].lower(), n, 0])
+    return rows
+
+
+def check_tree(root, tests=False):
+    rows, problems = [r for r in exceptions(root) if not r[0].startswith("built:")], []
+    listed = subprocess.run(["git", "-C", str(root), "ls-files", "-z"], capture_output=True, check=True).stdout
+    for name in sorted(x for x in listed.decode().split("\0") if x):
+        path = root / name
+        if LOCK.search(name) or (not tests and SKIP.search(name)):
+            continue
+        hits = [(0, w) for _, w in set(found(name.encode()))]
+        if not path.is_symlink() and path.is_file():
+            for data in text_views(path):
+                if name.endswith(".rs") and not tests:
+                    data = without_rust_tests(data)
+                line, last = 1, 0
+                for at, word in sorted(set(found(data))):
+                    line, last = line + data.count(b"\n", last, at), at
+                    hits.append((line, word))
+        for line, word in sorted(set(hits)):
+            allowed = [r for r in rows if r[1] in (word, "*") and fnmatch.fnmatchcase(name, r[0])]
+            for r in allowed:
+                r[3] += 1
+            if not allowed:
+                problems.append(f"{name}:{line}: {word}")
+    if not tests:
+        problems += [f"{EXCEPTIONS}:{r[2]}: nothing needs this exception any more: {r[0]} {r[1]}" for r in rows if not r[3]]
+    return problems
+
+
+def check_built(paths, root):
+    rows, problems, seen = [r for r in exceptions(root) if r[0].startswith("built:")], [], set()
+    for top in map(pathlib.Path, paths):
+        if not top.exists():
+            problems.append(f"{top}: there is no such file")
+            continue
+        candidates = [top] if top.is_file() else sorted(p for p in top.rglob("*") if p.is_file() and not p.is_symlink()) if top.is_dir() else []
+        for path in candidates:
+            real = path.resolve()
+            if real in seen:
+                continue
+            seen.add(real)
+            words = {}
+            for view in [path.name.encode(), *text_views(path)]:
+                for _, word in set(found(view)):
+                    words[word] = words.get(word, 0) + 1
+            for word, n in sorted(words.items()):
+                if not any(r[1] in (word, "*") and fnmatch.fnmatchcase(path.name, r[0][6:]) for r in rows):
+                    problems.append(f"{path}: {word} ({n})")
+    return problems
+
+
+def self_test():
+    with tempfile.TemporaryDirectory() as folder:
+        root = pathlib.Path(folder)
+        put = lambda name, text: ((root / name).parent.mkdir(parents=True, exist_ok=True), (root / name).write_text(text))
+        brand = "jel" + "ly"
+        put("src/a.rs", f'const X: &str = "https://id.its{"normal"}.ai";\n#[cfg(test)]\nmod tests {{\n    // {brand}\n}}\nfn f() {{ {brand}_keys(); }}\n')
+        put("src/clean.rs", "// jellyfish, spacesArchive, normal, a fresh salad\n")
+        put("test/b.ts", brand)
+        put("mail.json", '"x-name@some-project.iam.gserviceaccount.com"')
+        subprocess.run(["git", "init", "-q", folder], check=True)
+        subprocess.run(["git", "-C", folder, "add", "."], check=True)
+        got = check_tree(root)
+        want = [f"mail.json:1: x-name@some-project.iam.gserviceaccount.com", "src/a.rs:1: its" + "normal.ai", f"src/a.rs:6: {brand}"]
+        assert [g for g in got] == want, got
+        assert len(check_tree(root, tests=True)) == 5, check_tree(root, tests=True)
+        put(EXCEPTIONS, f"src/*.rs  its{'normal'}.ai  # a test\nsrc/a.rs  {brand}  # a test\nmail.json  gone  # stale\n")
+        got = check_tree(root)
+        assert len(got) == 2 and "nothing needs" in got[1], got
+        built = lambda: check_built([root / "src", root / "gone"], root)
+        assert len(built()) == 3, built()
+        put(EXCEPTIONS, f"built:a.rs  {brand}  # a test\nsrc/a.rs  its{'normal'}.ai  # a test\n")
+        assert len(built()) == 2, built()
+        for hit in (brand.title() + "Client", brand + "Client", "my" + "toq" + "an", "vm.api.boxd" + ".sh", "a.b.c.d.e.boxd" + ".sh", "x" + brand.title(), brand.upper(), brand.upper() + "Client", brand.upper() + "_KEY", "My-Vm.Boxd" + ".sh", "A-b.c-d@Some-Project.IAM.gserviceaccount.com"):
+            assert list(found(hit.encode())), hit
+        for miss in ("jellyfish", "JELLYFISH", "MYJELLYFISH", "Jellybean", "spacesArchive", "api.boxd.sh", "Component::Normal"):
+            assert not list(found(miss.encode())), miss
+        left = without_rust_tests(f"#[cfg(test)]\nmod t {{\n  }} // end\nfn f() {{ {brand}(); }}\n".encode())
+        assert brand.encode() in left
+        trailing = without_rust_tests(f"#[cfg(test)]\nmod t {{\n    // ignore\n}} fn prod() {{ {brand}(); }}\n".encode())
+        assert brand.encode() in trailing
+        char_quote = f"const Q: char = '\"';\nconst DOC: &str = r#\"\n#[cfg(test)]\nmod t {{\n\"#;\nfn f() {{ {brand}(); }}\n".encode()
+        assert brand.encode() in without_rust_tests(char_quote)
+        char_test = f"const Q: char = '\"';\n#[cfg(test)]\nmod t {{\n    fn x() {{ {brand}(); }}\n}}\n".encode()
+        assert brand.encode() not in without_rust_tests(char_test)
+        raw_str = f'const DOC: &str = r#"\n#[cfg(test)]\nmod t {{\n"#;\nfn f() {{ {brand}(); }}\n'.encode()
+        assert brand.encode() in without_rust_tests(raw_str)
+        helpers = without_rust_tests(f"#[cfg(test_helpers)]\nmod helpers {{\n    fn x() {{ {brand}(); }}\n}}\n".encode())
+        assert brand.encode() in helpers
+        cstr_test = f'#[cfg(test)]\nmod t {{\n    let _ = cr#"a " b"#;\n    let _ = cr"foo\\";\n}}\nfn prod() {{ {brand}(); }}\n'.encode()
+        assert brand.encode() in without_rust_tests(cstr_test)
+        assert not LOCK.search("src/brand.ts") and not LOCK.search("src/own-names.txt") and LOCK.search(".github/own-names.txt")
+        assert not LOCK.search("src/LICENSE_CHECK.rs") and not LOCK.search("src/NOTICE_BOARD.ts") and LOCK.search("LICENSE-MIT")
+        (root / "wide.txt").write_bytes(brand.encode("utf-16"))
+        assert len(check_built([root / "wide.txt"], root)) == 1
+        (root / "wide32.txt").write_bytes(brand.encode("utf-32"))
+        assert len(check_built([root / "wide32.txt"], root)) == 1
+        (root / "bom.bin").write_bytes(b"\xff\xfe\x00\x00hello " + brand.encode() + b" world\x00")
+        assert len(check_built([root / "bom.bin"], root)) == 1
+        (root / "link.txt").symlink_to(root / "wide.txt")
+        assert len(check_built([root / "link.txt"], root)) == 1
+        assert len(check_built([root / "wide.txt", root / "link.txt"], root)) == 1
+        FAKE = "sample-hidden"
+        HIDDEN.add(digest(FAKE.encode()))
+        try:
+            assert len(list(found(b"a-sample-hidden sample-hidden-b"))) == 2
+            assert len(list(found(b"a-b-c-d-e-f-g-h-sample-hidden"))) == 1
+        finally:
+            HIDDEN.discard(digest(FAKE.encode()))
+        (root / EXCEPTIONS).write_bytes(f"\ufeffsrc/a.rs  its{'normal'}.ai  # bom test\n".encode())
+        assert len(exceptions(root)) == 1
+    print("own-names: self-test passed")
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--root", type=pathlib.Path, default=pathlib.Path("."))
+    p.add_argument("--tests", action="store_true")
+    p.add_argument("--built", nargs="+")
+    p.add_argument("--self-test", action="store_true")
+    a = p.parse_args()
+    if a.self_test:
+        return self_test()
+    problems = check_built(a.built, a.root) if a.built else check_tree(a.root, a.tests)
+    print("\n".join(problems) if problems else "own-names: nothing of our own deployment")
+    return 1 if problems else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
