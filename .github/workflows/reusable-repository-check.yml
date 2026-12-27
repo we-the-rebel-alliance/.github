@@ -24,6 +24,11 @@ on:
         required: false
         type: string
         default: ""
+      own-names:
+        description: Also fail on names of our own deployment (`scripts/own-names`). Exceptions stand in `.github/own-names.txt`.
+        required: false
+        type: boolean
+        default: false
 
 env:
   NODE_EXTRA_CA_CERTS: /etc/ssl/certs/ca-certificates.crt
@@ -61,3 +66,6 @@ jobs:
             --kind "$REPO_KIND" \
             --public "$REPO_PUBLIC" \
             --default-branch "$DEFAULT_BRANCH"
+      - name: Nothing of our own deployment
+        if: inputs.own-names
+        run: python3 .org-github/scripts/own-names --root .

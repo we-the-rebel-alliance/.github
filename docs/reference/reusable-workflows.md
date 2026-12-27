@@ -97,6 +97,11 @@ jobs:
 
 The calling job is `repo-check`; the caller's plain `ci` job adds it to its `needs`.
 
+With `own-names: true` it also runs `scripts/own-names`, which fails when a tracked file outside tests, recorded cases,
+licences and lock files names our own deployment. An exception is one line in `.github/own-names.txt`:
+`path-glob  name  # why it stays`. One that nothing needs any more fails too. For a release's programs and unpacked
+images, run `scripts/own-names --built PATH...` before publishing. Its exceptions start with `built:` and the file name.
+
 ## `reusable-console-check.yml`
 
 Runs `scripts/console-check` (Decision 0059) against a console brick's static bundle (`static-dir` or `static-file`,
