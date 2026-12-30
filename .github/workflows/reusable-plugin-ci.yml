@@ -37,7 +37,7 @@ on:
         description: The OpenCode release the install smoke test installs.
         required: false
         type: string
-        default: "2.4.5"
+        default: "2.6.7"
 
 # The `boxd` and `boxd-public` runners intercept TLS, and Node trusts only its bundled roots, so `fetch`, setup-node
 # and plugin-kit fail with SELF_SIGNED_CERT_IN_CHAIN. Ubuntu's CA bundle carries the intercepting CA. Only an Ubuntu

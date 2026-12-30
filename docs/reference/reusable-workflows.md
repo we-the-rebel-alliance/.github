@@ -230,7 +230,7 @@ jobs:
 ```
 
 `install` is off unless the caller turns it on, because it downloads OpenCode. When it is on, `opencode-version`
-defaults to `2.4.5`. The calling job is `plugin`, not `ci`, because GitHub reports the called workflow's jobs as
+defaults to `2.6.7`. The calling job is `plugin`, not `ci`, because GitHub reports the called workflow's jobs as
 `plugin / check`, `plugin / docs`, `plugin / actionlint` and `plugin / ci`. The required check is the caller's plain
 `ci` job, which needs `plugin` and fails unless it succeeded. Add every job of the caller's own to that `needs` and
 compare its result in the step.
