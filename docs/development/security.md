@@ -55,7 +55,7 @@ unknown refs, malformed documents, unresolved or external Path Item references a
 | Check | What it rejects |
 |---|---|
 | `scripts/check.py` | Missing defaults, malformed forms, non-standard labels, unpinned actions, invalid runner labels, invalid documentation configuration and external documentation assets |
-| `scripts/check-site-assets.py` | External loaded scripts, stylesheets, images and fonts in a built site, and local loaded URLs that are missing, escape the site directory or resolve outside the site's subdirectory mount point |
+| `scripts/check-site-assets.py` | External loaded scripts, stylesheets, images and fonts in a built site, and local loaded URLs that are missing, escape the site directory or resolve outside the site's subdirectory mount point, including through a local `<base href>` |
 | `scripts/check-llms.py` | Missing or empty `llms.txt`, and local Markdown links whose file, directory index, query, percent encoding, anchor or site containment does not resolve |
 | `scripts/repo-check` | Repository standard violations: README structure, managed header, AGENTS baseline, licence, CODEOWNERS, self-hosted fonts, action pins and brand neutrality |
 | `scripts/own-names` | Names of our own deployment in tracked files outside recorded exceptions |

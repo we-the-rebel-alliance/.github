@@ -21,6 +21,8 @@ import stat
 import string
 import sys
 import tempfile
+import xml.etree.ElementTree as ElementTree
+from collections import Counter
 from html.parser import HTMLParser
 from urllib.parse import unquote, urlsplit
 
@@ -364,6 +366,111 @@ def _html_anchors(page: pathlib.Path) -> set[str]:
     return parser.anchors
 
 
+class _CanonicalParser(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.canonicals: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag.lower() != "link":
+            return
+        attributes: dict[str, str] = {}
+        for name, value in attrs:
+            if name:
+                attributes[name.lower()] = value or ""
+        rels = attributes.get("rel", "").lower().split()
+        href = attributes.get("href", "").strip()
+        if "canonical" in rels and href:
+            self.canonicals.append(href)
+
+    def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        self.handle_starttag(tag, attrs)
+
+
+def _page_route(rel: pathlib.Path) -> str | None:
+    if rel.name == "404.html":
+        return None
+    if rel.name == "index.html":
+        parent = rel.parent.as_posix()
+        return "" if parent == "." else parent + "/"
+    return rel.as_posix()
+
+
+def _base_from_path(url_path: str, route: str) -> str | None:
+    url_path = unquote(url_path)
+    if not url_path.startswith("/"):
+        return None
+    if route == "":
+        if url_path.endswith("/"):
+            return url_path.strip("/")
+        return None
+    suffix = "/" + route
+    if url_path.endswith(suffix):
+        return url_path[: -len(suffix)].strip("/")
+    return None
+
+
+def _sitemap_locations(root: pathlib.Path) -> list[str]:
+    sitemap = root / "sitemap.xml"
+    if not sitemap.is_file():
+        return []
+    try:
+        tree = ElementTree.parse(sitemap)
+    except (ElementTree.ParseError, OSError):
+        return []
+    locations: list[str] = []
+    for element in tree.iter():
+        tag = element.tag.rsplit("}", 1)[-1]
+        if tag == "loc" and element.text and element.text.strip():
+            locations.append(element.text.strip())
+    return locations
+
+
+def _detect_site_base(root: pathlib.Path) -> str:
+    pages = sorted(root.glob("**/*.html"))
+    routes: list[tuple[pathlib.Path, str]] = []
+    for page in pages:
+        try:
+            route = _page_route(page.relative_to(root))
+        except ValueError:
+            continue
+        if route is not None:
+            routes.append((page, route))
+    candidates: list[str] = []
+    for location in _sitemap_locations(root):
+        parsed = urlsplit(location)
+        if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
+            continue
+        matches: list[tuple[int, str]] = []
+        for _, route in routes:
+            base = _base_from_path(parsed.path, route)
+            if base is not None:
+                matches.append((len(route), base))
+        if matches:
+            matches.sort(key=lambda item: item[0], reverse=True)
+            candidates.append(matches[0][1])
+    if candidates:
+        return Counter(candidates).most_common(1)[0][0]
+    canonical_candidates: list[str] = []
+    for page, route in routes:
+        parser = _CanonicalParser()
+        try:
+            parser.feed(page.read_text(encoding="utf-8", errors="replace"))
+            parser.close()
+        except OSError:
+            continue
+        for href in parser.canonicals:
+            parsed = urlsplit(href)
+            if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
+                continue
+            base = _base_from_path(parsed.path, route)
+            if base is not None:
+                canonical_candidates.append(base)
+    if canonical_candidates:
+        return Counter(canonical_candidates).most_common(1)[0][0]
+    return ""
+
+
 def _is_contained(root: pathlib.Path, candidate: pathlib.Path) -> bool:
     try:
         resolved = candidate.resolve(strict=False)
@@ -408,7 +515,7 @@ def _classify_target(target: str) -> tuple[str, str]:
 
 
 def _resolve_local(
-    root: pathlib.Path, target: str
+    root: pathlib.Path, target: str, base: str = ""
 ) -> tuple[pathlib.Path | None, str]:
     """Resolve a local target to a published file or return a problem message."""
     try:
@@ -422,6 +529,14 @@ def _resolve_local(
     if "\x00" in decoded_path:
         return None, f"link '{target}' contains a NUL byte"
     decoded_path = decoded_path.replace("\\", "/")
+    if decoded_path.startswith("/") and base:
+        prefix = "/" + base.strip("/")
+        if decoded_path == prefix or decoded_path == prefix + "/":
+            decoded_path = "/"
+        elif decoded_path.startswith(prefix + "/"):
+            decoded_path = "/" + decoded_path[len(prefix) + 1 :]
+        else:
+            return None, f"link '{target}' resolves outside the site mount '{prefix}'"
 
     if decoded_path == "":
         llms = root / "llms.txt"
@@ -499,6 +614,7 @@ def link_report(root: pathlib.Path) -> tuple[list[str], int]:
     if not text.strip():
         return [f"{root}: llms.txt is empty"], 0
 
+    site_base = _detect_site_base(root)
     self_anchors: set[str] | None = None
     anchor_cache: dict[pathlib.Path, set[str]] = {}
     problems: list[str] = []
@@ -515,7 +631,7 @@ def link_report(root: pathlib.Path) -> tuple[list[str], int]:
             problems.append(f"llms.txt:{line_number}: {detail}")
             continue
         local_links += 1
-        resolved, error = _resolve_local(root, target)
+        resolved, error = _resolve_local(root, target, site_base)
         if resolved is None:
             problems.append(f"llms.txt:{line_number}: {error}")
             continue

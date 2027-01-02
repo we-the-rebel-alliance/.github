@@ -832,6 +832,11 @@ class WorkflowCountsAndScanners(unittest.TestCase):
         self.assertEqual(len(check.REUSABLE_WORKFLOWS), 13)
         self.assertEqual(sorted(check.REUSABLE_WORKFLOWS), on_disk)
         self.assertIn("reusable-openapi-parity.yml", check.REUSABLE_WORKFLOWS)
+        ci_text = (check.WORKFLOWS / "ci.yml").read_text(encoding="utf-8")
+        self.assertIn("thirteen reusable workflows", ci_text)
+        mkdocs_text = (check.ROOT / "mkdocs.yml").read_text(encoding="utf-8")
+        self.assertEqual(mkdocs_text.count("      - Architecture:"), 1)
+        self.assertEqual(mkdocs_text.count("      - Security:"), 1)
 
     def test_v2_uses_the_llms_link_checker_and_docs_describe_both_scanners(self):
         workflow = (check.WORKFLOWS / "reusable-repository-check-v2.yml").read_text(encoding="utf-8")
@@ -853,6 +858,74 @@ class WorkflowCountsAndScanners(unittest.TestCase):
         reference = docs["docs/reference/reusable-workflows.md"]
         self.assertIn("directory indexes", reference)
         self.assertIn("subdirectory mount point", reference)
+        self.assertIn("without the `openapi:` prefix", reference)
+        self.assertIn("known legacy pin", reference)
+
+    def _llms_step_script(self) -> str:
+        workflow = yaml.safe_load(
+            (check.WORKFLOWS / "reusable-repository-check-v2.yml").read_text(encoding="utf-8")
+        )
+        for job in workflow["jobs"].values():
+            for step in job.get("steps") or []:
+                if isinstance(step, dict) and step.get("name") == "The site publishes a valid llms.txt":
+                    return step["run"]
+        raise AssertionError("llms step is missing")
+
+    def test_v2_legacy_pin_warns_and_keeps_the_old_nonempty_llms_check(self):
+        script = self._llms_step_script()
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            site = root / "site"
+            site.mkdir()
+            env = {
+                **os.environ,
+                "RUNNER_TEMP": str(root),
+                "SCRIPTS_REF": "1d5cdcc4ce63e6419b3a53ed2f0ce13aa1f173d1",
+            }
+            missing = subprocess.run(
+                ["bash", "-c", script], cwd=root, env=env, text=True, capture_output=True
+            )
+            self.assertNotEqual(missing.returncode, 0)
+            self.assertIn("::warning::", missing.stdout)
+            self.assertIn("predates scripts/check-llms.py", missing.stdout)
+            (site / "llms.txt").write_text("- [Broken](missing/)\n", encoding="utf-8")
+            legacy = subprocess.run(
+                ["bash", "-c", script], cwd=root, env=env, text=True, capture_output=True
+            )
+            self.assertEqual(legacy.returncode, 0, legacy.stderr)
+            self.assertIn("::warning::", legacy.stdout)
+
+    def test_v2_unrecognized_pin_fails_closed_without_the_llms_checker(self):
+        script = self._llms_step_script()
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            site = root / "site"
+            site.mkdir()
+            (site / "llms.txt").write_text("- [Broken](missing/)\n", encoding="utf-8")
+            env = {
+                **os.environ,
+                "RUNNER_TEMP": str(root),
+                "SCRIPTS_REF": "a" * 40,
+            }
+            missing = subprocess.run(
+                ["bash", "-c", script], cwd=root, env=env, text=True, capture_output=True
+            )
+            self.assertNotEqual(missing.returncode, 0)
+            self.assertIn("does not contain scripts/check-llms.py", missing.stderr)
+            checker = root / ".org-github" / "scripts" / "check-llms.py"
+            checker.parent.mkdir(parents=True)
+            called = root / "called.txt"
+            checker.write_text(
+                "import os, sys\n"
+                "open(os.environ['CALLED_OUT'], 'w', encoding='utf-8').write(' '.join(sys.argv[1:]))\n",
+                encoding="utf-8",
+            )
+            env["CALLED_OUT"] = str(called)
+            ok = subprocess.run(
+                ["bash", "-c", script], cwd=root, env=env, text=True, capture_output=True
+            )
+            self.assertEqual(ok.returncode, 0, ok.stderr)
+            self.assertIn(str(site), called.read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":

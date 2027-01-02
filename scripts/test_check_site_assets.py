@@ -405,6 +405,87 @@ class SiteAssetScannerTests(unittest.TestCase):
             self.assertEqual(len(problems), 1, problems)
             self.assertIn("escapes the site", problems[0])
 
+    def test_local_base_href_changes_relative_asset_resolution(self) -> None:
+        healthy = {
+            "guide/index.html": (
+                '<base href="../assets/">'
+                '<img src="logo.svg">'
+                '<link rel="stylesheet" href="site.css">'
+            ),
+            "assets/logo.svg": "",
+            "assets/site.css": "",
+        }
+        self.assertEqual(self._problems(healthy), [])
+        wrong_root = {
+            "guide/index.html": '<base href="../assets/"><img src="logo.svg">',
+            "logo.svg": "",
+        }
+        problems = self._problems(wrong_root)
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn("missing local asset", problems[0])
+        wrong_directory = {
+            "guide/page.html": '<base href="assets/"><img src="logo.svg">',
+            "guide/logo.svg": "",
+        }
+        problems = self._problems(wrong_directory)
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn("missing local asset", problems[0])
+        mounted = {
+            "index.html": (
+                '<link rel="canonical" href="https://example.invalid/project/">'
+                '<base href="/project/assets/"><img src="logo.svg">'
+            ),
+            "assets/logo.svg": "",
+        }
+        self.assertEqual(self._problems(mounted), [])
+        escaped_base = {
+            "index.html": (
+                '<link rel="canonical" href="https://example.invalid/project/">'
+                '<base href="/outside/"><img src="logo.svg">'
+            ),
+            "assets/logo.svg": "",
+        }
+        problems = self._problems(escaped_base)
+        self.assertTrue(any("escapes the site mount" in problem for problem in problems), problems)
+
+    def test_srcset_data_uri_with_comma_and_descriptor_is_accepted(self) -> None:
+        problems = self._problems(
+            {
+                "index.html": (
+                    '<img src="assets/logo.svg" '
+                    'srcset="data:image/png;base64,AAAA 1x, assets/logo.svg 2x">'
+                ),
+                "assets/logo.svg": "",
+            }
+        )
+        self.assertEqual(problems, [])
+        missing = self._problems(
+            {
+                "index.html": (
+                    '<img srcset="data:image/png;base64,AAAA 1x, assets/missing.svg 2x">'
+                ),
+            }
+        )
+        self.assertEqual(len(missing), 1, missing)
+        self.assertIn("missing.svg", missing[0])
+
+    def test_symlinked_directory_index_target_is_recontained(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            outer = pathlib.Path(raw)
+            root = outer / "site"
+            outside = outer / "outside"
+            root.mkdir()
+            outside.mkdir()
+            (outside / "index.html").write_text("<p>outside</p>", encoding="utf-8")
+            (root / "index.html").write_text('<iframe src="guide/"></iframe>', encoding="utf-8")
+            (root / "guide").mkdir()
+            try:
+                os.symlink(outside / "index.html", root / "guide" / "index.html")
+            except (OSError, NotImplementedError) as error:
+                self.skipTest(f"symlink is unavailable: {error}")
+            problems = site_assets.problems_for(root)
+            self.assertTrue(any("escapes the site" in problem for problem in problems), problems)
+
     def test_subdirectory_site_url_from_sitemap_and_canonical(self) -> None:
         sitemap_files = {
             "index.html": (

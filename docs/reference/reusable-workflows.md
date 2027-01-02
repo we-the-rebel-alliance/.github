@@ -40,8 +40,9 @@ The calling job is `docs`; the caller's plain `ci` job adds it to its `needs`.
 
 With `check_site_assets: true` the workflow also runs `scripts/check-site-assets.py` against the built site and fails
 on any external script, stylesheet, image or font that a page loads, and on a local loaded asset URL that is missing,
-escapes the site directory or resolves outside the site's subdirectory mount point. `check_site_assets` is false by
-default, so existing callers keep their current behaviour unchanged. `scripts_ref` defaults to empty; when
+escapes the site directory or resolves outside the site's subdirectory mount point. Local `<base href>` values are
+resolved before relative page assets are checked. `check_site_assets` is false by default, so existing callers keep
+their current behaviour unchanged. `scripts_ref` defaults to empty; when
 `check_site_assets` is true it must name a full 40-character lowercase hex commit SHA of `.github`, and the workflow
 fails closed if it is empty or not a SHA.
 
@@ -135,8 +136,10 @@ mount point; `check_llms` builds the site and runs `scripts/check-llms.py`, whic
 resolves every local Markdown link against the published site, including files, directory indexes, relative and
 root-relative paths, queries, percent encoding, HTML anchors and site containment; and `check_openapi_parity` runs
 `scripts/check-openapi-parity.py --check` against the spec path in `openapi_spec`. External links in `llms.txt` are
-permitted and never fetched. The original `reusable-repository-check.yml` is unchanged, so every existing caller
-keeps its current behaviour.
+permitted and never fetched. For the known legacy pin `1d5cdcc4ce63e6419b3a53ed2f0ce13aa1f173d1`, which predates
+`scripts/check-llms.py`, `check_llms` falls back to the old non-empty `llms.txt` test and emits an explicit workflow
+warning; any other pin runs `scripts/check-llms.py` and fails closed if it is missing. The original
+`reusable-repository-check.yml` is unchanged, so every existing caller keeps its current behaviour.
 
 ## `reusable-openapi-parity.yml`
 
@@ -161,13 +164,16 @@ jobs:
 `surfaces` is one `name=path` entry per line, with a unique name and a unique safe relative path per surface. Comments
 start with `#` and blank lines are ignored. The workflow passes one `--spec` argument per surface, so each surface is
 compared independently and an operation removed from one surface is never hidden by the same path on another. With
-multiple surfaces, the checker reports and approves operations by spec path, for example
-`openapi:specs/relay.openapi.json:GET /v1/items`.
+multiple surfaces, the checker reports a removed operation as `openapi:specs/relay.openapi.json:GET /v1/items`; the
+matching row in `parity/openapi-removals.tsv` has `openapi` in the `kind` column and
+`specs/relay.openapi.json:GET /v1/items` in the `name` column, without the `openapi:` prefix.
 
 `base` is optional: empty uses the latest matching release tag as the baseline, while a named git ref is passed to
-`--base`. `tag_pattern` defaults to `v*`. The workflow fails closed when no tag matches, when a baseline or git ref is
-missing or unknown, when a spec document is malformed, or when an unapproved operation removal is found. Approved
-removals stay in `parity/openapi-removals.tsv` as `kind`, `name`, `why`, `approved_by` and `date`.
+`--base`. `tag_pattern` defaults to `v*`. Paths, `base` and `tag_pattern` must not start with `-`. The workflow fails
+closed when no tag matches, when the latest matching tag does not contain every named surface (rather than falling back
+to an older tag), when a baseline or git ref is missing or unknown, when a spec document is malformed, or when an
+unapproved operation removal is found. Approved removals stay in `parity/openapi-removals.tsv` as `kind`, `name`, `why`,
+`approved_by` and `date`.
 
 The calling job is `openapi-parity`; the caller's plain `ci` job adds it to its `needs`.
 

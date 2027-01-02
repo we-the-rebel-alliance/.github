@@ -205,6 +205,7 @@ class SurfaceValidationTests(unittest.TestCase):
             "bad name": "relay api=specs/relay.json\n",
             "empty path": "relay=\n",
             "absolute path": "relay=/specs/relay.json\n",
+            "leading dash path": "relay=-specs/relay.json\n",
             "parent segment": "relay=../relay.json\n",
             "empty segment": "relay=specs//relay.json\n",
             "duplicate name": "relay=a.json\nrelay=b.json\n",
@@ -295,6 +296,28 @@ class CheckerInvocationTests(unittest.TestCase):
             )
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("single-line", result.stderr)
+            result = run_step(
+                "OpenAPI operation parity",
+                cwd=repo,
+                env={
+                    "RUNNER_TEMP": str(runner_temp),
+                    "OPENAPI_BASE": "-base",
+                    "OPENAPI_TAG_PATTERN": "v*",
+                },
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("must not start with -", result.stderr)
+            result = run_step(
+                "OpenAPI operation parity",
+                cwd=repo,
+                env={
+                    "RUNNER_TEMP": str(runner_temp),
+                    "OPENAPI_BASE": "",
+                    "OPENAPI_TAG_PATTERN": "-v*",
+                },
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("must not start with -", result.stderr)
             (runner_temp / "openapi-surfaces.txt").unlink()
             result = run_step(
                 "OpenAPI operation parity",
@@ -345,6 +368,42 @@ class CheckerInvocationTests(unittest.TestCase):
             result = run_step("OpenAPI operation parity", cwd=repo, env=env)
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertIn("approved removals=1", result.stdout)
+
+    def test_latest_tag_missing_a_surface_fails_instead_of_using_an_older_tag(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            runner_temp = root / "runner"
+            runner_temp.mkdir()
+            repo = prepare_repo(root)
+            (repo / "a.json").write_text('{"paths":{"/old":{"get":{}}}}', encoding="utf-8")
+            (repo / "b.json").write_text('{"paths":{"/b":{"get":{}}}}', encoding="utf-8")
+            git(repo, "add", ".")
+            git(repo, "commit", "-qm", "release one")
+            git(repo, "tag", "v1")
+            (repo / "a.json").write_text(
+                '{"paths":{"/old":{"get":{}},"/new":{"get":{}}}}',
+                encoding="utf-8",
+            )
+            (repo / "b.json").unlink()
+            git(repo, "add", "-A")
+            git(repo, "commit", "-qm", "release two drops b")
+            git(repo, "tag", "v2")
+            (repo / "a.json").write_text('{"paths":{"/old":{"get":{}}}}', encoding="utf-8")
+            (repo / "b.json").write_text('{"paths":{"/b":{"get":{}}}}', encoding="utf-8")
+            git(repo, "add", ".")
+            git(repo, "commit", "-qm", "current has both surfaces")
+            write_surfaces_file(runner_temp, "a.json", "b.json")
+            result = run_step(
+                "OpenAPI operation parity",
+                cwd=repo,
+                env={
+                    "RUNNER_TEMP": str(runner_temp),
+                    "OPENAPI_BASE": "",
+                    "OPENAPI_TAG_PATTERN": "v*",
+                },
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("latest matching tag v2 does not contain b.json", result.stderr)
 
     def test_missing_baseline_and_unknown_ref_fail_closed(self) -> None:
         with tempfile.TemporaryDirectory() as td:

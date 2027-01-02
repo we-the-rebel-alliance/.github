@@ -97,8 +97,10 @@ jobs:
               name, path = (part.strip() for part in stripped.split("=", 1))
               if not name_pattern.fullmatch(name):
                   raise SystemExit(f"surfaces line {lineno}: invalid surface name {name!r}")
-              if not path_pattern.fullmatch(path) or path.startswith("/") or "//" in path:
-                  raise SystemExit(f"surfaces line {lineno}: spec path {path!r} must be a safe relative path")
+              if not path_pattern.fullmatch(path) or path.startswith("/") or path.startswith("-") or "//" in path:
+                  raise SystemExit(
+                      f"surfaces line {lineno}: spec path {path!r} must be a safe relative path without a leading -"
+                  )
               segments = path.split("/")
               if any(segment in ("", ".", "..") for segment in segments):
                   raise SystemExit(
@@ -146,16 +148,34 @@ jobs:
             echo "base and tag_pattern must be single-line values" >&2
             exit 1
           fi
+          if [[ "${OPENAPI_BASE:-}" == -* ]] || [[ "${OPENAPI_TAG_PATTERN:-}" == -* ]]; then
+            echo "base and tag_pattern must not start with -" >&2
+            exit 1
+          fi
           args=(--root . --check)
           while IFS= read -r spec; do
-            if [ -z "$spec" ]; then
-              echo "empty OpenAPI spec path" >&2
+            if [ -z "$spec" ] || [[ "$spec" == -* ]]; then
+              echo "OpenAPI spec path must be non-empty and must not start with -" >&2
               exit 1
             fi
             args+=(--spec "$spec")
           done < "$surfaces_file"
-          if [ -n "${OPENAPI_BASE:-}" ]; then
-            args+=(--base="$OPENAPI_BASE")
+          base_ref="${OPENAPI_BASE:-}"
+          if [ -z "$base_ref" ]; then
+            tag_pattern="${OPENAPI_TAG_PATTERN:-v*}"
+            latest="$(git -c versionsort.suffix=- tag --list "$tag_pattern" --sort=-v:refname | head -n 1)"
+            if [ -n "$latest" ]; then
+              while IFS= read -r spec; do
+                if ! git cat-file -e "refs/tags/$latest:$spec" 2>/dev/null; then
+                  echo "latest matching tag $latest does not contain $spec; pass base explicitly or tag a release carrying every named surface" >&2
+                  exit 1
+                fi
+              done < "$surfaces_file"
+              base_ref="$latest"
+            fi
+          fi
+          if [ -n "$base_ref" ]; then
+            args+=(--base="$base_ref")
           fi
           if [ -n "${OPENAPI_TAG_PATTERN:-}" ]; then
             args+=(--tag-pattern="$OPENAPI_TAG_PATTERN")

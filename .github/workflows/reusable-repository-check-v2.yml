@@ -125,7 +125,23 @@ jobs:
         run: python3 .org-github/scripts/check-site-assets.py "$RUNNER_TEMP/site"
       - name: The site publishes a valid llms.txt
         if: inputs.check_llms
-        run: python3 .org-github/scripts/check-llms.py "$RUNNER_TEMP/site"
+        env:
+          SCRIPTS_REF: ${{ inputs.scripts_ref }}
+        run: |
+          set -euo pipefail
+          legacy_scripts_ref="1d5cdcc4ce63e6419b3a53ed2f0ce13aa1f173d1"
+          if [ "$SCRIPTS_REF" = "$legacy_scripts_ref" ]; then
+            echo "::warning::scripts_ref $SCRIPTS_REF predates scripts/check-llms.py; falling back to the legacy non-empty llms.txt check. Update scripts_ref to enable local link verification."
+            if ! { test -f "$RUNNER_TEMP/site/llms.txt" && test -s "$RUNNER_TEMP/site/llms.txt"; }; then
+              echo "the built site has no llms.txt" >&2
+              exit 1
+            fi
+          elif [ -f .org-github/scripts/check-llms.py ]; then
+            python3 .org-github/scripts/check-llms.py "$RUNNER_TEMP/site"
+          else
+            echo "scripts_ref $SCRIPTS_REF does not contain scripts/check-llms.py; update scripts_ref to a commit that carries the llms.txt link checker" >&2
+            exit 1
+          fi
       - name: OpenAPI operation parity against the latest release
         if: inputs.check_openapi_parity
         env:

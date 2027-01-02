@@ -269,7 +269,62 @@ class _Site:
         self.root = root
         self.base = base.strip("/")
 
-    def asset_problems(self, rel: pathlib.Path, target: str, message: str) -> list[str]:
+    def resolve_base_href(self, rel: pathlib.Path, href: str) -> tuple[str | None, str | None]:
+        raw = href.strip()
+        if not raw:
+            return rel.as_posix(), None
+        if is_external(raw):
+            return None, f"sets the document base URL to {raw}"
+        scheme_match = SCHEME.match(raw)
+        if scheme_match and scheme_match.group(1).lower() not in ("http", "https"):
+            return None, f"sets the document base URL to {raw} (not a local URL)"
+        try:
+            path_part = urllib.parse.urlsplit(raw).path
+        except ValueError:
+            return None, f"sets the document base URL to {raw} (malformed local URL)"
+        if not path_part:
+            return rel.as_posix(), None
+        try:
+            path_part = urllib.parse.unquote(path_part).replace("\\", "/")
+        except ValueError:
+            return None, f"sets the document base URL to {raw} (malformed local URL)"
+        if path_part.startswith("/"):
+            if self.base:
+                prefix = "/" + self.base
+                if path_part == prefix or path_part == prefix + "/":
+                    path_part = ""
+                elif path_part.startswith(prefix + "/"):
+                    path_part = path_part[len(prefix) + 1 :]
+                else:
+                    return None, f"sets the document base URL to {raw} (local document base escapes the site mount)"
+            else:
+                path_part = path_part[1:]
+            stack: list[str] = []
+        else:
+            before = rel.parent if rel.parent != pathlib.Path(".") else pathlib.Path()
+            stack = list(before.parts)
+        trailing_slash = path_part.endswith("/")
+        for segment in path_part.split("/"):
+            if segment in ("", "."):
+                continue
+            if segment == "..":
+                if not stack:
+                    return None, f"sets the document base URL to {raw} (local document base escapes the site)"
+                stack.pop()
+                continue
+            stack.append(segment)
+        base_path = "/".join(stack)
+        if stack and trailing_slash:
+            base_path += "/"
+        return base_path, None
+
+    def asset_problems(
+        self,
+        rel: pathlib.Path,
+        target: str,
+        message: str,
+        base_url_path: str | None = None,
+    ) -> list[str]:
         raw = target.strip()
         if not raw:
             return []
@@ -289,8 +344,13 @@ class _Site:
             path_part = urllib.parse.unquote(path_part).replace("\\", "/")
         except ValueError:
             return [f"{rel}: {message} {raw} (malformed local asset URL)"]
-        before = rel.parent if rel.parent != pathlib.Path(".") else pathlib.Path()
-        stack = list(before.parts)
+        if base_url_path is not None and not path_part.startswith("/"):
+            stack = [segment for segment in base_url_path.split("/") if segment not in ("", ".")]
+            if base_url_path and not base_url_path.endswith("/") and stack:
+                stack = stack[:-1]
+        else:
+            before = rel.parent if rel.parent != pathlib.Path(".") else pathlib.Path()
+            stack = list(before.parts)
         if path_part.startswith("/"):
             if self.base:
                 prefix = "/" + self.base
@@ -317,12 +377,13 @@ class _Site:
         try:
             resolved = candidate.resolve(strict=False)
             resolved.relative_to(self.root)
+            if resolved.is_dir():
+                resolved = (resolved / "index.html").resolve(strict=False)
+                resolved.relative_to(self.root)
+            elif trailing_slash:
+                return [f"{rel}: {message} {raw} (missing local asset)"]
         except (OSError, ValueError, RuntimeError):
             return [f"{rel}: {message} {raw} (local asset escapes the site)"]
-        if resolved.is_dir():
-            resolved = resolved / "index.html"
-        elif trailing_slash:
-            return [f"{rel}: {message} {raw} (missing local asset)"]
         try:
             exists = resolved.is_file()
         except (OSError, ValueError):
@@ -332,7 +393,12 @@ class _Site:
         return [f"{rel}: {message} {raw} (missing local asset)"]
 
 
-def _css_problems(rel: pathlib.Path | str, text: str, site: _Site | None = None) -> list[str]:
+def _css_problems(
+    rel: pathlib.Path | str,
+    text: str,
+    site: _Site | None = None,
+    base_url_path: str | None = None,
+) -> list[str]:
     rel_path = pathlib.Path(rel)
     problems: list[str] = []
     for target in _css_targets(text):
@@ -340,16 +406,41 @@ def _css_problems(rel: pathlib.Path | str, text: str, site: _Site | None = None)
             if is_external(target):
                 problems.append(f"{rel_path}: imports a font or stylesheet from {target.strip()}")
             continue
-        problems.extend(site.asset_problems(rel_path, target, "imports a font or stylesheet from"))
+        problems.extend(
+            site.asset_problems(
+                rel_path,
+                target,
+                "imports a font or stylesheet from",
+                base_url_path=base_url_path,
+            )
+        )
     return problems
 
 
 def _srcset_urls(value: str) -> list[str]:
     urls: list[str] = []
-    for candidate in value.split(","):
-        parts = candidate.strip().split()
-        if parts:
-            urls.append(parts[0])
+    index = 0
+    length = len(value)
+    while index < length:
+        while index < length and (value[index].isspace() or value[index] == ","):
+            index += 1
+        if index >= length:
+            break
+        start = index
+        while index < length and not value[index].isspace():
+            index += 1
+        token = value[start:index]
+        trailing_commas = len(token) - len(token.rstrip(","))
+        if trailing_commas:
+            token = token.rstrip(",")
+        if token:
+            urls.append(token)
+        if trailing_commas:
+            continue
+        while index < length and value[index] != ",":
+            index += 1
+        if index < length and value[index] == ",":
+            index += 1
     return urls
 
 
@@ -360,23 +451,52 @@ def _link_loads(attributes: dict[str, list[str]]) -> bool:
     return any(token in LOADED_LINK_RELS for token in rels.split())
 
 
+class _BaseParser(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.hrefs: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag.lower() != "base":
+            return
+        for name, value in attrs:
+            if name and name.lower() == "href":
+                self.hrefs.append(value or "")
+
+    def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        self.handle_starttag(tag, attrs)
+
+
 class _AssetHTMLParser(HTMLParser):
-    def __init__(self, rel: pathlib.Path | str, site: _Site) -> None:
+    def __init__(
+        self,
+        rel: pathlib.Path | str,
+        site: _Site,
+        base_url_path: str | None = None,
+    ) -> None:
         super().__init__(convert_charrefs=True)
         self.rel = pathlib.Path(rel)
         self.site = site
+        self.base_url_path = base_url_path
         self.problems: list[str] = []
         self._style_buffer: list[str] | None = None
 
     def _asset(self, target: str, message: str) -> None:
-        self.problems.extend(self.site.asset_problems(self.rel, target, message))
+        self.problems.extend(
+            self.site.asset_problems(
+                self.rel,
+                target,
+                message,
+                base_url_path=self.base_url_path,
+            )
+        )
 
     def _srcset(self, value: str, message: str) -> None:
         for url in _srcset_urls(value):
             self._asset(url, message)
 
     def _inline_css(self, text: str) -> None:
-        self.problems.extend(_css_problems(self.rel, text, self.site))
+        self.problems.extend(_css_problems(self.rel, text, self.site, base_url_path=self.base_url_path))
 
     def _attributes(self, attrs: list[tuple[str, str | None]]) -> dict[str, list[str]]:
         found: dict[str, list[str]] = {}
@@ -413,10 +533,6 @@ class _AssetHTMLParser(HTMLParser):
                 self._srcset(srcset, "loads an image from")
             elif tag == "source":
                 self._srcset(srcset, "loads media from")
-        if tag == "base":
-            for href in attributes.get("href", []):
-                if is_external(href):
-                    self.problems.append(f"{self.rel}: sets the document base URL to {href.strip()}")
         if tag == "link":
             if _link_loads(attributes):
                 for href in attributes.get("href", []):
@@ -561,8 +677,24 @@ def problems_for(root: pathlib.Path) -> list[str]:
     site = _Site(root, _detect_site_base(root, pages))
     for page in pages:
         rel = page.relative_to(root)
-        parser = _AssetHTMLParser(rel, site)
-        parser.feed(page.read_text(encoding="utf-8", errors="replace"))
+        text = page.read_text(encoding="utf-8", errors="replace")
+        base_parser = _BaseParser()
+        base_parser.feed(text)
+        base_parser.close()
+        base_url_path: str | None = None
+        for position, href in enumerate(base_parser.hrefs):
+            stripped_href = href.strip()
+            if is_external(stripped_href) or SCHEME.match(stripped_href):
+                problems.append(f"{rel}: sets the document base URL to {stripped_href}")
+                continue
+            if position == 0:
+                resolved_base, error = site.resolve_base_href(rel, href)
+                if error is not None:
+                    problems.append(f"{rel}: {error}")
+                else:
+                    base_url_path = resolved_base
+        parser = _AssetHTMLParser(rel, site, base_url_path=base_url_path)
+        parser.feed(text)
         parser.close()
         problems.extend(parser.problems)
     for sheet in sorted(root.glob("**/*.css")):

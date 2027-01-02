@@ -114,6 +114,45 @@ class LlmsLinkCheckTests(unittest.TestCase):
             directory = check_llms.problems_for(root)
             self.assertTrue(any("not a regular file" in problem for problem in directory), directory)
 
+    def test_root_relative_links_honor_the_site_mount(self) -> None:
+        canonical = {
+            "index.html": (
+                '<link rel="canonical" href="https://example.invalid/.github/">'
+                "<h1 id=\"home\">Home</h1>"
+            ),
+            "stylesheets/extra.css": "body { margin: 0; }\n",
+            "llms.txt": (
+                "- [Mounted](/.github/stylesheets/extra.css)\n"
+                "- [Mounted root](/.github/)\n"
+            ),
+        }
+        self.assertEqual(self._problems(canonical), [])
+        canonical["llms.txt"] = "- [Out of mount](/stylesheets/extra.css)\n"
+        problems = self._problems(canonical)
+        self.assertTrue(
+            any("outside the site mount '/.github'" in problem for problem in problems),
+            problems,
+        )
+        sitemap = {
+            "index.html": '<h1 id="home">Home</h1>',
+            "stylesheets/extra.css": "body { margin: 0; }\n",
+            "sitemap.xml": (
+                '<?xml version="1.0" encoding="UTF-8"?>'
+                '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">'
+                "<url><loc>https://example.invalid/.github/</loc></url>"
+                "</urlset>"
+            ),
+            "llms.txt": (
+                "- [Mounted](/.github/stylesheets/extra.css)\n"
+                "- [Out of mount](/stylesheets/extra.css)\n"
+            ),
+        }
+        problems = self._problems(sitemap)
+        self.assertTrue(
+            any("outside the site mount '/.github'" in problem for problem in problems),
+            problems,
+        )
+
     def test_missing_routes_and_anchors_reported(self) -> None:
         files = {
             "index.html": '<h1 id="home">Home</h1>',
