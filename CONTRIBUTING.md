@@ -1,7 +1,7 @@
 # Contributing
 
 `we-the-rebel-alliance/.github` holds the defaults every repository of the organisation uses when it has none of its
-own, and the six reusable workflows its repositories call. A change here reaches every repository, so it is small, it
+own, and the thirteen reusable workflows its repositories call. A change here reaches every repository, so it is small, it
 is checked, and it is reviewed by someone other than its author.
 
 The contract is [docs/reference/contract.md](docs/reference/contract.md), the reusable workflows and their callers are

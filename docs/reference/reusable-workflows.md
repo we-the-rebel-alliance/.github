@@ -1,6 +1,6 @@
 # The reusable workflows
 
-Twelve `workflow_call` workflows in `.github/workflows/`. A repository calls one from its own workflow and names its
+Thirteen `workflow_call` workflows in `.github/workflows/`. A repository calls one from its own workflow and names its
 runner. Each workflow pins every external action by 40-character commit SHA, so a caller inherits one reviewed set of
 actions rather than keeping its own copy.
 
@@ -8,7 +8,8 @@ actions rather than keeping its own copy.
 
 - **Pin CI workflows at `@master` and release workflows by 40-character commit SHA.** CI-class workflows
   (`reusable-docs.yml`, `reusable-docs-publish.yml`, `reusable-actionlint.yml`, `reusable-plugin-ci.yml`,
-  `reusable-repository-check.yml`, `reusable-repository-check-v2.yml`, `reusable-console-check.yml`, `reusable-tear.yml`, `reusable-tear-nightly.yml`) may be called at `@master` so standards fixes inherit cleanly (`.github` is gated by
+  `reusable-repository-check.yml`, `reusable-repository-check-v2.yml`, `reusable-openapi-parity.yml`,
+  `reusable-console-check.yml`, `reusable-tear.yml`, `reusable-tear-nightly.yml`) may be called at `@master` so standards fixes inherit cleanly (`.github` is gated by
   its required `ci` check before merge), or pinned by full 40-character commit SHA. Release-class workflows
   (`reusable-release.yml`, `reusable-plugin-release.yml`, `reusable-service-release.yml`) always pin a full 40-character commit SHA.
 - **Name the runner.** Every workflow takes `runner`, which is `boxd` in a private repository and `boxd-public` in a
@@ -38,10 +39,12 @@ jobs:
 The calling job is `docs`; the caller's plain `ci` job adds it to its `needs`.
 
 With `check_site_assets: true` the workflow also runs `scripts/check-site-assets.py` against the built site and fails
-on any external script, stylesheet, image or font that a page loads. `check_site_assets` is false by default, so
-existing callers keep their current behaviour unchanged. `scripts_ref` defaults to empty; when `check_site_assets` is
-true it must name a full 40-character lowercase hex commit SHA of `.github`, and the workflow fails closed if it is
-empty or not a SHA.
+on any external script, stylesheet, image or font that a page loads, and on a local loaded asset URL that is missing,
+escapes the site directory or resolves outside the site's subdirectory mount point. Local `<base href>` values are
+resolved before relative page assets are checked. `check_site_assets` is false by default, so existing callers keep
+their current behaviour unchanged. `scripts_ref` defaults to empty; when
+`check_site_assets` is true it must name a full 40-character lowercase hex commit SHA of `.github`, and the workflow
+fails closed if it is empty or not a SHA.
 
 ## `reusable-docs-publish.yml`
 
@@ -127,10 +130,52 @@ jobs:
 ```
 
 The workflow keeps `kind` and `own-names` with the same meaning as the original. It adds opt-in checks, all false by
-default: `check_site_assets` builds the site and runs `scripts/check-site-assets.py`, `check_llms` requires the built
-site to publish a non-empty `llms.txt`, and `check_openapi_parity` runs `scripts/check-openapi-parity.py --check`
-against the spec path in `openapi_spec`. The original `reusable-repository-check.yml` is unchanged, so every existing
-caller keeps its current behaviour.
+default: `check_site_assets` builds the site and runs `scripts/check-site-assets.py`, which rejects external loaded
+assets and local loaded asset URLs that are missing, escape the site directory or resolve outside its subdirectory
+mount point; `check_llms` builds the site and runs `scripts/check-llms.py`, which requires a non-empty `llms.txt` and
+resolves every local Markdown link against the published site, including files, directory indexes, relative and
+root-relative paths, queries, percent encoding, HTML anchors and site containment; and `check_openapi_parity` runs
+`scripts/check-openapi-parity.py --check` against the spec path in `openapi_spec`. External links in `llms.txt` are
+permitted and never fetched. For the known legacy pin `1d5cdcc4ce63e6419b3a53ed2f0ce13aa1f173d1`, which predates
+`scripts/check-llms.py`, `check_llms` falls back to the old non-empty `llms.txt` test and emits an explicit workflow
+warning; any other pin runs `scripts/check-llms.py` and fails closed if it is missing. The original
+`reusable-repository-check.yml` is unchanged, so every existing caller keeps its current behaviour.
+
+## `reusable-openapi-parity.yml`
+
+Runs the shared `scripts/check-openapi-parity.py` as a standalone `workflow_call` gate. It is for a repository with one
+or more HTTP surfaces, each with its own OpenAPI JSON or YAML document. `scripts_ref` is required and must be a full
+40-character lowercase hex commit SHA, which is passed to the `.org-github` checkout so the checker always comes from
+an explicit reviewed commit. The workflow validates the SHA, validates every surface entry and fails closed before
+fetching when either is missing or malformed. Pin the workflow and `scripts_ref` to the same reviewed commit.
+
+```yaml
+jobs:
+  openapi-parity:
+    uses: we-the-rebel-alliance/.github/.github/workflows/reusable-openapi-parity.yml@<40-character commit sha>
+    with:
+      runner: boxd-public
+      scripts_ref: <40-character commit sha>
+      surfaces: |
+        relay=specs/relay.openapi.json
+        messagingd=specs/messagingd.openapi.json
+```
+
+`surfaces` is one `name=path` entry per line, with a unique name and a unique safe relative path per surface. Comments
+start with `#` and blank lines are ignored. The workflow passes one `--spec` argument per surface, so each surface is
+compared independently and an operation removed from one surface is never hidden by the same path on another. With
+multiple surfaces, the checker reports a removed operation as `openapi:specs/relay.openapi.json:GET /v1/items`; the
+matching row in `parity/openapi-removals.tsv` has `openapi` in the `kind` column and
+`specs/relay.openapi.json:GET /v1/items` in the `name` column, without the `openapi:` prefix.
+
+`base` is optional: empty uses the latest matching release tag as the baseline, while a named git ref is passed to
+`--base`. `tag_pattern` defaults to `v*`. Paths, `base` and `tag_pattern` must not start with `-`. The workflow fails
+closed when no tag matches, when the latest matching tag does not contain every named surface (rather than falling back
+to an older tag), when a baseline or git ref is missing or unknown, when a spec document is malformed, or when an
+unapproved operation removal is found. Approved removals stay in `parity/openapi-removals.tsv` as `kind`, `name`, `why`,
+`approved_by` and `date`.
+
+The calling job is `openapi-parity`; the caller's plain `ci` job adds it to its `needs`.
 
 ## `reusable-console-check.yml`
 
@@ -450,6 +495,7 @@ bare name. `build` is optional: leave it empty when the files are already in the
 | `reusable-actionlint.yml` | `boxd` or `boxd-public` | none | none |
 | `reusable-repository-check.yml` | `boxd` or `boxd-public` | none | none |
 | `reusable-repository-check-v2.yml` | `boxd` or `boxd-public` | none | none |
+| `reusable-openapi-parity.yml` | `boxd` or `boxd-public` | none | none |
 | `reusable-console-check.yml` | `boxd` or `boxd-public` | none | none |
 | `reusable-tear.yml` | `boxd` or `boxd-public` | none | `private-git-ssh-key`, optional |
 | `reusable-tear-nightly.yml` | `boxd` or `boxd-public` | `issues: write` | `private-git-ssh-key`, optional |

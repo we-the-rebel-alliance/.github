@@ -13,7 +13,7 @@ and where this file is silent, [principles](https://github.com/we-the-rebel-alli
 | `.github/ISSUE_TEMPLATE/` | The three forms, Feature, Bug and Task, and the contact link to the security policy |
 | `.github/workflows/ci.yml` | This repository's own check: the defaults, the docs site, actionlint and the required `ci` aggregate |
 | `.github/workflows/docs.yml` | The Pages build and deploy, held to a push to `master` |
-| `.github/workflows/reusable-*.yml` | The twelve reusable `workflow_call` workflows other repositories call |
+| `.github/workflows/reusable-*.yml` | The thirteen reusable `workflow_call` workflows other repositories call |
 | `.github/actionlint.yaml` | The four runner labels actionlint knows: `boxd`, `boxd-public`, `boxd-windows` and `boxd-deploy` |
 | `.github/CODEOWNERS` | The reviewer of every file: the `maintainers` team |
 | `profile/README.md` | The organisation's profile page |
@@ -21,10 +21,12 @@ and where this file is silent, [principles](https://github.com/we-the-rebel-alli
 | `scripts/release_protocol.py` | The shared release protocol, closed schema, profile, inventory, staged dependency, bundle, receipt and ledger validator embedded in `reusable-release.yml` |
 | `scripts/release-contract/` | Closed release schemas and shared positive and negative vectors |
 | `scripts/repo-check` | The organisation repository standards checker, FIGlet `standard` banner renderer and `--fix` tool |
-| `scripts/check-site-assets.py` | Zero-dependency scanner that rejects external loaded scripts, stylesheets, images and fonts in a built site |
-| `scripts/check-openapi-parity.py` | OpenAPI operation parity ratchet with canonical `METHOD /path` keys and local Path Item `$ref` resolution |
+| `scripts/check-site-assets.py` | Zero-dependency scanner that rejects external loaded scripts, stylesheets, images and fonts and missing, escaping or out-of-mount local asset URLs in a built site |
+| `scripts/check-llms.py` | Zero-dependency scanner that requires a non-empty built `llms.txt` and resolves its local Markdown links, directory indexes, queries and anchors |
+| `scripts/check-openapi-parity.py` | OpenAPI operation parity ratchet with canonical `METHOD /path` keys, per-surface comparison and local Path Item `$ref` resolution |
+| `.github/workflows/reusable-openapi-parity.yml` | Standalone named-surface OpenAPI parity workflow with pinned `scripts_ref` |
 | `scripts/fonts/standard.flf` | SHA-256-pinned FIGlet `standard` font (BSD 3-Clause) used by `scripts/repo-check` |
-| `scripts/test_*.py` | Unit tests for `check.py`, `repo-check`, `check-site-assets.py` and `check-openapi-parity.py` |
+| `scripts/test_*.py` | Unit tests for `check.py`, `repo-check`, `check-site-assets.py`, `check-llms.py`, `check-openapi-parity.py` and the OpenAPI parity workflow |
 | `docs/` | This repository's documentation site, built with MkDocs Material |
 | `mkdocs.yml` | The site's name, addresses, nav and strict build |
 

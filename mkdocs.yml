@@ -70,11 +70,7 @@ markdown_extensions:
   - pymdownx.keys
   - pymdownx.mark
   - pymdownx.smartsymbols
-  - pymdownx.superfences:
-      custom_fences:
-        - name: mermaid
-          class: mermaid
-          format: !!python/name:pymdownx.superfences.fence_code_format
+  - pymdownx.superfences
   - pymdownx.tabbed:
       alternate_style: true
   - pymdownx.tasklist:
@@ -90,10 +86,6 @@ extra:
 extra_css:
   - stylesheets/extra.css
 
-extra_javascript:
-  - https://unpkg.com/mermaid@10.9.0/dist/mermaid.min.js
-  - javascripts/mermaid-init.js
-
 nav:
   - Home: index.md
   - Reference:
@@ -102,4 +94,6 @@ nav:
       - Sealing a beta candidate: reference/release-sealing.md
       - Reusable workflows: reference/reusable-workflows.md
   - Development:
+      - Architecture: development/architecture.md
+      - Security: development/security.md
       - CI: development/ci.md

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Check the organisation's defaults.
 
-The issue forms, the pull request template, the security policy, the profile, the documentation site and the twelve
+The issue forms, the pull request template, the security policy, the profile, the documentation site and the thirteen
 reusable workflows that every repository of the organisation uses when it has none of its own.
 Run: python3 scripts/check.py
 """
@@ -19,12 +19,13 @@ ROOT = Path(__file__).resolve().parents[1]
 TEMPLATES = ROOT / ".github" / "ISSUE_TEMPLATE"
 WORKFLOWS = ROOT / ".github" / "workflows"
 
-# The twelve reusable workflows, by file name. Each takes the caller's runner and pins every action by commit.
+# The thirteen reusable workflows, by file name. Each takes the caller's runner and pins every action by commit.
 REUSABLE_WORKFLOWS = [
     "reusable-actionlint.yml",
     "reusable-console-check.yml",
     "reusable-docs-publish.yml",
     "reusable-docs.yml",
+    "reusable-openapi-parity.yml",
     "reusable-plugin-ci.yml",
     "reusable-plugin-release.yml",
     "reusable-release.yml",
@@ -1070,7 +1071,6 @@ def check_docs() -> None:
         "docs/requirements.txt",
         "docs/reference/contract.md",
         "docs/stylesheets/extra.css",
-        "docs/javascripts/mermaid-init.js",
     ):
         read(ROOT / relative)
 
@@ -1089,11 +1089,17 @@ def check_docs() -> None:
         ("strict: true", "mkdocs.yml does not set strict: true"),
         ("name: material", "mkdocs.yml is not the Material theme"),
         ("  - tables", "mkdocs.yml has no tables extension"),
-        ("name: mermaid", "mkdocs.yml has no mermaid fence"),
-        ("https://unpkg.com/mermaid@", "mkdocs.yml does not pin mermaid"),
     ):
         if needle not in config:
             fail(f"mkdocs.yml: {message}")
+    for banned, message in (
+        ("mermaid", "mkdocs.yml still configures unused Mermaid"),
+        ("unpkg.com", "mkdocs.yml still names a CDN"),
+    ):
+        if banned in config:
+            fail(f"mkdocs.yml: {message}")
+    for target in re.findall(r"^\s*-\s*(https?://\S+)", config, flags=re.M):
+        fail(f"mkdocs.yml: loads external asset {target}")
 
     nav = config.split("nav:", 1)[1] if "nav:" in config else ""
     names = re.findall(r"^\s{2}-\s+([A-Za-z][A-Za-z ]*):", nav, flags=re.M)

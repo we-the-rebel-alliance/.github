@@ -6,7 +6,9 @@ from __future__ import annotations
 import contextlib
 import importlib.util
 import io
+import os
 import pathlib
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -45,9 +47,13 @@ class SiteAssetScannerTests(unittest.TestCase):
                     "<!-- <script src=https://cdn.jsdelivr.net/old.js></script> -->"
                 ),
                 "javascripts/mermaid.min.js": "// vendored fallback names https://unpkg.com/mermaid\n",
+                "assets/favicon.ico": "",
+                "assets/logo.svg": "",
+                "fonts/x.woff2": "",
                 "assets/site.css": (
                     "@font-face { src: url(../fonts/x.woff2); }\n"
                     "a { background: url(data:image/png;base64,AAAA); }\n"
+                    "a::after { content: \"url(https://docs.example/help)\"; }\n"
                     "/* @import url(https://fonts.googleapis.com/css2?family=Inter); */\n"
                 ),
             }
@@ -166,7 +172,13 @@ class SiteAssetScannerTests(unittest.TestCase):
         )
         for markup in cases:
             with self.subTest(markup=markup):
-                problems = self._problems({"index.html": markup})
+                problems = self._problems(
+                    {
+                        "index.html": markup,
+                        "assets/ok.png": "",
+                        "assets/two.png": "",
+                    }
+                )
                 self.assertEqual(len(problems), 1, problems)
                 self.assertIn("cdn.example.com", problems[0])
 
@@ -227,6 +239,9 @@ class SiteAssetScannerTests(unittest.TestCase):
                     {
                         "index.html": '<link rel="stylesheet" href="stylesheets/extra.css">',
                         "stylesheets/extra.css": f".hero {{ background-image: {declaration}; }}\n",
+
+                        "stylesheets/assets/a.png": "",
+                        "stylesheets/assets/a.avif": "",
                     }
                 )
                 self.assertEqual(len(problems), 1, problems)
@@ -245,6 +260,425 @@ class SiteAssetScannerTests(unittest.TestCase):
                 problems = self._problems({"index.html": markup})
                 self.assertEqual(len(problems), 1, problems)
                 self.assertIn(expected, problems[0])
+
+    def test_css_import_without_whitespace_and_with_escapes_is_reported(self) -> None:
+        cases = (
+            '@import"https://cdn.example.com/theme.css";\n',
+            "@import/**/'https://cdn.example.com/theme.css';\n",
+            '@\\69 mport "https://cdn.example.com/theme.css";\n',
+        )
+        for css in cases:
+            with self.subTest(css=css):
+                problems = self._problems(
+                    {
+                        "index.html": '<link rel="stylesheet" href="stylesheets/extra.css">',
+                        "stylesheets/extra.css": css,
+                    }
+                )
+                self.assertEqual(len(problems), 1, problems)
+                self.assertIn("cdn.example.com", problems[0])
+
+    def test_css_strings_that_mention_url_are_not_assets(self) -> None:
+        problems = self._problems(
+            {
+                "index.html": (
+                    '<link rel="stylesheet" href="stylesheets/extra.css">'
+                    "<style>.inline::after { content: \"url(https://docs.example/help)\"; }</style>"
+                ),
+                "stylesheets/extra.css": (
+                    'a::after { content: "url(https://docs.example/help)"; }\n'
+                    "b::before { content: '@import \"https://cdn.example/theme.css\"'; }\n"
+                    'c::after { content: "url(assets/missing.png)"; }\n'
+                    "d { background: url(data:image/png;base64,AAAA); }\n"
+                ),
+            }
+        )
+        self.assertEqual(problems, [])
+
+    def test_css_local_targets_are_resolved_and_checked(self) -> None:
+        healthy = self._problems(
+            {
+                "index.html": '<link rel="stylesheet" href="stylesheets/extra.css">',
+                "stylesheets/extra.css": (
+                    '@import "theme.css";\n'
+                    ".hero { background: url(../assets/bg.png); }\n"
+                ),
+                "stylesheets/theme.css": "",
+                "assets/bg.png": "",
+            }
+        )
+        self.assertEqual(healthy, [])
+        missing = self._problems(
+            {
+                "index.html": '<link rel="stylesheet" href="stylesheets/extra.css">',
+                "stylesheets/extra.css": (
+                    '@import "missing.css";\n'
+                    ".hero { background: url(../assets/missing.png); }\n"
+                ),
+            }
+        )
+        self.assertEqual(len(missing), 2, missing)
+        self.assertTrue(all("missing local asset" in problem for problem in missing))
+        self.assertIn("missing.css", "\n".join(missing))
+        self.assertIn("missing.png", "\n".join(missing))
+        escape = self._problems(
+            {
+                "index.html": '<link rel="stylesheet" href="stylesheets/extra.css">',
+                "stylesheets/extra.css": ".hero { background: url(../../outside.png); }\n",
+            }
+        )
+        self.assertEqual(len(escape), 1, escape)
+        self.assertIn("escapes the site", escape[0])
+
+    def test_input_type_image_is_scanned(self) -> None:
+        external = self._problems(
+            {"index.html": '<input type="IMAGE" src="https://cdn.example.com/button.png">'}
+        )
+        self.assertEqual(len(external), 1, external)
+        self.assertIn("cdn.example.com", external[0])
+        missing = self._problems({"index.html": "<input type=image src=missing-button.png>"})
+        self.assertEqual(len(missing), 1, missing)
+        self.assertIn("missing local asset", missing[0])
+        inert = self._problems({"index.html": '<input type="text" src="not-loaded.png">'})
+        self.assertEqual(inert, [])
+
+    def test_missing_local_assets_are_reported_on_loaded_surfaces(self) -> None:
+        cases = (
+            ("index.html", '<script src="missing.js"></script>', "missing.js"),
+            ("index.html", '<link rel="stylesheet" href="missing.css">', "missing.css"),
+            ("index.html", '<img src="missing.png">', "missing.png"),
+            (
+                "index.html",
+                '<img src="assets/ok.png" srcset="assets/ok.png 1x, missing-2x.png 2x">',
+                "missing-2x.png",
+            ),
+            ("index.html", '<iframe src="missing.html"></iframe>', "missing.html"),
+            ("index.html", '<video poster="missing-poster.png"></video>', "missing-poster.png"),
+            ("index.html", '<audio src="missing.mp3"></audio>', "missing.mp3"),
+            ("index.html", '<object data="missing.svg"></object>', "missing.svg"),
+            ("index.html", '<img src="guide/">', "guide/"),
+        )
+        for relative, text, expected in cases:
+            with self.subTest(expected=expected):
+                problems = self._problems({relative: text, "assets/ok.png": ""})
+                self.assertEqual(len(problems), 1, problems)
+                self.assertIn("missing local asset", problems[0])
+                self.assertIn(expected, problems[0])
+
+    def test_directory_asset_route_with_index_page_is_accepted(self) -> None:
+        problems = self._problems(
+            {
+                "index.html": '<iframe src="guide/"></iframe>',
+                "guide/index.html": "<p>ok</p>",
+            }
+        )
+        self.assertEqual(problems, [])
+
+    def test_local_escapes_are_reported(self) -> None:
+        cases = (
+            ("index.html", '<img src="../outside.png">'),
+            ("index.html", '<img src="/../outside.png">'),
+            ("guide/index.html", '<img src="../../outside.png">'),
+            ("guide/index.html", '<img src="..%2f..%2foutside.png">'),
+            ("guide/index.html", '<img src="..\\..\\outside.png">'),
+        )
+        for relative, markup in cases:
+            with self.subTest(markup=markup):
+                problems = self._problems({relative: markup})
+                self.assertEqual(len(problems), 1, problems)
+                self.assertIn("escapes the site", problems[0])
+
+    def test_symlink_escape_is_reported(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            outer = pathlib.Path(raw)
+            root = outer / "site"
+            outside = outer / "outside"
+            root.mkdir()
+            outside.mkdir()
+            (outside / "leak.png").write_text("", encoding="utf-8")
+            (root / "index.html").write_text('<img src="assets/leak.png">', encoding="utf-8")
+            try:
+                os.symlink(outside, root / "assets")
+            except (OSError, NotImplementedError) as error:
+                self.skipTest(f"symlink is unavailable: {error}")
+            problems = site_assets.problems_for(root)
+            self.assertEqual(len(problems), 1, problems)
+            self.assertIn("escapes the site", problems[0])
+
+    def test_local_urls_preserve_origin_before_decoding(self) -> None:
+        canonical = '<link rel="canonical" href="https://example.invalid/project/">'
+        for segment in ("%2e%2e", ".%2E", "%2e."):
+            markup = f'<base href="/project/{segment}/"><img src="logo.svg">'
+            self.assertTrue(self._problems({"index.html": canonical + markup, "logo.svg": ""}))
+        for prefix in (r"/\other.invalid", "%2F%2Fother.invalid", "%5c%5cother.invalid"):
+            for markup in (
+                f'<base href="{prefix}/project/"><img src="logo.svg">',
+                f'<base href="/project/"><img src="{prefix}/project/logo.svg">',
+                f'<img src="{prefix}/project/logo.svg">',
+            ):
+                with self.subTest(markup=markup):
+                    self.assertTrue(self._problems({"index.html": canonical + markup, "logo.svg": ""}))
+        self.assertEqual(self._problems({
+            "index.html": canonical + '<base href="/project/local%20dir/"><img src="my%20logo.svg">',
+            "local dir/my logo.svg": "",
+        }), [])
+
+    def test_local_base_href_changes_relative_asset_resolution(self) -> None:
+        healthy = {
+            "guide/index.html": (
+                '<base href="../assets/">'
+                '<img src="logo.svg">'
+                '<link rel="stylesheet" href="site.css">'
+            ),
+            "assets/logo.svg": "",
+            "assets/site.css": "",
+        }
+        self.assertEqual(self._problems(healthy), [])
+        wrong_root = {
+            "guide/index.html": '<base href="../assets/"><img src="logo.svg">',
+            "logo.svg": "",
+        }
+        problems = self._problems(wrong_root)
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn("missing local asset", problems[0])
+        wrong_directory = {
+            "guide/page.html": '<base href="assets/"><img src="logo.svg">',
+            "guide/logo.svg": "",
+        }
+        problems = self._problems(wrong_directory)
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn("missing local asset", problems[0])
+        mounted = {
+            "index.html": (
+                '<link rel="canonical" href="https://example.invalid/project/">'
+                '<base href="/project/assets/"><img src="logo.svg">'
+            ),
+            "assets/logo.svg": "",
+        }
+        self.assertEqual(self._problems(mounted), [])
+        escaped_base = {
+            "index.html": (
+                '<link rel="canonical" href="https://example.invalid/project/">'
+                '<base href="/outside/"><img src="logo.svg">'
+            ),
+            "assets/logo.svg": "",
+        }
+        problems = self._problems(escaped_base)
+        self.assertTrue(any("escapes the site mount" in problem for problem in problems), problems)
+        no_trailing_slash = {
+            "index.html": (
+                '<link rel="canonical" href="https://example.invalid/project/">'
+                '<base href="/project"><img src="assets/logo.svg">'
+            ),
+            "assets/logo.svg": "",
+        }
+        problems = self._problems(no_trailing_slash)
+        self.assertTrue(any("escapes the site" in problem for problem in problems), problems)
+        with_trailing_slash = {
+            "index.html": (
+                '<link rel="canonical" href="https://example.invalid/project/">'
+                '<base href="/project/"><img src="assets/logo.svg">'
+            ),
+            "assets/logo.svg": "",
+        }
+        self.assertEqual(self._problems(with_trailing_slash), [])
+
+    def test_dot_and_dotdot_document_bases_resolve_to_directories(self) -> None:
+        dot = {
+            "guide/index.html": '<base href="."><img src="logo.svg">',
+            "guide/logo.svg": "",
+        }
+        self.assertEqual(self._problems(dot), [])
+        dot_wrong = {
+            "guide/index.html": '<base href="."><img src="logo.svg">',
+            "logo.svg": "",
+        }
+        problems = self._problems(dot_wrong)
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn("missing local asset", problems[0])
+        dotdot = {
+            "guide/sub/page.html": '<base href=".."><img src="logo.svg">',
+            "guide/logo.svg": "",
+        }
+        self.assertEqual(self._problems(dotdot), [])
+        dotdot_wrong = {
+            "guide/sub/page.html": '<base href=".."><img src="logo.svg">',
+            "logo.svg": "",
+        }
+        problems = self._problems(dotdot_wrong)
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn("missing local asset", problems[0])
+        mounted_dot = {
+            "guide/index.html": (
+                '<link rel="canonical" href="https://example.invalid/project/guide/">'
+                '<base href="."><img src="logo.svg">'
+            ),
+            "guide/logo.svg": "",
+        }
+        self.assertEqual(self._problems(mounted_dot), [])
+
+    def test_srcset_data_uri_with_comma_and_descriptor_is_accepted(self) -> None:
+        problems = self._problems(
+            {
+                "index.html": (
+                    '<img src="assets/logo.svg" '
+                    'srcset="data:image/png;base64,AAAA 1x, assets/logo.svg 2x">'
+                ),
+                "assets/logo.svg": "",
+            }
+        )
+        self.assertEqual(problems, [])
+        missing = self._problems(
+            {
+                "index.html": (
+                    '<img srcset="data:image/png;base64,AAAA 1x, assets/missing.svg 2x">'
+                ),
+            }
+        )
+        self.assertEqual(len(missing), 1, missing)
+        self.assertIn("missing.svg", missing[0])
+
+    def test_symlinked_directory_index_target_is_recontained(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            outer = pathlib.Path(raw)
+            root = outer / "site"
+            outside = outer / "outside"
+            root.mkdir()
+            outside.mkdir()
+            (outside / "index.html").write_text("<p>outside</p>", encoding="utf-8")
+            (root / "index.html").write_text('<iframe src="guide/"></iframe>', encoding="utf-8")
+            (root / "guide").mkdir()
+            try:
+                os.symlink(outside / "index.html", root / "guide" / "index.html")
+            except (OSError, NotImplementedError) as error:
+                self.skipTest(f"symlink is unavailable: {error}")
+            problems = site_assets.problems_for(root)
+            self.assertTrue(any("escapes the site" in problem for problem in problems), problems)
+
+    def test_subdirectory_site_url_from_sitemap_and_canonical(self) -> None:
+        sitemap_files = {
+            "index.html": (
+                '<link rel="stylesheet" href="/project/assets/site.css">'
+                '<img src="/project/assets/logo.svg">'
+                '<img src="assets/logo.svg">'
+            ),
+            "guide/index.html": (
+                '<img src="../assets/logo.svg">'
+                '<img src="/project/assets/logo.svg">'
+                '<iframe src="/project/guide/"></iframe>'
+            ),
+            "404.html": (
+                '<link rel="stylesheet" href="/project/assets/site.css">'
+                '<img src="/project/assets/logo.svg">'
+            ),
+            "assets/site.css": ".x { background: url(/project/assets/bg.png); }\n",
+            "assets/logo.svg": "",
+            "assets/bg.png": "",
+            "sitemap.xml": (
+                '<?xml version="1.0" encoding="UTF-8"?>'
+                '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">'
+                "<url><loc>https://example.invalid/project/</loc></url>"
+                "<url><loc>https://example.invalid/project/guide/</loc></url>"
+                "</urlset>"
+            ),
+        }
+        self.assertEqual(self._problems(sitemap_files), [])
+        sitemap_files["index.html"] = '<img src="/assets/logo.svg">'
+        problems = self._problems(sitemap_files)
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn("escapes the site", problems[0])
+        sitemap_files["index.html"] = '<img src="/project/assets/missing.svg">'
+        problems = self._problems(sitemap_files)
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn("missing local asset", problems[0])
+        canonical_files = {
+            "guide/index.html": (
+                '<link rel="canonical" href="https://example.invalid/project/guide/">'
+                '<img src="/project/assets/logo.svg">'
+            ),
+            "assets/logo.svg": "",
+        }
+        self.assertEqual(self._problems(canonical_files), [])
+        root_canonical_files = {
+            "index.html": (
+                '<link rel="canonical" href="https://example.invalid/project/">'
+                '<img src="/project/assets/logo.svg">'
+            ),
+            "assets/logo.svg": "",
+        }
+        self.assertEqual(self._problems(root_canonical_files), [])
+
+    @unittest.skipUnless(
+        importlib.util.find_spec("mkdocs") is not None and importlib.util.find_spec("material") is not None,
+        "mkdocs with Material for MkDocs is not installed",
+    )
+    def test_actual_generated_mkdocs_site_with_negative_fixtures(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            workspace = pathlib.Path(raw)
+            docs = workspace / "docs"
+            (docs / "guide").mkdir(parents=True)
+            (docs / "assets").mkdir()
+            (docs / "stylesheets").mkdir()
+            (docs / "index.md").write_text("# Home\n\n![logo](assets/logo.svg)\n", encoding="utf-8")
+            (docs / "guide" / "index.md").write_text(
+                "# Guide\n\n![logo](/project/assets/logo.svg)\n", encoding="utf-8"
+            )
+            (docs / "assets" / "logo.svg").write_text(
+                '<svg xmlns="http://www.w3.org/2000/svg"></svg>\n', encoding="utf-8"
+            )
+            (docs / "assets" / "font.woff2").write_text("", encoding="utf-8")
+            (docs / "stylesheets" / "extra.css").write_text(
+                '@font-face { font-family: "Demo"; src: url("../assets/font.woff2"); }\n'
+                '.note::after { content: "url(https://docs.example/help)"; }\n',
+                encoding="utf-8",
+            )
+            config = workspace / "mkdocs.yml"
+            config.write_text(
+                "site_name: Demo\n"
+                "site_url: https://example.invalid/project/\n"
+                "use_directory_urls: true\n"
+                "strict: true\n"
+                "theme:\n"
+                "  name: material\n"
+                "  font: false\n"
+                "extra_css:\n"
+                "  - stylesheets/extra.css\n",
+                encoding="utf-8",
+            )
+            site = workspace / "site"
+            completed = subprocess.run(
+                [sys.executable, "-m", "mkdocs", "build", "--strict", "-f", str(config), "-d", str(site)],
+                cwd=workspace,
+                capture_output=True,
+                text=True,
+                timeout=120,
+                check=False,
+            )
+            self.assertEqual(completed.returncode, 0, completed.stderr)
+            self.assertTrue((site / "guide" / "index.html").is_file())
+            self.assertEqual(site_assets.problems_for(site), [])
+            guide_page = site / "guide" / "index.html"
+            guide_page.write_text(
+                guide_page.read_text(encoding="utf-8")
+                + '<input type=image src=https://cdn.example.com/button.png>'
+                + '<img src="missing-local.svg">'
+                + '<img src="../../outside.svg">',
+                encoding="utf-8",
+            )
+            extra_css = site / "stylesheets" / "extra.css"
+            extra_css.write_text(
+                extra_css.read_text(encoding="utf-8")
+                + '@import"https://cdn.example.com/theme.css";\n',
+                encoding="utf-8",
+            )
+            problems = site_assets.problems_for(site)
+            joined = "\n".join(problems)
+            self.assertIn("cdn.example.com/button.png", joined)
+            self.assertIn("cdn.example.com/theme.css", joined)
+            self.assertIn("missing-local.svg", joined)
+            self.assertIn("outside.svg", joined)
+            self.assertIn("escapes the site", joined)
+            self.assertNotIn("docs.example", joined)
 
     def test_main_and_self_test_exit_codes(self) -> None:
         with tempfile.TemporaryDirectory() as raw:
