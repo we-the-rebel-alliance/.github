@@ -813,17 +813,20 @@ def _compare_universal(base: UniversalMatrix, head: UniversalMatrix) -> list[dic
         feature.title: feature.id for feature in base.features if not feature.key
     }
     for fid in sorted(head_by_id):
+        if fid in base_by_id:
+            continue
         after = head_by_id[fid]
+        if after.key:
+            continue
         original = base_keyless_titles.get(after.title)
-        if original is not None and original != fid:
+        if original is not None:
             errors.append({
                 "code": "title_reused",
                 "feature_id": fid,
-                "feature_key": after.key or None,
+                "feature_key": None,
                 "message": (
-                    f"feature {after.key or '#' + str(fid)} (#{fid}) reuses the title "
-                    f"{after.title!r} of keyless base feature #{original}; "
-                    "renumbering is forbidden"
+                    f"keyless feature #{fid} reuses the title {after.title!r} "
+                    f"of keyless base feature #{original}; renumbering is forbidden"
                 ),
             })
 

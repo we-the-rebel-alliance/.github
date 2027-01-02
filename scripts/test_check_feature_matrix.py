@@ -688,6 +688,28 @@ class UniversalRatchetTests(unittest.TestCase):
         self.assertEqual(rc, 1, err)
         self.assertIn("title_changed", err)
 
+    def test_new_keyless_feature_may_share_a_keyed_title_and_stay_stable(self) -> None:
+        base = _matrix([
+            _feature(1, "F-1"),
+        ], next_id=2)
+        base["features"][0]["title"] = "Shared title"
+        head = _matrix([
+            _feature(1, "F-1"),
+            {
+                "id": 2,
+                "key": "",
+                "title": "Shared title",
+                "status": "Active",
+                "witnesses": [{"kind": "file", "path": "src/core.py"}],
+            },
+        ], next_id=3)
+        head["features"][0]["title"] = "Shared title"
+        rc, _, err = self._compare(base, head)
+        self.assertEqual(rc, 0, err)
+        rc, _, err = self._compare(head, head)
+        self.assertEqual(rc, 0, err)
+        self.assertNotIn("title_reused", err)
+
     def test_rejects_witness_loss_on_unchanged_deprecated_feature(self) -> None:
         base = _matrix([_feature(
             1,
