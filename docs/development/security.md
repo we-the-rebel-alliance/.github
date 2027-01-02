@@ -45,7 +45,7 @@ the shared release protocol and validate its closed inputs before use.
 | `scripts/check-site-assets.py` | External loaded scripts, stylesheets, images and fonts in a built site |
 | `scripts/repo-check` | Repository standard violations: README structure, managed header, AGENTS baseline, licence, CODEOWNERS, self-hosted fonts, action pins and brand neutrality |
 | `scripts/own-names` | Names of our own deployment in tracked files outside recorded exceptions |
-| `scripts/check-openapi-parity.py` | Removed, renamed or downgraded OpenAPI operations without an approved change |
+| `scripts/check-openapi-parity.py` | OpenAPI operation removals without a recorded approval in `parity/openapi-removals.tsv` |
 | `scripts/console-check` | Console bundle budget, brand neutrality, external CDN or font hosts and `tokens@1` contract violations |
 | `scripts/release_protocol.py` and `scripts/release_seal.py` | Unknown or failing release inputs, mismatched digests, duplicate JSON keys and stale or superseded evidence |
 | `scripts/verify-mirror` | Missing or mismatched release mirror files and digests |

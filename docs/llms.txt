@@ -48,23 +48,23 @@
 - [reusable-tear.yml](https://github.com/we-the-rebel-alliance/.github/blob/master/.github/workflows/reusable-tear.yml): Pull request Tear model-based verification gate.
 - [reusable-tear-nightly.yml](https://github.com/we-the-rebel-alliance/.github/blob/master/.github/workflows/reusable-tear-nightly.yml): Non-gating nightly Tear exploration with deduplicated issue filing.
 - [reusable-plugin-ci.yml](https://github.com/we-the-rebel-alliance/.github/blob/master/.github/workflows/reusable-plugin-ci.yml): Canonical plugin CI with lint, typecheck, dist diff, plugin-kit check, tests, docs, actionlint and optional install smoke.
-- [reusable-release.yml](https://github.com/we-the-rebel-alliance/.github/blob/master/.github/workflows/reusable-release.yml): Shared release publisher and closed release protocol.
+- [reusable-release.yml](https://github.com/we-the-rebel-alliance/.github/blob/master/.github/workflows/reusable-release.yml): Shared release protocol and validator with release publication disabled until the #31 to #34 gates are complete.
 - [reusable-plugin-release.yml](https://github.com/we-the-rebel-alliance/.github/blob/master/.github/workflows/reusable-plugin-release.yml): Pre-migration plugin release workflow.
 - [reusable-service-release.yml](https://github.com/we-the-rebel-alliance/.github/blob/master/.github/workflows/reusable-service-release.yml): Pre-migration service, platform and app release workflow.
 
 ## Checkers and scripts
 
 - [scripts/check.py](https://github.com/we-the-rebel-alliance/.github/blob/master/scripts/check.py): Validates forms, templates, security policy, workflows, documentation configuration, release contract files and profile.
-- [scripts/repo-check](https://github.com/we-the-rebel-alliance/.github/blob/master/scripts/repo-check): Organisation repository standards checker with `--local`, `--self`, `--report`, `--inventory` and `--fix`.
+- [scripts/repo-check](https://github.com/we-the-rebel-alliance/.github/blob/master/scripts/repo-check): Organisation repository standards checker with `--local` and `--fix`.
 - [scripts/check-site-assets.py](https://github.com/we-the-rebel-alliance/.github/blob/master/scripts/check-site-assets.py): Zero-dependency scanner for external loaded site assets.
 - [scripts/check-openapi-parity.py](https://github.com/we-the-rebel-alliance/.github/blob/master/scripts/check-openapi-parity.py): OpenAPI operation parity ratchet with canonical keys and local `$ref` resolution.
 - [scripts/console-check](https://github.com/we-the-rebel-alliance/.github/blob/master/scripts/console-check): Console conformance checker.
-- [scripts/console-contract/](https://github.com/we-the-rebel-alliance/.github/blob/master/scripts/console-contract/): Console schema and `tokens@1` stylesheet contract.
+- [scripts/console-contract/](https://github.com/we-the-rebel-alliance/.github/tree/master/scripts/console-contract): Console schema and `tokens@1` stylesheet contract.
 - [scripts/tear-runner](https://github.com/we-the-rebel-alliance/.github/blob/master/scripts/tear-runner): Tear verification runner.
 - [scripts/own-names](https://github.com/we-the-rebel-alliance/.github/blob/master/scripts/own-names): Names of our own deployment detector and recorded exception tool.
 - [scripts/release_protocol.py](https://github.com/we-the-rebel-alliance/.github/blob/master/scripts/release_protocol.py): Shared release protocol validator.
 - [scripts/release_seal.py](https://github.com/we-the-rebel-alliance/.github/blob/master/scripts/release_seal.py): Local beta candidate staging and sealing adapter.
-- [scripts/release-contract/](https://github.com/we-the-rebel-alliance/.github/blob/master/scripts/release-contract/): Closed release schemas and positive and negative vectors.
+- [scripts/release-contract/](https://github.com/we-the-rebel-alliance/.github/tree/master/scripts/release-contract): Closed release schemas and positive and negative vectors.
 - [scripts/verify-mirror](https://github.com/we-the-rebel-alliance/.github/blob/master/scripts/verify-mirror): Release mirror verifier.
 - [scripts/test_check.py](https://github.com/we-the-rebel-alliance/.github/blob/master/scripts/test_check.py): Unit tests for the repository check.
 - [scripts/test_repo_check.py](https://github.com/we-the-rebel-alliance/.github/blob/master/scripts/test_repo_check.py): Fixture tests for the repository standards checker.
