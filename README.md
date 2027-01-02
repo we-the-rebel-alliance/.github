@@ -45,7 +45,7 @@ in one of our repositories, and for the agents that work with them.
   type already set.
 - **Asks a pull request what it changes, why, what proves it and which task it closes.** So a task closes with its pull
   request, and a feature never does.
-- **Gives a repository its checks and its release.** Thirteen reusable `workflow_call` workflows cover the docs build (with OpenMono font proof), the Pages deploy, actionlint, repository standards checking, standalone OpenAPI operation parity (`scripts/check-openapi-parity.py`), brick console conformance (`scripts/console-check` plus `scripts/console-contract/`), Tear pull-request and nightly model verification (`scripts/tear-runner`), plugin CI, plugin release and service release. Each takes `boxd` or `boxd-public` as its runner, pins every action by commit, and leaves the repository's own CI a few lines.
+- **Gives a repository its checks and its release.** Thirteen reusable `workflow_call` workflows cover the docs build (with OpenMono font proof), the Pages deploy, actionlint, repository standards checking, standalone OpenAPI operation parity (`scripts/check-openapi-parity.py`), historical Feature Matrix guarding (`scripts/check-feature-matrix.py`), brick console conformance (`scripts/console-check` plus `scripts/console-contract/`), Tear pull-request and nightly model verification (`scripts/tear-runner`), plugin CI, plugin release and service release. Each takes `boxd` or `boxd-public` as its runner, pins every action by commit, and leaves the repository's own CI a few lines.
 - **Says how to report a vulnerability privately.** [SECURITY.md](SECURITY.md) is the policy for every repository
   without one of its own.
 - **Shows the organisation on GitHub.** [profile/README.md](profile/README.md) points at the principles and the map.
@@ -61,8 +61,9 @@ in one of our repositories, and for the agents that work with them.
   decisions.
 - **Publishes:** no release and no package. GitHub serves these files as the defaults for every repository of the
   organisation that has none of its own, and the thirteen reusable workflows, `scripts/repo-check`, `scripts/console-check`,
-  `scripts/check-site-assets.py`, `scripts/check-llms.py`, `scripts/check-openapi-parity.py`, `scripts/tear-runner` and
-  `scripts/console-contract/` are called across the organisation.
+  `scripts/check-site-assets.py`, `scripts/check-llms.py`, `scripts/check-openapi-parity.py`,
+  `scripts/check-feature-matrix.py`, `scripts/tear-runner` and `scripts/console-contract/` are called across the
+  organisation.
 - **Consumes:** nothing. Its check reads the files here, with Python and PyYAML, pinned in
   [requirements.txt](requirements.txt). The reusable workflows use the actions they pin by commit and the
   organisation's runners, named by the caller.

@@ -134,12 +134,28 @@ default: `check_site_assets` builds the site and runs `scripts/check-site-assets
 assets and local loaded asset URLs that are missing, escape the site directory or resolve outside its subdirectory
 mount point; `check_llms` builds the site and runs `scripts/check-llms.py`, which requires a non-empty `llms.txt` and
 resolves every local Markdown link against the published site, including files, directory indexes, relative and
-root-relative paths, queries, percent encoding, HTML anchors and site containment; and `check_openapi_parity` runs
-`scripts/check-openapi-parity.py --check` against the spec path in `openapi_spec`. External links in `llms.txt` are
-permitted and never fetched. For the known legacy pin `1d5cdcc4ce63e6419b3a53ed2f0ce13aa1f173d1`, which predates
-`scripts/check-llms.py`, `check_llms` falls back to the old non-empty `llms.txt` test and emits an explicit workflow
-warning; any other pin runs `scripts/check-llms.py` and fails closed if it is missing. The original
-`reusable-repository-check.yml` is unchanged, so every existing caller keeps its current behaviour.
+root-relative paths, queries, percent encoding, HTML anchors and site containment; `check_openapi_parity` runs
+`scripts/check-openapi-parity.py --check` against the spec path in `openapi_spec`; and `check_matrix` validates the
+Feature Matrix at the safe relative path in `matrix_path` (default `features.json`) with the standalone
+`scripts/check-feature-matrix.py` and compares it with the matrix at the pull request base. External links in
+`llms.txt` are permitted and never fetched. For the known legacy pin
+`1d5cdcc4ce63e6419b3a53ed2f0ce13aa1f173d1`, which predates `scripts/check-llms.py`, `check_llms` falls back to the old
+non-empty `llms.txt` test and emits an explicit workflow warning; any other pin runs `scripts/check-llms.py` and fails
+closed if it is missing. The original `reusable-repository-check.yml` is unchanged, so every existing caller keeps its
+current behaviour.
+
+`check_matrix` is false by default and leaves every existing input default unchanged. It accepts the current
+`universal-audit.features/v1` and `artifacts.feature-matrix/v1` schemas, verifies live source witnesses, and fails
+closed on malformed input, unsafe or symlinked paths, paths under the reserved `.git`, `.org-github` or `.matrix-base`
+tooling and baseline directories, duplicate keys or IDs, removed features, reused or renumbered keys, keyless titles
+and document titles, `next_id` regression, new IDs below the base watermark, illegal lifecycle transitions, invalid
+lifecycle downgrades, `Deprecated` removal skips, `Removed` resurrection, mode loss on live or unchanged `Deprecated`
+rows, and witness or test-witness loss.
+It uses only the Python standard library and reads caller files as data, without importing or executing repository
+code. On a pull request or merge group the workflow resolves the base commit from the event, checks it out with
+`actions/checkout` into `.matrix-base`, and passes that directory as `--base-root`; it never takes a base ref from a
+caller input. A push compares with the previous commit when one exists, and a first push or other event validates the
+current matrix only. The checker runs with `python3 -I -B` from the pinned `.org-github` checkout.
 
 ## `reusable-openapi-parity.yml`
 
