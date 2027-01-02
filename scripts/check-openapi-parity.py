@@ -5,10 +5,19 @@ Compares one or more OpenAPI JSON or YAML files against the latest matching rele
 `--base REF`). If an HTTP method and path disappears, CI fails until a row in
 `parity/openapi-removals.tsv` records what was removed, why, who approved it and when.
 
-Operations are identified by canonical `METHOD /path` pairs, so a document that omits
-`operationId` is still checked. Local Path Item `$ref` aliases, such as
-`#/paths/~1router~1v1~1models` or `#/components/pathItems/Model`, resolve inside the same
-document so every published path is counted.
+Operations are identified by canonical `METHOD /path` pairs per surface (spec file), so a
+document that omits `operationId` is still checked, and removing an operation from one of
+several specs is never hidden by the same path surviving in another spec. Local Path Item
+`$ref` aliases, such as `#/paths/~1router~1v1~1models` or `#/components/pathItems/Model`,
+resolve inside the same document so every published path is counted.
+
+Parsing fails closed: malformed JSON or YAML, a missing or non-mapping top-level document or
+`paths` section, malformed JSON Pointers and unsupported YAML constructs raise `ValueError`
+instead of being treated as an empty API.
+
+YAML is parsed with PyYAML when available. The standard-library fallback parses simple block
+and flow mappings, JSON-in-YAML, and quoted scalars, and raises `ValueError` on constructs it
+does not support rather than silently counting zero operations.
 
 Zero third-party dependencies (Python 3 standard library only).
 """
@@ -19,8 +28,14 @@ import argparse
 import json
 import re
 import subprocess
+from collections.abc import Mapping
 from pathlib import Path
 from urllib.parse import unquote
+
+try:
+    import yaml as _yaml
+except Exception:  # pragma: no cover - exercised by tests that disable PyYAML
+    _yaml = None
 
 DEFAULT_REMOVALS = Path("parity") / "openapi-removals.tsv"
 METHODS = {"get", "post", "put", "patch", "delete", "head", "options", "trace"}
@@ -51,21 +66,201 @@ def _split_mapping_line(line: str) -> tuple[str, str] | None:
         elif ch in ("'", '"'):
             quote = ch
         elif ch == ":" and (idx + 1 == len(line) or line[idx + 1].isspace()):
-            key = line[:idx].strip().strip("'\"")
+            key_text = line[:idx].strip()
             rest = line[idx + 1 :].strip()
-            return key, rest
+            return _parse_yaml_key(key_text), rest
     return None
 
 
-def _unquote(value: str) -> str:
-    value = value.strip()
-    if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
-        return value[1:-1]
+def _parse_yaml_key(text: str) -> str:
+    text = text.strip()
+    if len(text) >= 2 and text[0] == text[-1] and text[0] in ("'", '"'):
+        return _parse_yaml_scalar(text)
+    return text
+
+
+def _parse_yaml_scalar(text: str) -> str:
+    value = text.strip()
+    if not value:
+        return ""
+    if len(value) >= 2 and value[0] == "'" and value[-1] == "'":
+        return value[1:-1].replace("''", "'")
+    if value.startswith('"'):
+        try:
+            parsed = json.loads(value)
+        except json.JSONDecodeError as error:
+            raise ValueError(f"unterminated or invalid double-quoted YAML scalar {value!r}") from error
+        if not isinstance(parsed, str):
+            raise ValueError(f"expected a string YAML scalar, got {value!r}")
+        return parsed
+    if value[0] in "[{&*!|>@`%":
+        raise ValueError(f"unsupported YAML construct {value!r}")
+    if value in ("~", "null", "Null", "NULL"):
+        return ""
     return value
 
 
+def _split_top_level(text: str, separator: str) -> list[str]:
+    parts: list[str] = []
+    current: list[str] = []
+    depth = 0
+    quote: str | None = None
+    index = 0
+    while index < len(text):
+        ch = text[index]
+        if quote:
+            current.append(ch)
+            if quote == '"' and ch == "\\" and index + 1 < len(text):
+                index += 1
+                current.append(text[index])
+            elif ch == quote:
+                quote = None
+        elif ch in ("'", '"'):
+            quote = ch
+            current.append(ch)
+        elif ch in "{[":
+            depth += 1
+            current.append(ch)
+        elif ch in "}]":
+            depth -= 1
+            current.append(ch)
+        elif ch == separator and depth == 0:
+            parts.append("".join(current))
+            current = []
+        else:
+            current.append(ch)
+        index += 1
+    if quote:
+        raise ValueError(f"unterminated quote in YAML flow collection {text!r}")
+    if depth != 0:
+        raise ValueError(f"unbalanced brackets in YAML flow collection {text!r}")
+    parts.append("".join(current))
+    return parts
+
+
+def _split_flow_pair(item: str) -> tuple[str, str]:
+    quote: str | None = None
+    depth = 0
+    index = 0
+    while index < len(item):
+        ch = item[index]
+        if quote:
+            if quote == '"' and ch == "\\" and index + 1 < len(item):
+                index += 2
+                continue
+            if ch == quote:
+                quote = None
+        elif ch in ("'", '"'):
+            quote = ch
+        elif ch in "{[":
+            depth += 1
+        elif ch in "}]":
+            depth -= 1
+        elif ch == ":" and depth == 0:
+            return item[:index].strip(), item[index + 1 :].strip()
+        index += 1
+    raise ValueError(f"unsupported YAML flow mapping item {item!r}")
+
+
+def _parse_flow_mapping(text: str) -> dict[str, object]:
+    value = text.strip()
+    if not (value.startswith("{") and value.endswith("}")):
+        raise ValueError(f"unsupported YAML flow value {value!r}")
+    inner = value[1:-1].strip()
+    result: dict[str, object] = {}
+    if not inner:
+        return result
+    for item in _split_top_level(inner, ","):
+        if not item.strip():
+            continue
+        key_text, value_text = _split_flow_pair(item)
+        key = _parse_yaml_key(key_text)
+        stripped = value_text.strip()
+        if stripped.startswith("{"):
+            result[key] = _parse_flow_mapping(stripped)
+        elif stripped.startswith("["):
+            raise ValueError(f"unsupported YAML flow sequence {stripped!r}")
+        else:
+            result[key] = _parse_yaml_scalar(stripped)
+    return result
+
+
+def _yaml_document_lines(raw: str) -> list[tuple[int, str]]:
+    lines: list[tuple[int, str]] = []
+    for raw_line in raw.splitlines():
+        line = _strip_yaml_comment(raw_line).rstrip()
+        if not line.strip():
+            continue
+        stripped = line.strip()
+        if stripped in ("---", "..."):
+            continue
+        if line[: len(line) - len(line.lstrip())].count("\t"):
+            raise ValueError("tab indentation in YAML is not supported")
+        indent = len(line) - len(line.lstrip())
+        lines.append((indent, stripped))
+    return lines
+
+
+def _parse_yaml_block(
+    lines: list[tuple[int, str]], index: int, indent: int
+) -> tuple[dict[str, object], int]:
+    result: dict[str, object] = {}
+    while index < len(lines):
+        line_indent, text = lines[index]
+        if line_indent < indent:
+            break
+        if line_indent > indent:
+            raise ValueError(f"unexpected indentation in YAML near {text!r}")
+        if text.startswith("- ") or text == "-":
+            raise ValueError("YAML block sequences are not supported by the fallback parser")
+        parsed = _split_mapping_line(text)
+        if not parsed:
+            raise ValueError(f"unsupported YAML line {text!r}")
+        key, rest = parsed
+        index += 1
+        if rest == "":
+            if index < len(lines) and lines[index][0] > indent:
+                child_indent = lines[index][0]
+                child, index = _parse_yaml_block(lines, index, child_indent)
+                result[key] = child
+            else:
+                result[key] = None
+        else:
+            if rest.startswith("{"):
+                result[key] = _parse_flow_mapping(rest)
+            elif rest.startswith("["):
+                raise ValueError(f"unsupported YAML flow sequence {rest!r}")
+            else:
+                result[key] = _parse_yaml_scalar(rest)
+            if index < len(lines) and lines[index][0] > indent:
+                raise ValueError(f"unsupported nested block after scalar {text!r}")
+    return result, index
+
+
+def _yaml_fallback_document(raw: str) -> object:
+    stripped = raw.strip()
+    if not stripped:
+        raise ValueError("empty YAML document")
+    if stripped.startswith("{") or stripped.startswith("["):
+        try:
+            return json.loads(stripped)
+        except json.JSONDecodeError:
+            if stripped.startswith("{") and stripped.endswith("}"):
+                return _parse_flow_mapping(stripped)
+            raise ValueError(f"invalid JSON/YAML flow document: {stripped[:80]!r}") from None
+    lines = _yaml_document_lines(raw)
+    if not lines:
+        raise ValueError("empty YAML document")
+    if lines[0][0] != 0:
+        raise ValueError("top-level YAML document must start at column zero")
+    if lines[0][1].startswith("- ") or lines[0][1] == "-":
+        raise ValueError("YAML block sequences are not supported by the fallback parser")
+    document, _ = _parse_yaml_block(lines, 0, 0)
+    return document
+
+
 def _decode_pointer_token(token: str) -> str:
-    return unquote(unquote(token)).replace("~1", "/").replace("~0", "~")
+    return unquote(token).replace("~1", "/").replace("~0", "~")
 
 
 def _decode_pointer(ref: str) -> list[str]:
@@ -76,179 +271,88 @@ def _decode_pointer(ref: str) -> list[str]:
     return [_decode_pointer_token(part) for part in ref[2:].split("/")]
 
 
-def _json_pointer(document: object, ref: str, spec_path: str) -> object:
+def _resolve_path_item(document: Mapping[str, object], ref: str, spec_path: str) -> object:
     if not ref.startswith("#"):
         raise ValueError(f"{spec_path}: external Path Item $ref {ref!r} is not supported")
-    node: object = document
-    for token in _decode_pointer(ref):
-        if isinstance(node, dict):
-            if token not in node:
-                raise ValueError(f"{spec_path}: Path Item $ref {ref!r} resolves to nothing")
-            node = node[token]
-        elif isinstance(node, list):
-            try:
-                node = node[int(token)]
-            except (ValueError, IndexError) as error:
-                raise ValueError(f"{spec_path}: Path Item $ref {ref!r} resolves to nothing") from error
-        else:
+    if ref == "#":
+        raise ValueError(f"{spec_path}: malformed Path Item $ref {ref!r}")
+    try:
+        tokens = _decode_pointer(ref)
+    except ValueError as error:
+        raise ValueError(f"{spec_path}: malformed Path Item $ref {ref!r}: {error}") from error
+    if len(tokens) == 2 and tokens[0] == "paths":
+        paths = document.get("paths")
+        if not isinstance(paths, dict) or tokens[1] not in paths:
             raise ValueError(f"{spec_path}: Path Item $ref {ref!r} resolves to nothing")
-    return node
+        return paths[tokens[1]]
+    if len(tokens) == 3 and tokens[0] == "components" and tokens[1] == "pathItems":
+        components = document.get("components")
+        path_items = components.get("pathItems") if isinstance(components, dict) else None
+        if not isinstance(path_items, dict) or tokens[2] not in path_items:
+            raise ValueError(f"{spec_path}: Path Item $ref {ref!r} resolves to nothing")
+        return path_items[tokens[2]]
+    raise ValueError(
+        f"{spec_path}: unsupported or malformed Path Item $ref {ref!r}; "
+        "expected #/paths/<key> or #/components/pathItems/<key>"
+    )
 
 
-def _json_path_item_methods(
-    document: object, item: object, ref_seen: frozenset[str], spec_path: str
+def _path_item_methods(
+    document: Mapping[str, object],
+    item: object,
+    ref_seen: frozenset[str],
+    spec_path: str,
 ) -> set[str]:
     methods: set[str] = set()
     if not isinstance(item, dict):
         raise ValueError(f"{spec_path}: a Path Item is not a mapping")
     for key in item:
-        if key.lower() in METHODS:
+        if isinstance(key, str) and key.lower() in METHODS:
             methods.add(key.upper())
     ref = item.get("$ref")
     if isinstance(ref, str):
         if ref in ref_seen:
             raise ValueError(f"{spec_path}: cyclic Path Item $ref {ref!r}")
-        target = _json_pointer(document, ref, spec_path)
-        methods |= _json_path_item_methods(document, target, ref_seen | {ref}, spec_path)
+        target = _resolve_path_item(document, ref, spec_path)
+        methods |= _path_item_methods(document, target, ref_seen | {ref}, spec_path)
     return methods
 
 
-def _parse_json_operations(raw: str, spec_path: str) -> set[str]:
-    document = json.loads(raw)
-    paths = document.get("paths") if isinstance(document, dict) else None
-    if not isinstance(paths, dict):
-        return set()
+def _document_operations(document: object, spec_path: str) -> set[str]:
+    if not isinstance(document, dict):
+        raise ValueError(f"{spec_path}: OpenAPI document is not a mapping")
+    if "paths" not in document or not isinstance(document["paths"], dict):
+        raise ValueError(f"{spec_path}: OpenAPI document has no `paths` mapping")
+    paths = document["paths"]
     operations: set[str] = set()
     for path, item in paths.items():
-        for method in _json_path_item_methods(document, item, frozenset(), spec_path):
+        if not isinstance(path, str):
+            raise ValueError(f"{spec_path}: a paths key is not a string")
+        for method in _path_item_methods(document, item, frozenset(), spec_path):
             operations.add(f"{method} {path}")
     return operations
 
 
-def _yaml_document_lines(raw: str) -> list[tuple[int, str]]:
-    lines: list[tuple[int, str]] = []
-    for raw_line in raw.splitlines():
-        line = _strip_yaml_comment(raw_line).rstrip()
-        if not line.strip():
-            continue
-        indent = len(line) - len(line.lstrip())
-        lines.append((indent, line.strip()))
-    return lines
-
-
-def _yaml_child_block(lines: list[tuple[int, str]], start: int, parent_indent: int) -> list[tuple[int, str]]:
-    block: list[tuple[int, str]] = []
-    for indent, text in lines[start + 1 :]:
-        if indent <= parent_indent:
-            break
-        block.append((indent, text))
-    return block
-
-
-def _yaml_section_block(lines: list[tuple[int, str]], section: str) -> list[tuple[int, str]]:
-    for index, (indent, text) in enumerate(lines):
-        if indent != 0:
-            continue
-        parsed = _split_mapping_line(text)
-        if parsed and parsed[0] == section and parsed[1] in ("", "{}"):
-            return _yaml_child_block(lines, index, indent)
-    return []
-
-
-def _parse_yaml_entry(child_lines: list[tuple[int, str]]) -> dict[str, object]:
-    methods: set[str] = set()
-    ref: str | None = None
-    if not child_lines:
-        return {"methods": methods, "ref": ref}
-    child_indent = min(indent for indent, _ in child_lines)
-    for indent, text in child_lines:
-        if indent != child_indent or text.startswith("- "):
-            continue
-        parsed = _split_mapping_line(text)
-        if not parsed:
-            continue
-        key, rest = parsed
-        lowered = key.lower()
-        if lowered in METHODS:
-            if rest == "" or rest.replace(" ", "") == "{}":
-                methods.add(lowered.upper())
-        elif key == "$ref" and rest:
-            ref = _unquote(rest)
-    return {"methods": methods, "ref": ref}
-
-
-def _parse_yaml_entries(block: list[tuple[int, str]], key_filter) -> dict[str, dict[str, object]]:
-    entries: dict[str, dict[str, object]] = {}
-    if not block:
-        return entries
-    entry_indent = min(indent for indent, _ in block)
-    current: str | None = None
-    child_lines: dict[str, list[tuple[int, str]]] = {}
-    for indent, text in block:
-        if indent == entry_indent:
-            parsed = _split_mapping_line(text)
-            if parsed and key_filter(parsed[0]):
-                current = parsed[0]
-                child_lines[current] = []
-            else:
-                current = None
-        elif current is not None and indent > entry_indent:
-            child_lines[current].append((indent, text))
-    for key, lines in child_lines.items():
-        entries[key] = _parse_yaml_entry(lines)
-    return entries
+def _parse_json_operations(raw: str, spec_path: str) -> set[str]:
+    try:
+        document = json.loads(raw)
+    except json.JSONDecodeError as error:
+        raise ValueError(f"{spec_path}: invalid JSON: {error}") from error
+    return _document_operations(document, spec_path)
 
 
 def _parse_yaml_operations(raw: str, spec_path: str) -> set[str]:
-    lines = _yaml_document_lines(raw)
-    paths = _parse_yaml_entries(_yaml_section_block(lines, "paths"), lambda key: key.startswith("/"))
-
-    components = _yaml_section_block(lines, "components")
-    path_items: dict[str, dict[str, object]] = {}
-    if components:
-        component_indent = min(indent for indent, _ in components)
-        path_items_block: list[tuple[int, str]] = []
-        for index, (indent, text) in enumerate(components):
-            if indent != component_indent:
-                continue
-            parsed = _split_mapping_line(text)
-            if parsed and parsed[0] == "pathItems" and parsed[1] in ("", "{}"):
-                path_items_block = _yaml_child_block(components, index, indent)
-                break
-        path_items = _parse_yaml_entries(path_items_block, lambda key: bool(key))
-
-    resolved: dict[str, set[str]] = {}
-
-    def resolve(key: str, entry: dict[str, object], seen: frozenset[str]) -> set[str]:
-        if key in resolved:
-            return resolved[key]
-        methods = set(entry["methods"])  # type: ignore[arg-type]
-        ref = entry.get("ref")
-        if isinstance(ref, str) and ref:
-            if ref in seen:
-                raise ValueError(f"{spec_path}: cyclic Path Item $ref {ref!r}")
-            if ref.startswith("#/paths/"):
-                target_key = _decode_pointer_token(ref[len("#/paths/") :])
-                if target_key not in paths:
-                    raise ValueError(f"{spec_path}: Path Item $ref {ref!r} resolves to nothing")
-                methods |= resolve(target_key, paths[target_key], seen | {ref})
-            elif ref.startswith("#/components/pathItems/"):
-                name = _decode_pointer_token(ref[len("#/components/pathItems/") :])
-                if name not in path_items:
-                    raise ValueError(f"{spec_path}: Path Item $ref {ref!r} resolves to nothing")
-                methods |= resolve(name, path_items[name], seen | {ref})
-            elif ref.startswith("#/"):
-                raise ValueError(f"{spec_path}: unsupported local Path Item $ref {ref!r}")
-            else:
-                raise ValueError(f"{spec_path}: external Path Item $ref {ref!r} is not supported")
-        resolved[key] = methods
-        return methods
-
-    operations: set[str] = set()
-    for path, entry in paths.items():
-        for method in resolve(path, entry, frozenset()):
-            operations.add(f"{method} {path}")
-    return operations
+    if _yaml is not None:
+        try:
+            document = _yaml.safe_load(raw)
+        except Exception as error:
+            raise ValueError(f"{spec_path}: invalid YAML: {error}") from error
+    else:
+        try:
+            document = _yaml_fallback_document(raw)
+        except ValueError as error:
+            raise ValueError(f"{spec_path}: invalid or unsupported YAML: {error}") from error
+    return _document_operations(document, spec_path)
 
 
 def parse_operations(raw: str, spec_path: str) -> set[str]:
@@ -318,8 +422,8 @@ def latest_tag(root: Path, spec_paths: list[str], pattern: str = "v*") -> str | 
     return None
 
 
-def read_git_ops(root: Path, ref: str, spec_paths: list[str]) -> set[str]:
-    ops: set[str] = set()
+def read_git_ops(root: Path, ref: str, spec_paths: list[str]) -> dict[str, set[str]]:
+    surfaces: dict[str, set[str]] = {}
     for spec in spec_paths:
         proc = subprocess.run(
             ["git", "-C", str(root), "show", f"{ref}:{spec}"],
@@ -329,27 +433,50 @@ def read_git_ops(root: Path, ref: str, spec_paths: list[str]) -> set[str]:
         if proc.returncode != 0:
             detail = proc.stderr.strip() or f"cannot read {spec} at {ref}"
             raise SystemExit(f"Git lookup failed for {ref}: {detail}")
-        ops.update(parse_operations(proc.stdout, spec))
-    return ops
+        surfaces[spec] = parse_operations(proc.stdout, spec)
+    return surfaces
 
 
-def read_worktree_ops(root: Path, spec_paths: list[str]) -> set[str]:
-    ops: set[str] = set()
+def read_worktree_ops(root: Path, spec_paths: list[str]) -> dict[str, set[str]]:
+    surfaces: dict[str, set[str]] = {}
     for spec in spec_paths:
-        ops.update(parse_operations((root / spec).read_text(encoding="utf-8"), spec))
-    return ops
+        surfaces[spec] = parse_operations((root / spec).read_text(encoding="utf-8"), spec)
+    return surfaces
+
+
+def _as_surfaces(ops: set[str] | Mapping[str, set[str]]) -> dict[str, set[str]]:
+    if isinstance(ops, Mapping):
+        return {str(spec): set(values) for spec, values in ops.items()}
+    return {"": set(ops)}
 
 
 def diff_ops(
-    old_ops: set[str], new_ops: set[str], allowed: set[tuple[str, str]] | None = None
+    old_ops: set[str] | Mapping[str, set[str]],
+    new_ops: set[str] | Mapping[str, set[str]],
+    allowed: set[tuple[str, str]] | None = None,
 ) -> tuple[list[str], list[str], list[str]]:
     allowed = allowed or set()
-    added = [f"openapi:{op}" for op in sorted(new_ops - old_ops)]
-    missing: list[str] = []
-    approved: list[str] = []
-    for op in sorted(old_ops - new_ops):
-        (approved if ("openapi", op) in allowed else missing).append(f"openapi:{op}")
-    return added, missing, approved
+    old_surfaces = _as_surfaces(old_ops)
+    new_surfaces = _as_surfaces(new_ops)
+    specs = sorted(set(old_surfaces) | set(new_surfaces))
+    include_spec = len(specs) > 1
+    added: set[str] = set()
+    missing: set[str] = set()
+    approved: set[str] = set()
+    for spec in specs:
+        old = old_surfaces.get(spec, set())
+        new = new_surfaces.get(spec, set())
+        for op in new - old:
+            name = f"{spec}:{op}" if include_spec else op
+            added.add(f"openapi:{name}")
+        for op in old - new:
+            name = f"{spec}:{op}" if include_spec else op
+            entry = f"openapi:{name}"
+            if ("openapi", name) in allowed:
+                approved.add(entry)
+            else:
+                missing.add(entry)
+    return sorted(added), sorted(missing), sorted(approved)
 
 
 def format_one_line(added: list[str], missing: list[str], approved: list[str]) -> str:
@@ -358,6 +485,12 @@ def format_one_line(added: list[str], missing: list[str], approved: list[str]) -
         f"added ({len(added)}): {', '.join(added) if added else 'none'}; "
         f"missing ({len(missing)}): {', '.join(missing) if missing else 'none'}{extra}"
     )
+
+
+def _operation_count(ops: set[str] | Mapping[str, set[str]]) -> int:
+    if isinstance(ops, Mapping):
+        return sum(len(values) for values in ops.values())
+    return len(ops)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -399,7 +532,10 @@ def main(argv: list[str] | None = None) -> int:
             f"OpenAPI parity ratchet failed against {tag}. Missing operations require an approved row in parity/openapi-removals.tsv:\n"
             + "\n".join(f"  - {item}" for item in missing)
         )
-    print(f"openapi parity ok vs {tag}: operations={len(new_ops)}; added={len(added)}; approved removals={len(approved)}")
+    print(
+        f"openapi parity ok vs {tag}: operations={_operation_count(new_ops)}; "
+        f"added={len(added)}; approved removals={len(approved)}"
+    )
     return 0
 
 

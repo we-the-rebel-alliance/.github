@@ -108,6 +108,93 @@ class ParseOperationsTests(unittest.TestCase):
         self.assertNotIn("POST /Ignored", operations)
         self.assertEqual(len(operations), 8)
 
+    def test_yaml_inline_flow_mappings_and_json_in_yaml(self) -> None:
+        raw_yaml = (
+            "openapi: 3.1.0\n"
+            "paths:\n"
+            "  /a:\n"
+            "    get: {summary: ok}\n"
+            '  /b: {$ref: "#/paths/~1a"}\n'
+            "  /c:\n"
+            "    post: {summary: create, responses: {200: {description: ok}}}\n"
+        )
+        self.assertEqual(
+            parity.parse_operations(raw_yaml, "api.yaml"),
+            {"GET /a", "GET /b", "POST /c"},
+        )
+        raw_json = '{"openapi":"3.1.0","paths":{"/j":{"get":{"summary":"ok"}}}}'
+        self.assertEqual(parity.parse_operations(raw_json, "api.yaml"), {"GET /j"})
+
+    def test_yaml_fallback_parses_simple_flow_mappings_and_fails_closed(self) -> None:
+        raw_yaml = (
+            "openapi: 3.1.0\n"
+            "paths:\n"
+            "  /a:\n"
+            "    get: {summary: ok}\n"
+            '  /b: {$ref: "#/paths/~1a"}\n'
+            "  '/quoted/path':\n"
+            "    delete: {}\n"
+        )
+        with mock.patch.object(parity, "_yaml", None):
+            self.assertEqual(
+                parity.parse_operations(raw_yaml, "api.yaml"),
+                {"GET /a", "GET /b", "DELETE /quoted/path"},
+            )
+            for bad in (
+                "paths: []\n",
+                "paths:\n  - /a\n",
+                "path: &anchor\n  /a: {}\n",
+                "openapi: 3.1.0\n",
+                "paths:\n  /a: [unclosed\n",
+            ):
+                with self.subTest(bad=bad):
+                    with self.assertRaises(ValueError):
+                        parity.parse_operations(bad, "api.yaml")
+
+    def test_pointer_percent_decoding_happens_once(self) -> None:
+        raw = (
+            '{"paths":{'
+            '"/a%2Fb":{"get":{}},'
+            '"/alias":{"$ref":"#/paths/~1a%252Fb"}'
+            '}}'
+        )
+        operations = parity.parse_operations(raw, "openapi.json")
+        self.assertEqual(operations, {"GET /a%2Fb", "GET /alias"})
+
+    def test_pointer_segment_counts_are_validated(self) -> None:
+        for ref in (
+            "#/paths/~1a/extra",
+            "#/components/pathItems/Shared/extra",
+            "#/components/schemas/Foo",
+            "#",
+        ):
+            with self.subTest(ref=ref):
+                raw = (
+                    '{"paths":{"/a":{"$ref":"' + ref + '"}},'
+                    '"components":{"pathItems":{"Shared":{"put":{}}},"schemas":{"Foo":{"get":{}}}}}'
+                )
+                with self.assertRaises(ValueError):
+                    parity.parse_operations(raw, "openapi.json")
+
+    def test_missing_or_malformed_documents_fail_closed(self) -> None:
+        for spec_path, raw in (
+            ("openapi.json", "{"),
+            ("openapi.json", "{}"),
+            ("openapi.json", '{"paths":[]}'),
+            ("openapi.json", "[]"),
+            ("openapi.json", '{"paths":null}'),
+            ("api.yaml", ""),
+            ("api.yaml", "- a\n- b\n"),
+            ("api.yaml", "paths: []\n"),
+            ("api.yaml", "openapi: 3.1.0\n"),
+            ("api.yaml", "paths:\n  /a: [unclosed\n"),
+            ("api.yaml", "paths:\n  /a:\n    get:\n      broken: [1, 2\n"),
+            ("api.yaml", "paths: not-a-mapping\n"),
+        ):
+            with self.subTest(spec_path=spec_path, raw=raw):
+                with self.assertRaises(ValueError):
+                    parity.parse_operations(raw, spec_path)
+
     def test_broken_or_cyclic_or_external_refs_fail_closed(self) -> None:
         with self.assertRaises(ValueError):
             parity.parse_operations(
@@ -185,6 +272,24 @@ class RemovalsAndDiffTests(unittest.TestCase):
             "added (0): none; missing (1): openapi:POST /b; approved removals: 1",
         )
 
+    def test_multiple_surfaces_compare_independently(self) -> None:
+        old = {
+            "a.json": {"GET /shared", "GET /a"},
+            "b.json": {"GET /shared"},
+        }
+        new = {
+            "a.json": {"GET /a"},
+            "b.json": {"GET /shared"},
+        }
+        added, missing, approved = parity.diff_ops(old, new)
+        self.assertEqual(added, [])
+        self.assertEqual(missing, ["openapi:a.json:GET /shared"])
+        self.assertEqual(approved, [])
+        self.assertEqual(
+            parity.diff_ops(old, new, {("openapi", "a.json:GET /shared")}),
+            ([], [], ["openapi:a.json:GET /shared"]),
+        )
+
     def test_latest_tag_orders_final_above_prerelease(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp)
@@ -229,6 +334,50 @@ class CliTests(unittest.TestCase):
             parity.main(["--spec", "openapi.json", "--base", "HEAD", "--diff", "old"])
         with self.assertRaises(SystemExit):
             parity.read_git_ops(Path.cwd(), "nonexistent-ref-parity-check", ["openapi.json"])
+
+    def test_cli_diff_reports_removal_on_one_surface_when_other_keeps_path(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            env = {
+                **os.environ,
+                "GIT_AUTHOR_NAME": "Test",
+                "GIT_AUTHOR_EMAIL": "test@example.com",
+                "GIT_COMMITTER_NAME": "Test",
+                "GIT_COMMITTER_EMAIL": "test@example.com",
+            }
+            subprocess.check_call(["git", "init", "-q", str(repo)])
+            old_text = '{"paths":{"/shared":{"get":{}},"/a":{"get":{}}}}'
+            new_text = '{"paths":{"/a":{"get":{}}}}'
+            (repo / "a.json").write_text(old_text, encoding="utf-8")
+            (repo / "b.json").write_text('{"paths":{"/shared":{"get":{}}}}', encoding="utf-8")
+            subprocess.check_call(["git", "-C", str(repo), "add", "."])
+            subprocess.check_call(["git", "-C", str(repo), "commit", "-qm", "old"], env=env)
+            subprocess.check_call(["git", "-C", str(repo), "tag", "v1"])
+            (repo / "a.json").write_text(new_text, encoding="utf-8")
+            subprocess.check_call(["git", "-C", str(repo), "add", "."])
+            subprocess.check_call(["git", "-C", str(repo), "commit", "-qm", "new"], env=env)
+            buf = io.StringIO()
+            with (
+                mock.patch.object(parity, "load_removals", return_value=set()),
+                contextlib.redirect_stdout(buf),
+            ):
+                rc = parity.main(
+                    [
+                        "--root",
+                        str(repo),
+                        "--spec",
+                        "a.json",
+                        "--spec",
+                        "b.json",
+                        "--diff",
+                        "v1",
+                        "HEAD",
+                        "--strict",
+                    ]
+                )
+            self.assertEqual(rc, 1)
+            self.assertIn("a.json:GET /shared", buf.getvalue())
+            self.assertNotIn("b.json:GET /shared", buf.getvalue())
 
     def test_cli_check_reports_parity_and_fails_on_missing_operation(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

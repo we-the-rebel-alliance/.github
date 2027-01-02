@@ -38,9 +38,10 @@ jobs:
 The calling job is `docs`; the caller's plain `ci` job adds it to its `needs`.
 
 With `check_site_assets: true` the workflow also runs `scripts/check-site-assets.py` against the built site and fails
-on any external script, stylesheet, image or font that a page loads. `scripts_ref` selects the `.github` commit whose
-scripts it fetches. Both inputs are optional, the check is false by default, and existing callers keep their current
-behaviour unchanged.
+on any external script, stylesheet, image or font that a page loads. `check_site_assets` is false by default, so
+existing callers keep their current behaviour unchanged. `scripts_ref` defaults to empty; when `check_site_assets` is
+true it must name a full 40-character lowercase hex commit SHA of `.github`, and the workflow fails closed if it is
+empty or not a SHA.
 
 ## `reusable-docs-publish.yml`
 
@@ -109,9 +110,11 @@ images, run `scripts/own-names --built PATH...` before publishing. Its exception
 
 ## `reusable-repository-check-v2.yml`
 
-The versioned successor to `reusable-repository-check.yml`. It runs the same `scripts/repo-check --local` checks and
-accepts `scripts_ref`, which is passed to the `.org-github` checkout so the checker scripts come from an explicit
-commit rather than always from `master`. Pin the workflow and `scripts_ref` to the same reviewed commit.
+The versioned successor to `reusable-repository-check.yml`. It runs the same `scripts/repo-check --local` checks.
+`scripts_ref` is required and must be a full 40-character lowercase hex commit SHA, which is passed to the
+`.org-github` checkout so the checker scripts always come from an explicit reviewed commit and never from moving
+`master`. The workflow validates the SHA and fails closed before fetching when it is missing or malformed. Pin the
+workflow and `scripts_ref` to the same reviewed commit.
 
 ```yaml
 jobs:

@@ -23,10 +23,9 @@ on:
         required: true
         type: string
       scripts_ref:
-        description: Commit of we-the-rebel-alliance/.github whose scripts the check runs (defaults to `master`).
-        required: false
+        description: Full 40-character lowercase commit SHA of we-the-rebel-alliance/.github whose scripts the check runs.
+        required: true
         type: string
-        default: master
       kind:
         description: Repository kind (`platform`, `app`, `service`, `plugin`, `contract`, `deployment`, `tool`, `docs`).
         required: false
@@ -77,6 +76,15 @@ jobs:
         with:
           fetch-depth: ${{ inputs.check_openapi_parity && '0' || '1' }}
           persist-credentials: false
+      - name: Validate scripts_ref pin
+        env:
+          SCRIPTS_REF: ${{ inputs.scripts_ref }}
+        run: |
+          set -euo pipefail
+          if ! printf '%s\n' "$SCRIPTS_REF" | grep -Eq '^[0-9a-f]{40}$'; then
+            echo "scripts_ref must be a full 40-character lowercase hex commit SHA" >&2
+            exit 1
+          fi
       - name: Fetch organisation checker
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -119,7 +127,10 @@ jobs:
         if: inputs.check_llms
         run: |
           set -euo pipefail
-          test -s "$RUNNER_TEMP/site/llms.txt" || { echo "the built site has no llms.txt" >&2; exit 1; }
+          if ! { test -f "$RUNNER_TEMP/site/llms.txt" && test -s "$RUNNER_TEMP/site/llms.txt"; }; then
+            echo "the built site has no llms.txt" >&2
+            exit 1
+          fi
       - name: OpenAPI operation parity against the latest release
         if: inputs.check_openapi_parity
         env:

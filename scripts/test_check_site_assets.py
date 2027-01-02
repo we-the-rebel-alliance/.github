@@ -125,6 +125,97 @@ class SiteAssetScannerTests(unittest.TestCase):
         self.assertFalse(site_assets.is_external("data:font/woff2;base64,AAAA"))
         self.assertFalse(site_assets.is_external("#anchor"))
 
+    def test_quoted_greater_than_before_src_is_not_a_bypass(self) -> None:
+        for markup in (
+            '<script data-tpl="a -> b" src="https://cdn.example.com/x.js"></script>',
+            "<link data-tpl='a > b' rel=stylesheet href='https://cdn.example.com/x.css'>",
+            '<img alt="a -> b" src="https://cdn.example.com/x.png">',
+        ):
+            with self.subTest(markup=markup):
+                problems = self._problems({"index.html": markup})
+                self.assertEqual(len(problems), 1, problems)
+                self.assertIn("cdn.example.com", problems[0])
+
+    def test_html_entity_encoded_url_is_decoded(self) -> None:
+        for markup in (
+            '<script src="https:&#47;&#47;cdn.example.com/ent.js"></script>',
+            '<script src="https:&#x2f;&#x2f;cdn.example.com/ent.js"></script>',
+            '<img src="https:&#47;&#47;cdn.example.com/ent.png" alt="">',
+        ):
+            with self.subTest(markup=markup):
+                problems = self._problems({"index.html": markup})
+                self.assertEqual(len(problems), 1, problems)
+                self.assertIn("cdn.example.com", problems[0])
+
+    def test_comment_opener_inside_script_string_does_not_hide_later_tag(self) -> None:
+        markup = (
+            '<script>var marker = "<!--";</script>'
+            '<script src="https://cdn.example.com/after.js"></script>'
+        )
+        problems = self._problems({"index.html": markup})
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn("cdn.example.com", problems[0])
+        healthy = '<script>var marker = "<!--";</script><p>ok</p>'
+        self.assertEqual(self._problems({"index.html": healthy}), [])
+
+    def test_srcset_on_img_and_source_is_reported(self) -> None:
+        cases = (
+            '<img src="assets/ok.png" srcset="assets/ok.png 1x, https://cdn.example.com/2x.png 2x">',
+            '<img srcset="https://cdn.example.com/one.png 1x, assets/two.png 2x" src="assets/ok.png">',
+            '<picture><source srcset="https://cdn.example.com/hero.webp 1x"></picture>',
+        )
+        for markup in cases:
+            with self.subTest(markup=markup):
+                problems = self._problems({"index.html": markup})
+                self.assertEqual(len(problems), 1, problems)
+                self.assertIn("cdn.example.com", problems[0])
+
+    def test_inline_style_attributes_are_scanned(self) -> None:
+        for markup in (
+            '<div style="background-image: url(https://cdn.example.com/bg.png)"></div>',
+            "<div style=\"background: url('//cdn.example.com/bg.png')\"></div>",
+            '<p style="background: image-set(url(https://cdn.example.com/a.png) 1x)">x</p>',
+        ):
+            with self.subTest(markup=markup):
+                problems = self._problems({"index.html": markup})
+                self.assertEqual(len(problems), 1, problems)
+                self.assertIn("cdn.example.com", problems[0])
+
+    def test_other_loaded_asset_surfaces_are_scanned(self) -> None:
+        cases = (
+            ('<iframe src="https://cdn.example.com/frame.html"></iframe>', "iframe"),
+            ('<video src="https://cdn.example.com/clip.mp4"></video>', "video src"),
+            ('<video poster="https://cdn.example.com/poster.png"></video>', "video poster"),
+            ('<audio src="https://cdn.example.com/sound.mp3"></audio>', "audio"),
+            ('<embed src="https://cdn.example.com/plugin.swf">', "embed"),
+            ('<object data="https://cdn.example.com/object.svg"></object>', "object data"),
+            ('<source src="https://cdn.example.com/clip.webm">', "source src"),
+            ('<track src="https://cdn.example.com/captions.vtt">', "track"),
+            ('<img src="https://cdn.example.com/logo.png">', "img"),
+        )
+        for markup, label in cases:
+            with self.subTest(label=label):
+                problems = self._problems({"index.html": markup})
+                self.assertEqual(len(problems), 1, problems)
+                self.assertIn("cdn.example.com", problems[0])
+
+    def test_css_image_set_and_style_block_are_scanned(self) -> None:
+        cases = (
+            (
+                "stylesheets/extra.css",
+                ".hero { background-image: image-set(url(https://cdn.example.com/a.png) 1x, \"https://cdn.example.com/b.png\" 2x); }\n",
+            ),
+            (
+                "index.html",
+                '<style>.hero { background: url("https://cdn.example.com/style.png"); }</style>',
+            ),
+            ("index.html", "<style>@import 'https://cdn.example.com/style.css';</style>"),
+        )
+        for relative, text in cases:
+            with self.subTest(relative=relative, text=text[:40]):
+                problems = self._problems({relative: text})
+                self.assertIn("cdn.example.com", "\n".join(problems))
+
     def test_main_and_self_test_exit_codes(self) -> None:
         with tempfile.TemporaryDirectory() as raw:
             root = pathlib.Path(raw)
