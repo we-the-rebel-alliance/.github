@@ -260,7 +260,16 @@ def _yaml_fallback_document(raw: str) -> object:
 
 
 def _decode_pointer_token(token: str) -> str:
-    return unquote(token).replace("~1", "/").replace("~0", "~")
+    decoded = unquote(token)
+    index = 0
+    while index < len(decoded):
+        if decoded[index] == "~":
+            if index + 1 >= len(decoded) or decoded[index + 1] not in ("0", "1"):
+                raise ValueError(f"invalid JSON Pointer escape in token {token!r}")
+            index += 2
+            continue
+        index += 1
+    return decoded.replace("~1", "/").replace("~0", "~")
 
 
 def _decode_pointer(ref: str) -> list[str]:
@@ -306,8 +315,10 @@ def _path_item_methods(
     methods: set[str] = set()
     if not isinstance(item, dict):
         raise ValueError(f"{spec_path}: a Path Item is not a mapping")
-    for key in item:
+    for key, value in item.items():
         if isinstance(key, str) and key.lower() in METHODS:
+            if not isinstance(value, Mapping):
+                raise ValueError(f"{spec_path}: operation {key!r} on a Path Item is not a mapping")
             methods.add(key.upper())
     ref = item.get("$ref")
     if isinstance(ref, str):

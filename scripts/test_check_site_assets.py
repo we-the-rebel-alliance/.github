@@ -216,6 +216,36 @@ class SiteAssetScannerTests(unittest.TestCase):
                 problems = self._problems({relative: text})
                 self.assertIn("cdn.example.com", "\n".join(problems))
 
+    def test_image_set_balanced_scan_reports_nested_and_bare_string_urls(self) -> None:
+        cases = (
+            'image-set(url(assets/a.png) 1x, "https://cdn.example.com/b.png" 2x)',
+            'image-set("assets/a.avif" type("image/avif"), "https://cdn.example.com/b.png" type("image/png"))',
+        )
+        for declaration in cases:
+            with self.subTest(declaration=declaration):
+                problems = self._problems(
+                    {
+                        "index.html": '<link rel="stylesheet" href="stylesheets/extra.css">',
+                        "stylesheets/extra.css": f".hero {{ background-image: {declaration}; }}\n",
+                    }
+                )
+                self.assertEqual(len(problems), 1, problems)
+                self.assertIn("b.png", problems[0])
+
+    def test_link_imagesrcset_and_external_base_are_reported(self) -> None:
+        cases = (
+            (
+                '<link rel="preload" as="image" imagesrcset="https://cdn.example.com/hero.png 2x">',
+                "hero.png",
+            ),
+            ('<base href="https://cdn.example.com/">', "cdn.example.com"),
+        )
+        for markup, expected in cases:
+            with self.subTest(markup=markup):
+                problems = self._problems({"index.html": markup})
+                self.assertEqual(len(problems), 1, problems)
+                self.assertIn(expected, problems[0])
+
     def test_main_and_self_test_exit_codes(self) -> None:
         with tempfile.TemporaryDirectory() as raw:
             root = pathlib.Path(raw)

@@ -31,8 +31,7 @@ CSS_IMPORT = re.compile(
     re.I,
 )
 CSS_URL = re.compile(r"""url\(\s*(?:"([^"]*)"|'([^']*)'|([^)"'\s]+))\s*\)""", re.I)
-CSS_IMAGE_SET = re.compile(r"image-set\(([^)]*)\)", re.I | re.S)
-CSS_STRING = re.compile(r"""["']([^"']*)["']""")
+CSS_IMAGE_SET = re.compile(r"(?:-webkit-)?image-set\s*\(", re.I)
 
 LOADED_LINK_RELS = {
     "stylesheet",
@@ -60,6 +59,55 @@ def is_external(target: str) -> bool:
     return bool(EXTERNAL.match(target.strip()))
 
 
+def _balanced_css_body(text: str, open_paren: int) -> str:
+    """Return the text inside the parenthesis at ``open_paren``, respecting quotes and nesting."""
+    depth = 0
+    quote: str | None = None
+    index = open_paren
+    while index < len(text):
+        ch = text[index]
+        if quote:
+            if ch == "\\" and index + 1 < len(text):
+                index += 2
+                continue
+            if ch == quote:
+                quote = None
+        elif ch in ("'", '"'):
+            quote = ch
+        elif ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth == 0:
+                return text[open_paren + 1 : index]
+        index += 1
+    return text[open_paren + 1 :]
+
+
+def _quoted_css_strings(text: str) -> list[str]:
+    strings: list[str] = []
+    index = 0
+    while index < len(text):
+        ch = text[index]
+        if ch in ("'", '"'):
+            quote = ch
+            index += 1
+            chars: list[str] = []
+            while index < len(text):
+                current = text[index]
+                if current == "\\" and index + 1 < len(text):
+                    chars.append(text[index + 1])
+                    index += 2
+                    continue
+                if current == quote:
+                    break
+                chars.append(current)
+                index += 1
+            strings.append("".join(chars))
+        index += 1
+    return strings
+
+
 def _css_targets(text: str) -> list[str]:
     targets: list[str] = []
     clean = CSS_COMMENT.sub(" ", text)
@@ -68,11 +116,11 @@ def _css_targets(text: str) -> list[str]:
     for match in CSS_URL.finditer(clean):
         targets.append(_value(match))
     for match in CSS_IMAGE_SET.finditer(clean):
-        body = match.group(1)
+        body = _balanced_css_body(clean, match.end() - 1)
         for url_match in CSS_URL.finditer(body):
             targets.append(_value(url_match))
-        for string_match in CSS_STRING.finditer(body):
-            targets.append(string_match.group(1))
+        for string in _quoted_css_strings(body):
+            targets.append(string)
     return targets
 
 
@@ -151,10 +199,15 @@ class _AssetHTMLParser(HTMLParser):
                 self._srcset(srcset, "loads an image from")
             elif tag == "source":
                 self._srcset(srcset, "loads media from")
+        if tag == "base":
+            for href in attributes.get("href", []):
+                self._asset(href, "sets the document base URL to")
         if tag == "link":
             if _link_loads(attributes):
                 for href in attributes.get("href", []):
                     self._asset(href, "loads a stylesheet or link from")
+            for srcset in attributes.get("imagesrcset", []):
+                self._srcset(srcset, "loads an image from")
         if tag == "video":
             for poster in attributes.get("poster", []):
                 self._asset(poster, "loads an image from")

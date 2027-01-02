@@ -81,7 +81,7 @@ jobs:
           SCRIPTS_REF: ${{ inputs.scripts_ref }}
         run: |
           set -euo pipefail
-          if ! printf '%s\n' "$SCRIPTS_REF" | grep -Eq '^[0-9a-f]{40}$'; then
+          if [[ "$SCRIPTS_REF" == *$'\n'* ]] || [[ ! "$SCRIPTS_REF" =~ ^[0-9a-f]{40}$ ]]; then
             echo "scripts_ref must be a full 40-character lowercase hex commit SHA" >&2
             exit 1
           fi

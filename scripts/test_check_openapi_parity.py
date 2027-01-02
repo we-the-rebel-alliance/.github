@@ -195,6 +195,37 @@ class ParseOperationsTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     parity.parse_operations(raw, spec_path)
 
+    def test_non_mapping_operation_values_fail_closed(self) -> None:
+        for value in ("null", "[]", "false", '"str"'):
+            raw = '{"paths":{"/a":{"get":' + value + "}}}"
+            with self.subTest(format="json", value=value):
+                with self.assertRaises(ValueError):
+                    parity.parse_operations(raw, "openapi.json")
+            raw_yaml = f"paths:\n  /a:\n    get: {value}\n"
+            with self.subTest(format="yaml", value=value):
+                with self.assertRaises(ValueError):
+                    parity.parse_operations(raw_yaml, "api.yaml")
+            with (
+                self.subTest(format="yaml-fallback", value=value),
+                mock.patch.object(parity, "_yaml", None),
+            ):
+                with self.assertRaises(ValueError):
+                    parity.parse_operations(raw_yaml, "api.yaml")
+
+    def test_invalid_json_pointer_escapes_fail_closed(self) -> None:
+        for ref in ("#/paths/~1a~2b", "#/paths/~1a~", "#/paths/~2", "#/paths/~1a~x~1b", "#/paths/%7E1a%7E"):
+            with self.subTest(ref=ref):
+                with self.assertRaises(ValueError) as raised:
+                    parity.parse_operations(
+                        '{"paths":{"/a":{"$ref":"' + ref + '"}}}',
+                        "openapi.json",
+                    )
+                self.assertIn("escape", str(raised.exception))
+        self.assertEqual(
+            parity._decode_pointer("#/paths/~1a~0b~1c"),
+            ["paths", "/a~b/c"],
+        )
+
     def test_broken_or_cyclic_or_external_refs_fail_closed(self) -> None:
         with self.assertRaises(ValueError):
             parity.parse_operations(
