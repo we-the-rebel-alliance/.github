@@ -19,7 +19,7 @@ the local checks fit together. The contract is [the contract](../reference/contr
 | `.github/CODEOWNERS` | The reviewer of every file: the `maintainers` team |
 | `.github/actions/` | Composite actions, including the release mirror and setup-sccache |
 | `scripts/check.py` | The local check of forms, templates, policy, workflows, docs and the profile |
-| `scripts/repo-check` | The organisation repository standards checker, including `--local`, `--self` and `--fix` |
+| `scripts/repo-check` | The organisation repository standards checker, including `--local` and `--fix` |
 | `scripts/check-site-assets.py` | The zero-dependency scanner that rejects external loaded assets in a built site |
 | `scripts/check-openapi-parity.py` | The OpenAPI operation parity ratchet with canonical `METHOD /path` keys and local `$ref` resolution |
 | `scripts/console-check` and `scripts/console-contract/` | Brick console conformance checker and `tokens@1` contract |
