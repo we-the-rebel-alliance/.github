@@ -271,8 +271,6 @@ class _Site:
 
     def resolve_base_href(self, rel: pathlib.Path, href: str) -> tuple[str | None, str | None]:
         raw = href.strip()
-        if not raw:
-            return rel.as_posix(), None
         if is_external(raw):
             return None, f"sets the document base URL to {raw}"
         scheme_match = SCHEME.match(raw)
@@ -280,43 +278,24 @@ class _Site:
             return None, f"sets the document base URL to {raw} (not a local URL)"
         try:
             path_part = urllib.parse.urlsplit(raw).path
-        except ValueError:
-            return None, f"sets the document base URL to {raw} (malformed local URL)"
-        if not path_part:
-            return rel.as_posix(), None
-        try:
             path_part = urllib.parse.unquote(path_part).replace("\\", "/")
         except ValueError:
             return None, f"sets the document base URL to {raw} (malformed local URL)"
-        if path_part.startswith("/"):
-            if self.base:
-                prefix = "/" + self.base
-                if path_part == prefix or path_part == prefix + "/":
-                    path_part = ""
-                elif path_part.startswith(prefix + "/"):
-                    path_part = path_part[len(prefix) + 1 :]
-                else:
-                    return None, f"sets the document base URL to {raw} (local document base escapes the site mount)"
-            else:
-                path_part = path_part[1:]
-            stack: list[str] = []
+        prefix = "/" + self.base if self.base else ""
+        document_path = f"{prefix}/{rel.as_posix()}"
+        if path_part:
+            try:
+                joined = urllib.parse.urljoin("https://site.invalid" + document_path, path_part)
+                resolved_path = urllib.parse.urlsplit(joined).path
+            except ValueError:
+                return None, f"sets the document base URL to {raw} (malformed local URL)"
+            if not resolved_path.startswith("/"):
+                return None, f"sets the document base URL to {raw} (malformed local URL)"
         else:
-            before = rel.parent if rel.parent != pathlib.Path(".") else pathlib.Path()
-            stack = list(before.parts)
-        trailing_slash = path_part.endswith("/")
-        for segment in path_part.split("/"):
-            if segment in ("", "."):
-                continue
-            if segment == "..":
-                if not stack:
-                    return None, f"sets the document base URL to {raw} (local document base escapes the site)"
-                stack.pop()
-                continue
-            stack.append(segment)
-        base_path = "/".join(stack)
-        if stack and trailing_slash:
-            base_path += "/"
-        return base_path, None
+            resolved_path = document_path
+        if self.base and resolved_path != prefix and not resolved_path.startswith(prefix + "/"):
+            return None, f"sets the document base URL to {raw} (local document base escapes the site mount)"
+        return resolved_path, None
 
     def asset_problems(
         self,
@@ -344,25 +323,40 @@ class _Site:
             path_part = urllib.parse.unquote(path_part).replace("\\", "/")
         except ValueError:
             return [f"{rel}: {message} {raw} (malformed local asset URL)"]
-        if base_url_path is not None and not path_part.startswith("/"):
-            stack = [segment for segment in base_url_path.split("/") if segment not in ("", ".")]
-            if base_url_path and not base_url_path.endswith("/") and stack:
-                stack = stack[:-1]
-        else:
-            before = rel.parent if rel.parent != pathlib.Path(".") else pathlib.Path()
-            stack = list(before.parts)
-        if path_part.startswith("/"):
+        if base_url_path is not None:
+            try:
+                joined = urllib.parse.urljoin("https://site.invalid" + base_url_path, path_part)
+                resolved_path = urllib.parse.urlsplit(joined).path
+            except ValueError:
+                return [f"{rel}: {message} {raw} (malformed local asset URL)"]
             if self.base:
                 prefix = "/" + self.base
-                if path_part == prefix or path_part == prefix + "/":
+                if resolved_path == prefix:
                     path_part = ""
-                elif path_part.startswith(prefix + "/"):
-                    path_part = path_part[len(prefix) + 1 :]
+                elif resolved_path.startswith(prefix + "/"):
+                    path_part = resolved_path[len(prefix) + 1 :]
                 else:
                     return [f"{rel}: {message} {raw} (local asset escapes the site)"]
             else:
-                path_part = path_part[1:]
+                if not resolved_path.startswith("/"):
+                    return [f"{rel}: {message} {raw} (local asset escapes the site)"]
+                path_part = resolved_path[1:]
             stack = []
+        else:
+            before = rel.parent if rel.parent != pathlib.Path(".") else pathlib.Path()
+            stack = list(before.parts)
+            if path_part.startswith("/"):
+                if self.base:
+                    prefix = "/" + self.base
+                    if path_part == prefix or path_part == prefix + "/":
+                        path_part = ""
+                    elif path_part.startswith(prefix + "/"):
+                        path_part = path_part[len(prefix) + 1 :]
+                    else:
+                        return [f"{rel}: {message} {raw} (local asset escapes the site)"]
+                else:
+                    path_part = path_part[1:]
+                stack = []
         trailing_slash = path_part.endswith("/")
         for segment in path_part.split("/"):
             if segment in ("", "."):

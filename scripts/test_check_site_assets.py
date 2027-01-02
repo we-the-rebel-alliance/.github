@@ -447,6 +447,57 @@ class SiteAssetScannerTests(unittest.TestCase):
         }
         problems = self._problems(escaped_base)
         self.assertTrue(any("escapes the site mount" in problem for problem in problems), problems)
+        no_trailing_slash = {
+            "index.html": (
+                '<link rel="canonical" href="https://example.invalid/project/">'
+                '<base href="/project"><img src="assets/logo.svg">'
+            ),
+            "assets/logo.svg": "",
+        }
+        problems = self._problems(no_trailing_slash)
+        self.assertTrue(any("escapes the site" in problem for problem in problems), problems)
+        with_trailing_slash = {
+            "index.html": (
+                '<link rel="canonical" href="https://example.invalid/project/">'
+                '<base href="/project/"><img src="assets/logo.svg">'
+            ),
+            "assets/logo.svg": "",
+        }
+        self.assertEqual(self._problems(with_trailing_slash), [])
+
+    def test_dot_and_dotdot_document_bases_resolve_to_directories(self) -> None:
+        dot = {
+            "guide/index.html": '<base href="."><img src="logo.svg">',
+            "guide/logo.svg": "",
+        }
+        self.assertEqual(self._problems(dot), [])
+        dot_wrong = {
+            "guide/index.html": '<base href="."><img src="logo.svg">',
+            "logo.svg": "",
+        }
+        problems = self._problems(dot_wrong)
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn("missing local asset", problems[0])
+        dotdot = {
+            "guide/sub/page.html": '<base href=".."><img src="logo.svg">',
+            "guide/logo.svg": "",
+        }
+        self.assertEqual(self._problems(dotdot), [])
+        dotdot_wrong = {
+            "guide/sub/page.html": '<base href=".."><img src="logo.svg">',
+            "logo.svg": "",
+        }
+        problems = self._problems(dotdot_wrong)
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn("missing local asset", problems[0])
+        mounted_dot = {
+            "guide/index.html": (
+                '<link rel="canonical" href="https://example.invalid/project/guide/">'
+                '<base href="."><img src="logo.svg">'
+            ),
+            "guide/logo.svg": "",
+        }
+        self.assertEqual(self._problems(mounted_dot), [])
 
     def test_srcset_data_uri_with_comma_and_descriptor_is_accepted(self) -> None:
         problems = self._problems(
