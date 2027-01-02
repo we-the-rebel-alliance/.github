@@ -3,8 +3,9 @@ name: reusable repository check v2
 # Versioned successor to `reusable-repository-check.yml`. It runs the organisation's local repository
 # standards checker (`scripts/repo-check --local`) over the calling repository and pins the checker
 # checkout to `scripts_ref` instead of always fetching `master`. Optional checks add built-site asset
-# verification, strong `llms.txt` link verification and OpenAPI operation parity. Every optional check
-# defaults to false, so a caller turns on only what its repository is ready for.
+# verification, strong `llms.txt` link verification, OpenAPI operation parity and historical Feature Matrix
+# continuity against the pull request base. Every optional check defaults to false, so a caller turns on only
+# what its repository is ready for.
 #
 # Call from `ci.yml`, pinning the workflow and the checker scripts to the same reviewed commit:
 #
@@ -56,6 +57,16 @@ on:
         required: false
         type: string
         default: ""
+      check_matrix:
+        description: Validate the Feature Matrix and refuse deletions, key reuse, invalid lifecycle downgrades and witness loss against the pull request base.
+        required: false
+        type: boolean
+        default: false
+      matrix_path:
+        description: Safe relative path to the Feature Matrix, used when `check_matrix` is true.
+        required: false
+        type: string
+        default: "features.json"
 
 # The `boxd` and `boxd-public` runners intercept TLS, and Node trusts only its bundled roots, so every
 # Node action fails with a chain error. Ubuntu's CA bundle carries the intercepting CA. Only an Ubuntu
@@ -153,3 +164,63 @@ jobs:
             exit 1
           fi
           python3 .org-github/scripts/check-openapi-parity.py --root . --check --spec "$OPENAPI_SPEC"
+      - name: Resolve Feature Matrix base
+        if: inputs.check_matrix
+        id: matrix_base
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          MERGE_GROUP_BASE_SHA: ${{ github.event.merge_group.base_sha }}
+          PUSH_BEFORE_SHA: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          case "$EVENT_NAME" in
+            pull_request)
+              base_sha="$PR_BASE_SHA"
+              ;;
+            merge_group)
+              base_sha="$MERGE_GROUP_BASE_SHA"
+              ;;
+            push)
+              base_sha="$PUSH_BEFORE_SHA"
+              if [ "$base_sha" = "0000000000000000000000000000000000000000" ]; then
+                base_sha=""
+              fi
+              ;;
+            *)
+              base_sha=""
+              ;;
+          esac
+          if [ "$EVENT_NAME" = "pull_request" ] || [ "$EVENT_NAME" = "merge_group" ]; then
+            if [ -z "$base_sha" ]; then
+              echo "::error::the ${EVENT_NAME} base commit SHA is missing" >&2
+              exit 1
+            fi
+          fi
+          if [ -n "$base_sha" ]; then
+            if [[ "$base_sha" == *$'\n'* ]] || [[ "$base_sha" == *$'\r'* ]] || [[ ! "$base_sha" =~ ^[0-9a-f]{40}$ ]]; then
+              echo "the Feature Matrix base commit SHA must be 40 lowercase hex characters" >&2
+              exit 1
+            fi
+          fi
+          printf 'sha=%s\n' "$base_sha" >> "$GITHUB_OUTPUT"
+      - name: Check out Feature Matrix base
+        if: inputs.check_matrix && steps.matrix_base.outputs.sha != ''
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ steps.matrix_base.outputs.sha }}
+          path: .matrix-base
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Feature Matrix continuity
+        if: inputs.check_matrix
+        env:
+          MATRIX_PATH: ${{ inputs.matrix_path }}
+          BASE_SHA: ${{ steps.matrix_base.outputs.sha }}
+        run: |
+          set -euo pipefail
+          args=(--root . "--matrix=$MATRIX_PATH")
+          if [ -n "$BASE_SHA" ]; then
+            args+=(--base-root .matrix-base)
+          fi
+          python3 -I -B .org-github/scripts/check-feature-matrix.py "${args[@]}"

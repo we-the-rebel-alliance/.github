@@ -50,6 +50,21 @@ each path as a separate quoted `--spec` argument. `base` and `tag_pattern` must 
 `scripts/check-openapi-parity.py` comes from the pinned `.org-github` commit and fails closed on missing baselines,
 unknown refs, malformed documents, unresolved or external Path Item references and unapproved operation removals.
 
+## Feature Matrix inputs
+
+`check_matrix` in `reusable-repository-check-v2.yml` treats `matrix_path` as untrusted data. The workflow passes it
+through the environment as a single quoted argument, never interpolates it into a shell script, and the standalone
+`scripts/check-feature-matrix.py` accepts only a safe relative path inside the repository root without `.` or `..`
+segments, control characters, backslashes, leading hyphens or symlink components. The checker reads JSON and witness
+files as data with `python3 -I -B`, uses only the standard library and never imports or executes repository code. The
+historical base is bound from the event, not from a caller input: a pull request uses `github.event.pull_request.base.sha`,
+a merge group uses `github.event.merge_group.base_sha` and a push uses `github.event.before` when it is not all zeros.
+The workflow validates the base as 40 lowercase hex characters, checks that commit out with `actions/checkout` into
+`.matrix-base` with `persist-credentials: false`, and passes that directory as `--base-root`. The guard fails closed
+on missing or malformed base data, duplicate JSON keys, unknown fields, removed features, key reuse, `next_id`
+regression, new IDs below the base watermark, illegal lifecycle transitions, lifecycle downgrades, `Removed`
+resurrection, mode loss and witness or test-witness loss.
+
 ## Checkers that enforce the boundary
 
 | Check | What it rejects |
@@ -60,6 +75,7 @@ unknown refs, malformed documents, unresolved or external Path Item references a
 | `scripts/repo-check` | Repository standard violations: README structure, managed header, AGENTS baseline, licence, CODEOWNERS, self-hosted fonts, action pins and brand neutrality |
 | `scripts/own-names` | Names of our own deployment in tracked files outside recorded exceptions |
 | `scripts/check-openapi-parity.py` | OpenAPI operation removals without a recorded approval in `parity/openapi-removals.tsv`, including removals on one named surface that survive on another |
+| `scripts/check-feature-matrix.py` | Malformed or unsafe Feature Matrix input, duplicate keys or IDs, removed features, key reuse, lifecycle downgrades or illegal transitions, mode loss and broken or lost witnesses against the base checkout |
 | `scripts/console-check` | Console bundle budget, brand neutrality, external CDN or font hosts and `tokens@1` contract violations |
 | `scripts/release_protocol.py` and `scripts/release_seal.py` | Unknown or failing release inputs, mismatched digests, duplicate JSON keys and stale or superseded evidence |
 | `scripts/verify-mirror` | Missing or mismatched release mirror files and digests |
@@ -80,7 +96,8 @@ vendored. The `docs` job verifies the self-hosted font files and rejects externa
 `scripts/check-site-assets.py` scanner verifies that every loaded asset resolves inside the built site and that local
 asset URLs stay contained, while `scripts/check-llms.py` verifies that the published `llms.txt` is non-empty and its
 local Markdown links resolve. Both checks are opt-in through `reusable-repository-check-v2.yml` and can be run locally
-with Python.
+with Python. The same workflow carries the opt-in `check_matrix` guard, which validates a repository Feature Matrix and
+with a base checkout rejects removals, key reuse, invalid lifecycle downgrades and witness loss.
 
 ## Local security checks
 
@@ -90,4 +107,5 @@ python3 scripts/check.py
 actionlint -config-file .github/actionlint.yaml
 python3 scripts/check-llms.py <site-dir>
 python3 scripts/check-site-assets.py <site-dir>
+python3 scripts/check-feature-matrix.py --root . --matrix features.json
 ```

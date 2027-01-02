@@ -24,9 +24,10 @@ and where this file is silent, [principles](https://github.com/we-the-rebel-alli
 | `scripts/check-site-assets.py` | Zero-dependency scanner that rejects external loaded scripts, stylesheets, images and fonts and missing, escaping or out-of-mount local asset URLs in a built site |
 | `scripts/check-llms.py` | Zero-dependency scanner that requires a non-empty built `llms.txt` and resolves its local Markdown links, directory indexes, queries and anchors |
 | `scripts/check-openapi-parity.py` | OpenAPI operation parity ratchet with canonical `METHOD /path` keys, per-surface comparison and local Path Item `$ref` resolution |
+| `scripts/check-feature-matrix.py` | Standalone repository-agnostic Feature Matrix guard for current schemas, live witnesses and historical continuity against a base checkout |
 | `.github/workflows/reusable-openapi-parity.yml` | Standalone named-surface OpenAPI parity workflow with pinned `scripts_ref` |
 | `scripts/fonts/standard.flf` | SHA-256-pinned FIGlet `standard` font (BSD 3-Clause) used by `scripts/repo-check` |
-| `scripts/test_*.py` | Unit tests for `check.py`, `repo-check`, `check-site-assets.py`, `check-llms.py`, `check-openapi-parity.py` and the OpenAPI parity workflow |
+| `scripts/test_*.py` | Unit tests for `check.py`, `repo-check`, `check-site-assets.py`, `check-llms.py`, `check-openapi-parity.py`, the OpenAPI parity workflow, `check-feature-matrix.py` and the Feature Matrix workflow step |
 | `docs/` | This repository's documentation site, built with MkDocs Material |
 | `mkdocs.yml` | The site's name, addresses, nav and strict build |
 
