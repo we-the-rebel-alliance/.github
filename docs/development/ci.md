@@ -26,11 +26,19 @@ python3 -m venv .venv
 .venv/bin/python -m unittest discover -s scripts -p 'test_*.py'
 .venv/bin/python scripts/check.py
 .venv/bin/mkdocs build --strict
+.venv/bin/python scripts/check-llms.py site
+.venv/bin/python scripts/check-site-assets.py site
 ```
 
 `scripts/check.py` reads every Markdown, YAML, Python and text file, and fails on an em dash. It also fails on an
 action that is not pinned by a 40-character commit SHA with a version comment, on a job that names a runner other than
 ours, and on a reusable workflow without its `runner` input.
+
+`scripts/check-llms.py` requires a non-empty published `llms.txt` and resolves its local Markdown links against the
+built site, including directory indexes, queries, percent encoding, anchors and site containment; external links are
+permitted and never fetched. `scripts/check-site-assets.py` rejects external loaded scripts, stylesheets, images and
+fonts, and local loaded asset URLs that are missing, escape the site directory or resolve outside its subdirectory
+mount point. Both run over a built site directory and are enabled for callers through `reusable-repository-check-v2.yml`.
 
 Install actionlint 1.7.12 to lint the workflows as CI does:
 

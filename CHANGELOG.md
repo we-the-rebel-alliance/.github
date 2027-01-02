@@ -2,6 +2,13 @@
 
 Every change to the organisation's defaults, newest first.
 
+## 2027-01-02
+
+- Adds standalone `reusable-openapi-parity.yml` for repositories with one or more named HTTP surfaces. It pins
+  `scripts_ref` the same way as `reusable-repository-check-v2.yml`, validates explicit `name=path` surfaces, passes one
+  `--spec` per surface to the shared `scripts/check-openapi-parity.py` so operation identities are never conjoined, and
+  fails closed on missing baselines, unknown refs and unapproved removals.
+
 ## 2026-12-27
 
 - `reusable-plugin-release.yml` makes every packed file readable before `npm pack`. The runner checks files out for its own

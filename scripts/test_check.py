@@ -821,5 +821,39 @@ class ReleaseStagingExample(unittest.TestCase):
         self.assertLess(text.index("Install the pinned minisign requirement"), text.index("test_*.py"))
 
 
+class WorkflowCountsAndScanners(unittest.TestCase):
+    """The shared branch keeps thirteen reusable workflows and documents the stronger site scanners."""
+
+    def test_reusable_workflow_list_matches_the_workflow_directory(self):
+        on_disk = sorted(
+            path.name
+            for path in check.WORKFLOWS.glob("reusable-*.yml")
+        )
+        self.assertEqual(len(check.REUSABLE_WORKFLOWS), 13)
+        self.assertEqual(sorted(check.REUSABLE_WORKFLOWS), on_disk)
+        self.assertIn("reusable-openapi-parity.yml", check.REUSABLE_WORKFLOWS)
+
+    def test_v2_uses_the_llms_link_checker_and_docs_describe_both_scanners(self):
+        workflow = (check.WORKFLOWS / "reusable-repository-check-v2.yml").read_text(encoding="utf-8")
+        self.assertIn(".org-github/scripts/check-llms.py", workflow)
+        self.assertIn(".org-github/scripts/check-site-assets.py", workflow)
+        docs = {
+            relative: (check.ROOT / relative).read_text(encoding="utf-8")
+            for relative in (
+                "docs/development/architecture.md",
+                "docs/development/security.md",
+                "docs/reference/reusable-workflows.md",
+                "docs/development/ci.md",
+            )
+        }
+        for relative, text in docs.items():
+            with self.subTest(document=relative):
+                self.assertIn("check-llms.py", text)
+                self.assertIn("check-site-assets.py", text)
+        reference = docs["docs/reference/reusable-workflows.md"]
+        self.assertIn("directory indexes", reference)
+        self.assertIn("subdirectory mount point", reference)
+
+
 if __name__ == "__main__":
     unittest.main()

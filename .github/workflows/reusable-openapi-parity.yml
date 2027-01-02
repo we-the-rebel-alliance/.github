@@ -1,0 +1,163 @@
+name: reusable openapi parity
+
+# Standalone OpenAPI operation parity ratchet for repositories with one or more named HTTP surfaces. It runs the
+# organisation's shared `scripts/check-openapi-parity.py` against one explicit OpenAPI JSON or YAML document per
+# named surface. Each surface is compared separately, so removing an operation from one surface is never hidden
+# because the same path survives on another. The checker checkout is pinned to `scripts_ref`; a missing baseline,
+# unknown git ref, malformed document or unapproved removal fails closed.
+#
+# Call from `ci.yml`, pinning the workflow and the checker scripts to the same reviewed commit:
+#
+#   openapi-parity:
+#     uses: we-the-rebel-alliance/.github/.github/workflows/reusable-openapi-parity.yml@<40-character commit sha>
+#     with:
+#       runner: boxd-public
+#       scripts_ref: <40-character commit sha>
+#       surfaces: |
+#         relay=specs/relay.openapi.json
+#         messagingd=specs/messagingd.openapi.json
+
+on:
+  workflow_call:
+    inputs:
+      runner:
+        description: Our runner, `boxd` in a private repository or `boxd-public` in a public one.
+        required: true
+        type: string
+      scripts_ref:
+        description: Full 40-character lowercase commit SHA of we-the-rebel-alliance/.github whose checker script runs.
+        required: true
+        type: string
+      surfaces:
+        description: Newline-separated `name=path` entries, one explicit named HTTP surface per line, with safe relative paths to OpenAPI JSON or YAML files.
+        required: true
+        type: string
+      base:
+        description: Optional git ref baseline passed to `--base`. Empty uses the latest matching release tag; an unknown ref fails closed.
+        required: false
+        type: string
+        default: ""
+      tag_pattern:
+        description: Git tag glob used when `base` is empty.
+        required: false
+        type: string
+        default: "v*"
+
+# The `boxd` and `boxd-public` runners intercept TLS, and Node trusts only its bundled roots, so every
+# Node action fails with a chain error. Ubuntu's CA bundle carries the intercepting CA. Only an Ubuntu
+# runner has that file; elsewhere Node ignores a path it cannot read.
+env:
+  NODE_EXTRA_CA_CERTS: /etc/ssl/certs/ca-certificates.crt
+
+permissions:
+  contents: read
+
+jobs:
+  openapi-parity:
+    name: openapi-parity
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Validate scripts_ref pin
+        env:
+          SCRIPTS_REF: ${{ inputs.scripts_ref }}
+        run: |
+          set -euo pipefail
+          if [[ "$SCRIPTS_REF" == *$'\n'* ]] || [[ ! "$SCRIPTS_REF" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "scripts_ref must be a full 40-character lowercase hex commit SHA" >&2
+            exit 1
+          fi
+      - name: Validate named HTTP surfaces
+        env:
+          SURFACES: ${{ inputs.surfaces }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os
+          import re
+          from pathlib import Path
+
+          name_pattern = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+          path_pattern = re.compile(r"^[A-Za-z0-9._/-]+$")
+
+          raw = os.environ.get("SURFACES", "")
+          entries: list[tuple[str, str]] = []
+          names: set[str] = set()
+          paths: set[str] = set()
+          for lineno, line in enumerate(raw.splitlines(), start=1):
+              stripped = line.strip()
+              if not stripped or stripped.startswith("#"):
+                  continue
+              if "=" not in stripped:
+                  raise SystemExit(f"surfaces line {lineno}: expected name=path, got {line!r}")
+              name, path = (part.strip() for part in stripped.split("=", 1))
+              if not name_pattern.fullmatch(name):
+                  raise SystemExit(f"surfaces line {lineno}: invalid surface name {name!r}")
+              if not path_pattern.fullmatch(path) or path.startswith("/") or "//" in path:
+                  raise SystemExit(f"surfaces line {lineno}: spec path {path!r} must be a safe relative path")
+              segments = path.split("/")
+              if any(segment in ("", ".", "..") for segment in segments):
+                  raise SystemExit(
+                      f"surfaces line {lineno}: spec path {path!r} must not contain empty, . or .. segments"
+                  )
+              if name in names:
+                  raise SystemExit(f"surfaces line {lineno}: duplicate surface name {name!r}")
+              if path in paths:
+                  raise SystemExit(
+                      f"surfaces line {lineno}: duplicate spec path {path!r}; each named surface needs its own document"
+                  )
+              names.add(name)
+              paths.add(path)
+              entries.append((name, path))
+          if not entries:
+              raise SystemExit("surfaces must name at least one HTTP surface as name=path")
+          temp = os.environ.get("RUNNER_TEMP")
+          if not temp:
+              raise SystemExit("RUNNER_TEMP is not set")
+          out = Path(temp) / "openapi-surfaces.txt"
+          out.write_text("\n".join(path for _, path in entries) + "\n", encoding="utf-8")
+          for name, path in entries:
+              print(f"surface {name}: {path}")
+          PY
+      - name: Fetch organisation checker
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: we-the-rebel-alliance/.github
+          ref: ${{ inputs.scripts_ref }}
+          path: .org-github
+          sparse-checkout: scripts
+          persist-credentials: false
+      - name: OpenAPI operation parity
+        env:
+          OPENAPI_BASE: ${{ inputs.base }}
+          OPENAPI_TAG_PATTERN: ${{ inputs.tag_pattern }}
+        run: |
+          set -euo pipefail
+          surfaces_file="$RUNNER_TEMP/openapi-surfaces.txt"
+          if [ ! -s "$surfaces_file" ]; then
+            echo "no validated OpenAPI surfaces to check" >&2
+            exit 1
+          fi
+          if [[ "${OPENAPI_BASE:-}" == *$'\n'* ]] || [[ "${OPENAPI_TAG_PATTERN:-}" == *$'\n'* ]]; then
+            echo "base and tag_pattern must be single-line values" >&2
+            exit 1
+          fi
+          args=(--root . --check)
+          while IFS= read -r spec; do
+            if [ -z "$spec" ]; then
+              echo "empty OpenAPI spec path" >&2
+              exit 1
+            fi
+            args+=(--spec "$spec")
+          done < "$surfaces_file"
+          if [ -n "${OPENAPI_BASE:-}" ]; then
+            args+=(--base="$OPENAPI_BASE")
+          fi
+          if [ -n "${OPENAPI_TAG_PATTERN:-}" ]; then
+            args+=(--tag-pattern="$OPENAPI_TAG_PATTERN")
+          fi
+          python3 .org-github/scripts/check-openapi-parity.py "${args[@]}"
