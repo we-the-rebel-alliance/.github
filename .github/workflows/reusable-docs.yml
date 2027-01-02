@@ -12,6 +12,8 @@ name: reusable docs
 #
 # and its `ci` job needs `docs`. The runner is `boxd` in a private repository and `boxd-public` in a public one
 # (decision 0025). A public repository publishes its site with reusable-docs-publish.yml; this workflow only builds.
+# With `check_site_assets: true` it also proves that every loaded script, stylesheet, image and font resolves inside
+# the built site (the check is off by default, so existing callers keep their current behaviour).
 
 on:
   workflow_call:
@@ -20,6 +22,16 @@ on:
         description: Our runner, `boxd` in a private repository or `boxd-public` in a public one.
         required: true
         type: string
+      scripts_ref:
+        description: Commit of we-the-rebel-alliance/.github whose scripts the optional asset check runs.
+        required: false
+        type: string
+        default: master
+      check_site_assets:
+        description: Prove that every loaded site asset resolves inside the built site, with no external host.
+        required: false
+        type: boolean
+        default: false
 
 # The `boxd` and `boxd-public` runners intercept TLS, and Node trusts only its bundled roots, so every Node action
 # fails with a chain error. Ubuntu's CA bundle carries the intercepting CA. Only an Ubuntu runner has that file;
@@ -38,6 +50,15 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
+      - name: Fetch organisation site asset checker
+        if: inputs.check_site_assets
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: we-the-rebel-alliance/.github
+          ref: ${{ inputs.scripts_ref }}
+          path: .org-github
+          sparse-checkout: scripts
           persist-credentials: false
       - name: Install the pinned docs tools
         run: |
@@ -59,3 +80,6 @@ jobs:
             echo "the built site asks a font host" >&2
             exit 1
           fi
+      - name: Every loaded site asset is served from the site
+        if: inputs.check_site_assets
+        run: python3 .org-github/scripts/check-site-assets.py "$RUNNER_TEMP/site"

@@ -1,0 +1,133 @@
+name: reusable repository check v2
+
+# Versioned successor to `reusable-repository-check.yml`. It runs the organisation's local repository
+# standards checker (`scripts/repo-check --local`) over the calling repository and pins the checker
+# checkout to `scripts_ref` instead of always fetching `master`. Optional checks add built-site asset
+# verification, `llms.txt` verification and OpenAPI operation parity. Every optional check defaults
+# to false, so a caller turns on only what its repository is ready for.
+#
+# Call from `ci.yml`, pinning the workflow and the checker scripts to the same reviewed commit:
+#
+#   repo-check:
+#     uses: we-the-rebel-alliance/.github/.github/workflows/reusable-repository-check-v2.yml@<40-character commit sha>
+#     with:
+#       runner: boxd-public
+#       kind: service
+#       scripts_ref: <40-character commit sha>
+
+on:
+  workflow_call:
+    inputs:
+      runner:
+        description: Our runner, `boxd` in a private repository or `boxd-public` in a public one.
+        required: true
+        type: string
+      scripts_ref:
+        description: Commit of we-the-rebel-alliance/.github whose scripts the check runs (defaults to `master`).
+        required: false
+        type: string
+        default: master
+      kind:
+        description: Repository kind (`platform`, `app`, `service`, `plugin`, `contract`, `deployment`, `tool`, `docs`).
+        required: false
+        type: string
+        default: ""
+      own-names:
+        description: Also fail on names of our own deployment (`scripts/own-names`). Exceptions stand in `.github/own-names.txt`.
+        required: false
+        type: boolean
+        default: false
+      check_site_assets:
+        description: Build the site and fail on any loaded script, stylesheet, image or font from another host.
+        required: false
+        type: boolean
+        default: false
+      check_llms:
+        description: Build the site and fail when the built site does not publish `llms.txt`.
+        required: false
+        type: boolean
+        default: false
+      check_openapi_parity:
+        description: Compare OpenAPI operations against the latest release tag and fail on unapproved removals.
+        required: false
+        type: boolean
+        default: false
+      openapi_spec:
+        description: OpenAPI JSON or YAML path relative to the repository root, used when `check_openapi_parity` is true.
+        required: false
+        type: string
+        default: ""
+
+# The `boxd` and `boxd-public` runners intercept TLS, and Node trusts only its bundled roots, so every
+# Node action fails with a chain error. Ubuntu's CA bundle carries the intercepting CA. Only an Ubuntu
+# runner has that file; elsewhere Node ignores a path it cannot read.
+env:
+  NODE_EXTRA_CA_CERTS: /etc/ssl/certs/ca-certificates.crt
+
+permissions:
+  contents: read
+
+jobs:
+  repo-check:
+    name: repo-check
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: ${{ inputs.check_openapi_parity && '0' || '1' }}
+          persist-credentials: false
+      - name: Fetch organisation checker
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: we-the-rebel-alliance/.github
+          ref: ${{ inputs.scripts_ref }}
+          path: .org-github
+          sparse-checkout: scripts
+          persist-credentials: false
+      - name: Run repository standards check
+        env:
+          REPO_NAME: ${{ github.event.repository.name }}
+          REPO_KIND: ${{ inputs.kind }}
+          REPO_PUBLIC: ${{ !github.event.repository.private }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          set -euo pipefail
+          python3 .org-github/scripts/repo-check --local \
+            --root . \
+            --repo "$REPO_NAME" \
+            --kind "$REPO_KIND" \
+            --public "$REPO_PUBLIC" \
+            --default-branch "$DEFAULT_BRANCH"
+      - name: Nothing of our own deployment
+        if: inputs.own-names
+        run: python3 .org-github/scripts/own-names --root .
+      - name: Install the pinned docs tools
+        if: inputs.check_site_assets || inputs.check_llms
+        run: |
+          set -euo pipefail
+          python3 -m venv "$RUNNER_TEMP/docs"
+          "$RUNNER_TEMP/docs/bin/pip" install --disable-pip-version-check -r docs/requirements.txt
+          echo "$RUNNER_TEMP/docs/bin" >> "$GITHUB_PATH"
+      - name: Build the site
+        if: inputs.check_site_assets || inputs.check_llms
+        run: mkdocs build --strict --site-dir "$RUNNER_TEMP/site"
+      - name: Every loaded site asset is served from the site
+        if: inputs.check_site_assets
+        run: python3 .org-github/scripts/check-site-assets.py "$RUNNER_TEMP/site"
+      - name: The site publishes llms.txt
+        if: inputs.check_llms
+        run: |
+          set -euo pipefail
+          test -s "$RUNNER_TEMP/site/llms.txt" || { echo "the built site has no llms.txt" >&2; exit 1; }
+      - name: OpenAPI operation parity against the latest release
+        if: inputs.check_openapi_parity
+        env:
+          OPENAPI_SPEC: ${{ inputs.openapi_spec }}
+        run: |
+          set -euo pipefail
+          if [ -z "$OPENAPI_SPEC" ]; then
+            echo "check_openapi_parity requires openapi_spec" >&2
+            exit 1
+          fi
+          python3 .org-github/scripts/check-openapi-parity.py --root . --check --spec "$OPENAPI_SPEC"

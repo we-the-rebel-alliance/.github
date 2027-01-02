@@ -1,6 +1,6 @@
 # The reusable workflows
 
-Eleven `workflow_call` workflows in `.github/workflows/`. A repository calls one from its own workflow and names its
+Twelve `workflow_call` workflows in `.github/workflows/`. A repository calls one from its own workflow and names its
 runner. Each workflow pins every external action by 40-character commit SHA, so a caller inherits one reviewed set of
 actions rather than keeping its own copy.
 
@@ -8,7 +8,7 @@ actions rather than keeping its own copy.
 
 - **Pin CI workflows at `@master` and release workflows by 40-character commit SHA.** CI-class workflows
   (`reusable-docs.yml`, `reusable-docs-publish.yml`, `reusable-actionlint.yml`, `reusable-plugin-ci.yml`,
-  `reusable-repository-check.yml`, `reusable-console-check.yml`, `reusable-tear.yml`, `reusable-tear-nightly.yml`) may be called at `@master` so standards fixes inherit cleanly (`.github` is gated by
+  `reusable-repository-check.yml`, `reusable-repository-check-v2.yml`, `reusable-console-check.yml`, `reusable-tear.yml`, `reusable-tear-nightly.yml`) may be called at `@master` so standards fixes inherit cleanly (`.github` is gated by
   its required `ci` check before merge), or pinned by full 40-character commit SHA. Release-class workflows
   (`reusable-release.yml`, `reusable-plugin-release.yml`, `reusable-service-release.yml`) always pin a full 40-character commit SHA.
 - **Name the runner.** Every workflow takes `runner`, which is `boxd` in a private repository and `boxd-public` in a
@@ -36,6 +36,11 @@ jobs:
 ```
 
 The calling job is `docs`; the caller's plain `ci` job adds it to its `needs`.
+
+With `check_site_assets: true` the workflow also runs `scripts/check-site-assets.py` against the built site and fails
+on any external script, stylesheet, image or font that a page loads. `scripts_ref` selects the `.github` commit whose
+scripts it fetches. Both inputs are optional, the check is false by default, and existing callers keep their current
+behaviour unchanged.
 
 ## `reusable-docs-publish.yml`
 
@@ -101,6 +106,28 @@ With `own-names: true` it also runs `scripts/own-names`, which fails when a trac
 licences and lock files names our own deployment. An exception is one line in `.github/own-names.txt`:
 `path-glob  name  # why it stays`. One that nothing needs any more fails too. For a release's programs and unpacked
 images, run `scripts/own-names --built PATH...` before publishing. Its exceptions start with `built:` and the file name.
+
+## `reusable-repository-check-v2.yml`
+
+The versioned successor to `reusable-repository-check.yml`. It runs the same `scripts/repo-check --local` checks and
+accepts `scripts_ref`, which is passed to the `.org-github` checkout so the checker scripts come from an explicit
+commit rather than always from `master`. Pin the workflow and `scripts_ref` to the same reviewed commit.
+
+```yaml
+jobs:
+  repo-check:
+    uses: we-the-rebel-alliance/.github/.github/workflows/reusable-repository-check-v2.yml@<40-character commit sha>
+    with:
+      runner: boxd-public
+      kind: service
+      scripts_ref: <40-character commit sha>
+```
+
+The workflow keeps `kind` and `own-names` with the same meaning as the original. It adds opt-in checks, all false by
+default: `check_site_assets` builds the site and runs `scripts/check-site-assets.py`, `check_llms` requires the built
+site to publish a non-empty `llms.txt`, and `check_openapi_parity` runs `scripts/check-openapi-parity.py --check`
+against the spec path in `openapi_spec`. The original `reusable-repository-check.yml` is unchanged, so every existing
+caller keeps its current behaviour.
 
 ## `reusable-console-check.yml`
 
@@ -419,6 +446,7 @@ bare name. `build` is optional: leave it empty when the files are already in the
 | `reusable-docs-publish.yml` | `boxd-public` | `pages: write`, `id-token: write` | none |
 | `reusable-actionlint.yml` | `boxd` or `boxd-public` | none | none |
 | `reusable-repository-check.yml` | `boxd` or `boxd-public` | none | none |
+| `reusable-repository-check-v2.yml` | `boxd` or `boxd-public` | none | none |
 | `reusable-console-check.yml` | `boxd` or `boxd-public` | none | none |
 | `reusable-tear.yml` | `boxd` or `boxd-public` | none | `private-git-ssh-key`, optional |
 | `reusable-tear-nightly.yml` | `boxd` or `boxd-public` | `issues: write` | `private-git-ssh-key`, optional |
