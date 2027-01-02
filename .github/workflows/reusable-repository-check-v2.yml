@@ -3,8 +3,8 @@ name: reusable repository check v2
 # Versioned successor to `reusable-repository-check.yml`. It runs the organisation's local repository
 # standards checker (`scripts/repo-check --local`) over the calling repository and pins the checker
 # checkout to `scripts_ref` instead of always fetching `master`. Optional checks add built-site asset
-# verification, `llms.txt` verification and OpenAPI operation parity. Every optional check defaults
-# to false, so a caller turns on only what its repository is ready for.
+# verification, strong `llms.txt` link verification and OpenAPI operation parity. Every optional check
+# defaults to false, so a caller turns on only what its repository is ready for.
 #
 # Call from `ci.yml`, pinning the workflow and the checker scripts to the same reviewed commit:
 #
@@ -42,7 +42,7 @@ on:
         type: boolean
         default: false
       check_llms:
-        description: Build the site and fail when the built site does not publish `llms.txt`.
+        description: Build the site and fail when the built site does not publish a non-empty `llms.txt` whose local Markdown links resolve.
         required: false
         type: boolean
         default: false
@@ -123,14 +123,9 @@ jobs:
       - name: Every loaded site asset is served from the site
         if: inputs.check_site_assets
         run: python3 .org-github/scripts/check-site-assets.py "$RUNNER_TEMP/site"
-      - name: The site publishes llms.txt
+      - name: The site publishes a valid llms.txt
         if: inputs.check_llms
-        run: |
-          set -euo pipefail
-          if ! { test -f "$RUNNER_TEMP/site/llms.txt" && test -s "$RUNNER_TEMP/site/llms.txt"; }; then
-            echo "the built site has no llms.txt" >&2
-            exit 1
-          fi
+        run: python3 .org-github/scripts/check-llms.py "$RUNNER_TEMP/site"
       - name: OpenAPI operation parity against the latest release
         if: inputs.check_openapi_parity
         env:
