@@ -10,8 +10,10 @@ Every change to the organisation's defaults, newest first.
   rejecting removals, key or title reuse, invalid lifecycle downgrades and witness loss. A pull request or merge group
   checks out the event base commit into `.matrix-base` with `actions/checkout` and passes it as `--base-root`; caller
   input is passed as quoted data and never executed. The old checker, `reusable-repository-check.yml` and every
-  existing default stay unchanged. Adds `scripts/test_check_feature_matrix.py`,
-  `scripts/test_check_feature_matrix_workflow.py` and documentation for the guard and its inputs.
+  existing default stays unchanged. Adds `scripts/test_check_feature_matrix.py`,
+  `scripts/test_check_feature_matrix_workflow.py` and documentation for the guard and its inputs. The guard refuses
+  witness and feature paths under `.git`, `.org-github` and `.matrix-base`, rejects moving or renaming keyless
+  universal feature titles, and preserves modes and witnesses on unchanged `Deprecated` artifact rows.
 - Adds standalone `reusable-openapi-parity.yml` for repositories with one or more named HTTP surfaces. It pins
   `scripts_ref` the same way as `reusable-repository-check-v2.yml`, validates explicit `name=path` surfaces, passes one
   `--spec` per surface to the shared `scripts/check-openapi-parity.py` so operation identities are never conjoined, and

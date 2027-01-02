@@ -277,6 +277,55 @@ class UniversalMatrixTests(unittest.TestCase):
             self.assertEqual(rc, 2)
             self.assertIn("unsupported feature matrix schema", err)
 
+    def test_rejects_tooling_and_baseline_paths_but_allows_repository_github(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "repo"
+            root.mkdir()
+            _write_files(root, {
+                ".github/workflows/ci.yml": "name: ci\n",
+                ".matrix-base/legacy.py": "def legacy():\n    return 1\n",
+                ".org-github/scripts/check.py": "def check():\n    return 1\n",
+                ".git/config": "[core]\n",
+                ".GIT/config": "[core]\n",
+                "src/.matrix-base/legacy.py": "def nested():\n    return 1\n",
+                "src/core.py": "def core():\n    return 1\n",
+            })
+            for label, path in (
+                ("baseline", ".matrix-base/legacy.py"),
+                ("baseline dot", "./.matrix-base/legacy.py"),
+                ("tooling", ".org-github/scripts/check.py"),
+                ("git", ".git/config"),
+                ("git upper", ".GIT/config"),
+                ("nested baseline", "src/.matrix-base/legacy.py"),
+            ):
+                with self.subTest(case=label):
+                    matrix = _matrix([_feature(
+                        1,
+                        "F-1",
+                        witnesses=[{"kind": "file", "path": path}],
+                    )])
+                    (root / "features.json").write_text(json.dumps(matrix), encoding="utf-8")
+                    rc, _, err = _run_cli(root)
+                    self.assertEqual(rc, 2, err)
+                    self.assertIn("reserved tooling or baseline", err)
+
+            allowed = _matrix([_feature(
+                1,
+                "F-1",
+                witnesses=[{"kind": "file", "path": ".github/workflows/ci.yml"}],
+            )])
+            (root / "features.json").write_text(json.dumps(allowed), encoding="utf-8")
+            rc, out, err = _run_cli(root)
+            self.assertEqual(rc, 0, out + err)
+
+            (root / ".matrix-base" / "features.json").write_text(
+                json.dumps(_matrix([_feature(1, "F-1")])),
+                encoding="utf-8",
+            )
+            rc, _, err = _run_cli(root, matrix=".matrix-base/features.json")
+            self.assertEqual(rc, 2)
+            self.assertIn("reserved tooling or baseline", err)
+
 
 class UniversalRatchetTests(unittest.TestCase):
     def _compare(
@@ -592,6 +641,79 @@ class UniversalRatchetTests(unittest.TestCase):
         self.assertEqual(rc, 1)
         self.assertIn("witness_broken", err)
 
+    def test_rejects_moving_or_changing_a_keyless_feature_title(self) -> None:
+        base = _matrix([
+            {
+                "id": 1,
+                "key": "",
+                "title": "Legacy job",
+                "status": "Active",
+                "witnesses": [{"kind": "file", "path": "src/core.py"}],
+            }
+        ], next_id=2)
+        rc, _, err = self._compare(base, base)
+        self.assertEqual(rc, 0, err)
+
+        moved = _matrix([
+            {
+                "id": 1,
+                "key": "",
+                "title": "Renamed job",
+                "status": "Active",
+                "witnesses": [{"kind": "file", "path": "src/core.py"}],
+            },
+            {
+                "id": 2,
+                "key": "",
+                "title": "Legacy job",
+                "status": "Active",
+                "witnesses": [{"kind": "file", "path": "src/core.py"}],
+            },
+        ], next_id=3)
+        rc, _, err = self._compare(base, moved)
+        self.assertEqual(rc, 1, err)
+        self.assertIn("title_changed", err)
+        self.assertIn("title_reused", err)
+
+        renamed = _matrix([
+            {
+                "id": 1,
+                "key": "",
+                "title": "Different job",
+                "status": "Active",
+                "witnesses": [{"kind": "file", "path": "src/core.py"}],
+            }
+        ], next_id=2)
+        rc, _, err = self._compare(base, renamed)
+        self.assertEqual(rc, 1, err)
+        self.assertIn("title_changed", err)
+
+    def test_rejects_witness_loss_on_unchanged_deprecated_feature(self) -> None:
+        base = _matrix([_feature(
+            1,
+            "F-1",
+            "Deprecated",
+            witnesses=[
+                {"kind": "file", "path": "src/core.py"},
+                {"kind": "literal", "path": "src/core.py", "value": "def core("},
+            ],
+            reason="old",
+            replacement="F-2",
+            since="v0.1.0",
+        )], next_id=2)
+        head = _matrix([_feature(
+            1,
+            "F-1",
+            "Deprecated",
+            witnesses=[{"kind": "file", "path": "src/core.py"}],
+            reason="old",
+            replacement="F-2",
+            since="v0.1.0",
+        )], next_id=2)
+        rc, _, err = self._compare(base, head)
+        self.assertEqual(rc, 1, err)
+        self.assertIn("witnesses_gutted", err)
+
     def test_base_checkout_uses_same_relative_matrix_path(self) -> None:
         base = _matrix([_feature(1, "F-1")], next_id=2)
         head = _matrix([_feature(1, "F-1"), _feature(2, "F-2")], next_id=3)
@@ -698,6 +820,36 @@ class ArtifactsMatrixTests(unittest.TestCase):
             self.assertEqual(rc, 0, out + err)
             self.assertIn("schema artifacts.feature-matrix/v1", out)
 
+    def test_rejects_reserved_artifacts_feature_and_witness_paths(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "repo"
+            root.mkdir()
+            matrix = self._artifact_matrix()
+            self._write_artifact_repo(root, matrix)
+            _write_files(root, {
+                ".matrix-base/legacy.py": "def core():\n    return 1\n",
+                ".org-github/scripts/check.py": "def core():\n    return 1\n",
+                ".git/config": "[core]\n",
+            })
+            for path in (
+                ".matrix-base/legacy.py",
+                ".org-github/scripts/check.py",
+                ".git/config",
+            ):
+                with self.subTest(case=path):
+                    bad = self._artifact_matrix()
+                    bad["features"][0]["witnesses"] = [{"path": path, "literal": "def core("}]
+                    self._write_artifact_repo(root, bad)
+                    rc, _, err = _run_cli(root, matrix="docs/feature-matrix.json")
+                    self.assertEqual(rc, 2, err)
+                    self.assertIn("reserved tooling or baseline", err)
+            bad_path = self._artifact_matrix()
+            bad_path["features"][0]["path"] = ".matrix-base"
+            self._write_artifact_repo(root, bad_path)
+            rc, _, err = _run_cli(root, matrix="docs/feature-matrix.json")
+            self.assertEqual(rc, 2, err)
+            self.assertIn("reserved tooling or baseline", err)
+
     def test_rejects_artifacts_removals_downgrades_and_witness_loss(self) -> None:
         def compare(base: dict, head: dict) -> tuple[int, str]:
             with tempfile.TemporaryDirectory() as td:
@@ -764,6 +916,22 @@ class ArtifactsMatrixTests(unittest.TestCase):
         rc, output = compare(base, title_reuse)
         self.assertEqual(rc, 1)
         self.assertIn("title_reused", output)
+
+        deprecated_base = self._artifact_matrix([
+            self._artifact_feature("AF-F-001", status="Deprecated", modes=["All"])
+        ])
+        deprecated_head = self._artifact_matrix([
+            self._artifact_feature(
+                "AF-F-001",
+                status="Deprecated",
+                modes=["Local"],
+                witnesses=[{"path": "src/core.py", "literal": "def core("}],
+            )
+        ])
+        rc, output = compare(deprecated_base, deprecated_head)
+        self.assertEqual(rc, 1)
+        self.assertIn("mode_lost", output)
+        self.assertIn("witnesses_gutted", output)
 
         invalid = self._artifact_matrix()
         invalid["features"][0]["unknown"] = True

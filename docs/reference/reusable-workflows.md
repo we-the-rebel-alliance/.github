@@ -146,9 +146,11 @@ current behaviour.
 
 `check_matrix` is false by default and leaves every existing input default unchanged. It accepts the current
 `universal-audit.features/v1` and `artifacts.feature-matrix/v1` schemas, verifies live source witnesses, and fails
-closed on malformed input, unsafe or symlinked paths, duplicate keys or IDs, removed features, reused or renumbered
-keys and titles, `next_id` regression, new IDs below the base watermark, illegal lifecycle transitions, invalid
-lifecycle downgrades, `Deprecated` removal skips, `Removed` resurrection, mode loss and witness or test-witness loss.
+closed on malformed input, unsafe or symlinked paths, paths under the reserved `.git`, `.org-github` or `.matrix-base`
+tooling and baseline directories, duplicate keys or IDs, removed features, reused or renumbered keys, keyless titles
+and document titles, `next_id` regression, new IDs below the base watermark, illegal lifecycle transitions, invalid
+lifecycle downgrades, `Deprecated` removal skips, `Removed` resurrection, mode loss on live or unchanged `Deprecated`
+rows, and witness or test-witness loss.
 It uses only the Python standard library and reads caller files as data, without importing or executing repository
 code. On a pull request or merge group the workflow resolves the base commit from the event, checks it out with
 `actions/checkout` into `.matrix-base`, and passes that directory as `--base-root`; it never takes a base ref from a

@@ -98,6 +98,7 @@ ARTIFACTS_LIVE_STATUSES = frozenset({"Active", "Experimental"})
 SAFE_ID_CHARS = frozenset(
     "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-."
 )
+RESERVED_PATH_SEGMENTS = frozenset({".git", ".org-github", ".matrix-base"})
 
 
 class SchemaError(ValueError):
@@ -225,6 +226,13 @@ def _normalize_rel(raw: str) -> str:
     return value
 
 
+def _reserved_path_segment(path: str) -> str | None:
+    for segment in path.split("/"):
+        if segment.casefold() in RESERVED_PATH_SEGMENTS:
+            return segment
+    return None
+
+
 def _is_safe_rel_path(path: str) -> bool:
     if not path or path.startswith("/") or path.startswith("-") or "\\" in path:
         return False
@@ -248,12 +256,24 @@ def _normalized_matrix_path(raw: str) -> str:
             "matrix path must be a safe relative file path inside the repository root "
             f"(got {raw!r})"
         )
-    return _normalize_rel(raw)
+    norm = _normalize_rel(raw)
+    reserved = _reserved_path_segment(norm)
+    if reserved is not None:
+        raise SchemaError(
+            f"matrix path must not use the reserved tooling or baseline directory "
+            f"{reserved!r} (got {raw!r})"
+        )
+    return norm
 
 
 def _walk_components(root: Path, rel: str, what: str) -> tuple[Path, os.stat_result]:
     if not _is_safe_rel_path(rel):
         raise SchemaError(f"{what}: unsafe relative path {rel!r}")
+    reserved = _reserved_path_segment(rel)
+    if reserved is not None:
+        raise SchemaError(
+            f"{what}: refusing reserved tooling or baseline directory {reserved!r}"
+        )
     root_abs = Path(os.path.abspath(str(root)))
     current = root_abs
     st: os.stat_result | None = None
@@ -286,6 +306,11 @@ def _walk_components(root: Path, rel: str, what: str) -> tuple[Path, os.stat_res
 
 def _walk_optional_contained(root: Path, rel: str, what: str) -> tuple[bool, os.stat_result | None]:
     """Walks an existing path without following symlinks, returning missing as False."""
+    reserved = _reserved_path_segment(rel)
+    if reserved is not None:
+        raise SchemaError(
+            f"{what}: refusing reserved tooling or baseline directory {reserved!r}"
+        )
     root_abs = Path(os.path.abspath(str(root)))
     current = root_abs
     st: os.stat_result | None = None
@@ -391,6 +416,12 @@ def _parse_universal_witnesses(
             )
         raw_path = _require_str(item, "path", wctx)
         path = _normalize_rel(raw_path)
+        reserved = _reserved_path_segment(path)
+        if reserved is not None:
+            raise SchemaError(
+                f"{wctx}: witness path {path!r} uses the reserved tooling or baseline "
+                f"directory {reserved!r}"
+            )
         if not _is_safe_rel_path(path):
             raise SchemaError(f"{wctx}: invalid witness path {path!r}")
         value = _require_str(item, "value", wctx, required=False)
@@ -618,6 +649,12 @@ def _match_universal_witness(kind: str, content: str, needle: str) -> bool:
 def _verify_universal_witness(root: Path, witness: Witness) -> str | None:
     if not _is_safe_rel_path(witness.path):
         return f"{witness.kind} witness '{witness.path}' has an unsafe path"
+    reserved = _reserved_path_segment(witness.path)
+    if reserved is not None:
+        return (
+            f"{witness.kind} witness '{witness.path}' uses the reserved tooling or "
+            f"baseline directory '{reserved}'"
+        )
     root_abs = Path(os.path.abspath(str(root)))
     full = root_abs
     st: os.stat_result | None = None
@@ -757,6 +794,39 @@ def _compare_universal(base: UniversalMatrix, head: UniversalMatrix) -> list[dic
                 ),
             })
 
+    for fid in sorted(set(base_by_id) & set(head_by_id)):
+        before = base_by_id[fid]
+        after = head_by_id[fid]
+        if before.key or after.key:
+            continue
+        if before.title != after.title:
+            errors.append({
+                "code": "title_changed",
+                "feature_id": fid,
+                "feature_key": None,
+                "message": (
+                    f"keyless feature id {fid} title changed from {before.title!r} "
+                    f"to {after.title!r}; keyless identities are not renumberable"
+                ),
+            })
+    base_keyless_titles = {
+        feature.title: feature.id for feature in base.features if not feature.key
+    }
+    for fid in sorted(head_by_id):
+        after = head_by_id[fid]
+        original = base_keyless_titles.get(after.title)
+        if original is not None and original != fid:
+            errors.append({
+                "code": "title_reused",
+                "feature_id": fid,
+                "feature_key": after.key or None,
+                "message": (
+                    f"feature {after.key or '#' + str(fid)} (#{fid}) reuses the title "
+                    f"{after.title!r} of keyless base feature #{original}; "
+                    "renumbering is forbidden"
+                ),
+            })
+
     if head.next_id < base.next_id:
         errors.append({
             "code": "next_id_regression",
@@ -818,7 +888,11 @@ def _compare_universal(base: UniversalMatrix, head: UniversalMatrix) -> list[dic
                             f"{before.status} -> {after.status}"
                         ),
                     })
-        if before.status in live_statuses and after.status in live_statuses:
+        preserve_witnesses = (
+            (before.status in live_statuses and after.status in live_statuses)
+            or (before.status == "Deprecated" and after.status == "Deprecated")
+        )
+        if preserve_witnesses:
             base_w = Counter((w.kind, w.path, w.value) for w in before.witnesses)
             head_w = Counter((w.kind, w.path, w.value) for w in after.witnesses)
             removed_w = [t for t in sorted(base_w) if base_w[t] > head_w[t]]
@@ -829,7 +903,7 @@ def _compare_universal(base: UniversalMatrix, head: UniversalMatrix) -> list[dic
                     "feature_id": fid,
                     "feature_key": before.key or after.key or None,
                     "message": (
-                        f"live feature {before.key or '#' + str(fid)} (#{fid}) removed "
+                        f"feature {before.key or '#' + str(fid)} (#{fid}) removed "
                         f"witness(es): {desc}"
                     ),
                 })
@@ -843,7 +917,7 @@ def _compare_universal(base: UniversalMatrix, head: UniversalMatrix) -> list[dic
                     "feature_id": fid,
                     "feature_key": before.key or after.key or None,
                     "message": (
-                        f"live feature {before.key or '#' + str(fid)} (#{fid}) removed "
+                        f"feature {before.key or '#' + str(fid)} (#{fid}) removed "
                         f"test witness(es): {desc}"
                     ),
                 })
@@ -864,10 +938,15 @@ def _canonical_repo_path(raw: Any) -> str:
         raise SchemaError(f"path {raw!r} must be repository-relative")
     if any(ch in raw for ch in "*?[]{}"):
         raise SchemaError(f"path {raw!r} must be a single path without globs")
-    if not _is_safe_rel_path(raw) or raw == ".":
-        raise SchemaError(f"path {raw!r} has an unsafe or empty segment")
     if _has_ctrl(raw):
         raise SchemaError(f"path {raw!r} contains a control character")
+    reserved = _reserved_path_segment(raw)
+    if reserved is not None:
+        raise SchemaError(
+            f"path {raw!r} uses the reserved tooling or baseline directory {reserved!r}"
+        )
+    if not _is_safe_rel_path(raw) or raw == ".":
+        raise SchemaError(f"path {raw!r} has an unsafe or empty segment")
     return raw
 
 
@@ -1314,7 +1393,11 @@ def _compare_artifacts(base: ArtifactMatrix, head: ArtifactMatrix) -> list[dict[
                         "replaced_by and migration"
                     ),
                 })
-        if before.status in ARTIFACTS_LIVE_STATUSES and after.status in ARTIFACTS_LIVE_STATUSES:
+        preserve_coverage = (
+            (before.status in ARTIFACTS_LIVE_STATUSES and after.status in ARTIFACTS_LIVE_STATUSES)
+            or (before.status == "Deprecated" and after.status == "Deprecated")
+        )
+        if preserve_coverage:
             lost_modes = sorted(_expand_modes(before.modes) - _expand_modes(after.modes))
             if lost_modes:
                 errors.append({

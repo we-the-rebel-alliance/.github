@@ -55,8 +55,10 @@ unknown refs, malformed documents, unresolved or external Path Item references a
 `check_matrix` in `reusable-repository-check-v2.yml` treats `matrix_path` as untrusted data. The workflow passes it
 through the environment as a single quoted argument, never interpolates it into a shell script, and the standalone
 `scripts/check-feature-matrix.py` accepts only a safe relative path inside the repository root without `.` or `..`
-segments, control characters, backslashes, leading hyphens or symlink components. The checker reads JSON and witness
-files as data with `python3 -I -B`, uses only the standard library and never imports or executes repository code. The
+segments, control characters, backslashes, leading hyphens or symlink components. The matrix path, feature paths and
+witness paths also refuse reserved tooling and baseline directories anywhere in the path: `.git`, `.org-github` and
+`.matrix-base`, in any letter case. The checker reads JSON and witness files as data with `python3 -I -B`, uses only
+the standard library and never imports or executes repository code. The
 historical base is bound from the event, not from a caller input: a pull request uses `github.event.pull_request.base.sha`,
 a merge group uses `github.event.merge_group.base_sha` and a push uses `github.event.before` when it is not all zeros.
 The workflow validates the base as 40 lowercase hex characters, checks that commit out with `actions/checkout` into
