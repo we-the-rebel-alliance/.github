@@ -264,6 +264,19 @@ def _css_targets(text: str) -> list[str]:
     return targets
 
 
+def _local_url_path(value: str, parent: str | None = None) -> str:
+    """Keep URL resolution separate from decoding a path for the file system."""
+    if "\\" in value or re.search(r"%(?:2f|5c)", value, re.I):
+        raise ValueError("ambiguous path separator")
+    if parent is not None:
+        joined = urllib.parse.urlsplit(urllib.parse.urljoin("https://site.invalid" + parent, value))
+        if joined.scheme != "https" or joined.netloc != "site.invalid":
+            raise ValueError("document origin changed")
+        # A document base is still a URL. Decode only on the final file lookup.
+        return joined.path
+    return urllib.parse.unquote(value, errors="strict")
+
+
 class _Site:
     def __init__(self, root: pathlib.Path, base: str) -> None:
         self.root = root
@@ -277,16 +290,17 @@ class _Site:
         if scheme_match and scheme_match.group(1).lower() not in ("http", "https"):
             return None, f"sets the document base URL to {raw} (not a local URL)"
         try:
-            path_part = urllib.parse.urlsplit(raw).path
-            path_part = urllib.parse.unquote(path_part).replace("\\", "/")
+            parsed = urllib.parse.urlsplit(raw)
+            if parsed.scheme or parsed.netloc:
+                raise ValueError("non-local base")
+            path_part = parsed.path
         except ValueError:
             return None, f"sets the document base URL to {raw} (malformed local URL)"
         prefix = "/" + self.base if self.base else ""
         document_path = f"{prefix}/{rel.as_posix()}"
         if path_part:
             try:
-                joined = urllib.parse.urljoin("https://site.invalid" + document_path, path_part)
-                resolved_path = urllib.parse.urlsplit(joined).path
+                resolved_path = _local_url_path(path_part, document_path)
             except ValueError:
                 return None, f"sets the document base URL to {raw} (malformed local URL)"
             if not resolved_path.startswith("/"):
@@ -320,13 +334,13 @@ class _Site:
         if not path_part:
             return []
         try:
-            path_part = urllib.parse.unquote(path_part).replace("\\", "/")
+            if base_url_path is None:
+                path_part = _local_url_path(path_part)
         except ValueError:
-            return [f"{rel}: {message} {raw} (malformed local asset URL)"]
+            return [f"{rel}: {message} {raw} (ambiguous local asset path may indicate a URL that escapes the site)"]
         if base_url_path is not None:
             try:
-                joined = urllib.parse.urljoin("https://site.invalid" + base_url_path, path_part)
-                resolved_path = urllib.parse.urlsplit(joined).path
+                resolved_path = _local_url_path(_local_url_path(path_part, base_url_path))
             except ValueError:
                 return [f"{rel}: {message} {raw} (malformed local asset URL)"]
             if self.base:
