@@ -1070,7 +1070,6 @@ def check_docs() -> None:
         "docs/requirements.txt",
         "docs/reference/contract.md",
         "docs/stylesheets/extra.css",
-        "docs/javascripts/mermaid-init.js",
     ):
         read(ROOT / relative)
 
@@ -1089,11 +1088,17 @@ def check_docs() -> None:
         ("strict: true", "mkdocs.yml does not set strict: true"),
         ("name: material", "mkdocs.yml is not the Material theme"),
         ("  - tables", "mkdocs.yml has no tables extension"),
-        ("name: mermaid", "mkdocs.yml has no mermaid fence"),
-        ("https://unpkg.com/mermaid@", "mkdocs.yml does not pin mermaid"),
     ):
         if needle not in config:
             fail(f"mkdocs.yml: {message}")
+    for banned, message in (
+        ("mermaid", "mkdocs.yml still configures unused Mermaid"),
+        ("unpkg.com", "mkdocs.yml still names a CDN"),
+    ):
+        if banned in config:
+            fail(f"mkdocs.yml: {message}")
+    for target in re.findall(r"^\s*-\s*(https?://\S+)", config, flags=re.M):
+        fail(f"mkdocs.yml: loads external asset {target}")
 
     nav = config.split("nav:", 1)[1] if "nav:" in config else ""
     names = re.findall(r"^\s{2}-\s+([A-Za-z][A-Za-z ]*):", nav, flags=re.M)

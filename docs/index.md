@@ -22,6 +22,8 @@ our repositories, for the people who run the checks, and for the agents that wor
 | If you want to | Read |
 |---|---|
 | Know what this repository is for, and where its concerns end | [The contract](reference/contract.md) |
+| Understand the repository layout and validation layers | [Architecture](development/architecture.md) |
+| Review the security boundaries and enforcing checks | [Security](development/security.md) |
 | Call a workflow from another repository | [The reusable workflows](reference/reusable-workflows.md) |
 | Run this repository's checks | [CI](development/ci.md) |
 | Report a vulnerability | [The security policy](https://github.com/we-the-rebel-alliance/.github/blob/master/SECURITY.md) |

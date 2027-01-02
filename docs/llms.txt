@@ -1,0 +1,87 @@
+# .github (we-the-rebel-alliance/.github)
+
+> The organisation's defaults, kept once: issue forms, the pull request template, the security policy, the profile and twelve reusable workflows, plus the repository standards checker, console and Tear checkers, release protocol validators and site asset and OpenAPI parity scanners.
+
+## Core repository files
+
+- [README.md](https://github.com/we-the-rebel-alliance/.github/blob/master/README.md): Contract, highlights, 30-second start, documentation index, development commands and release statement.
+- [AGENTS.md](https://github.com/we-the-rebel-alliance/.github/blob/master/AGENTS.md): Repository map, commands, rules and the organisation baseline.
+- [CONTRIBUTING.md](https://github.com/we-the-rebel-alliance/.github/blob/master/CONTRIBUTING.md): Local checks, pull request rules, style and review expectations.
+- [SECURITY.md](https://github.com/we-the-rebel-alliance/.github/blob/master/SECURITY.md): The default security policy for organisation repositories without one of their own, including reporting, triage, fix and disclosure timetables.
+- [CHANGELOG.md](https://github.com/we-the-rebel-alliance/.github/blob/master/CHANGELOG.md): Recorded changes to the defaults and checkers.
+- [pull_request_template.md](https://github.com/we-the-rebel-alliance/.github/blob/master/pull_request_template.md): The pull request template and its closing-task rule.
+- [profile/README.md](https://github.com/we-the-rebel-alliance/.github/blob/master/profile/README.md): The organisation profile page.
+- [examples/release-staging.yml](https://github.com/we-the-rebel-alliance/.github/blob/master/examples/release-staging.yml): The uninstalled manual staging example with no workflow call, environment, secrets or write permission.
+- [.github/actions/release-mirror/action.yml](https://github.com/we-the-rebel-alliance/.github/blob/master/.github/actions/release-mirror/action.yml): Brand-neutral release mirror composite action with no deployment defaults.
+- [.github/actions/setup-sccache/action.yml](https://github.com/we-the-rebel-alliance/.github/blob/master/.github/actions/setup-sccache/action.yml): Keyless sccache setup composite action.
+- [.github/ISSUE_TEMPLATE/config.yml](https://github.com/we-the-rebel-alliance/.github/blob/master/.github/ISSUE_TEMPLATE/config.yml): Blank-issue setting and the contact link to the security policy.
+- [.github/ISSUE_TEMPLATE/feature.yml](https://github.com/we-the-rebel-alliance/.github/blob/master/.github/ISSUE_TEMPLATE/feature.yml): The Feature issue form and its required fields.
+- [.github/ISSUE_TEMPLATE/bug.yml](https://github.com/we-the-rebel-alliance/.github/blob/master/.github/ISSUE_TEMPLATE/bug.yml): The Bug issue form and its required fields.
+- [.github/ISSUE_TEMPLATE/task.yml](https://github.com/we-the-rebel-alliance/.github/blob/master/.github/ISSUE_TEMPLATE/task.yml): The Task issue form and its required fields.
+- [.github/actionlint.yaml](https://github.com/we-the-rebel-alliance/.github/blob/master/.github/actionlint.yaml): The four organisation runner labels accepted by actionlint.
+- [.github/CODEOWNERS](https://github.com/we-the-rebel-alliance/.github/blob/master/.github/CODEOWNERS): The maintainers team as reviewer for every file.
+- [requirements.txt](https://github.com/we-the-rebel-alliance/.github/blob/master/requirements.txt): The pinned PyYAML version used by the local check.
+- [docs/requirements.txt](https://github.com/we-the-rebel-alliance/.github/blob/master/docs/requirements.txt): The four pinned documentation packages.
+- [mkdocs.yml](https://github.com/we-the-rebel-alliance/.github/blob/master/mkdocs.yml): Site name, addresses, navigation, theme, self-hosted fonts and strict build.
+
+## Documentation site
+
+- [Home](./): Entry points for the contract, architecture, security, reusable workflows, CI and security reporting.
+- [Contract](reference/contract/): What this repository is for, what it publishes and consumes, who runs it and what it never holds.
+- [Release contract](reference/release-contract/): Beta tag grammar, six profiles, authoritative inventory, staged dependencies, sealed bundles, receipts and immutable ledger rules.
+- [Sealing a beta candidate](reference/release-sealing/): The local staging and sealing adapter, independent expectations, producer receipts, verification and protected sealing.
+- [Reusable workflows](reference/reusable-workflows/): Caller examples for the twelve reusable workflows and their inputs, permissions and pinning rules.
+- [Architecture](development/architecture/): Repository layout, GitHub defaults, reusable workflows and validation layers.
+- [Security](development/security/): Reporting boundary, public repository rules, workflow permissions, action pinning, enforcing checkers and review ownership.
+- [CI](development/ci/): The `check`, `docs`, `actionlint` and `ci` jobs, Pages publication, local commands and actionlint setup.
+
+## Reusable workflows
+
+- [ci.yml](https://github.com/we-the-rebel-alliance/.github/blob/master/.github/workflows/ci.yml): This repository's own check, docs, actionlint and required `ci` aggregate.
+- [docs.yml](https://github.com/we-the-rebel-alliance/.github/blob/master/.github/workflows/docs.yml): Pages build on `master` and manual dispatch.
+- [reusable-docs.yml](https://github.com/we-the-rebel-alliance/.github/blob/master/.github/workflows/reusable-docs.yml): Strict MkDocs build, self-hosted font proof and optional site asset scan.
+- [reusable-docs-publish.yml](https://github.com/we-the-rebel-alliance/.github/blob/master/.github/workflows/reusable-docs-publish.yml): Pages build and deploy held to `master`.
+- [reusable-actionlint.yml](https://github.com/we-the-rebel-alliance/.github/blob/master/.github/workflows/reusable-actionlint.yml): Actionlint 1.7.12 with the organisation runner labels.
+- [reusable-repository-check.yml](https://github.com/we-the-rebel-alliance/.github/blob/master/.github/workflows/reusable-repository-check.yml): Legacy repository standards check against the moving default branch.
+- [reusable-repository-check-v2.yml](https://github.com/we-the-rebel-alliance/.github/blob/master/.github/workflows/reusable-repository-check-v2.yml): Pinned repository standards check with required `scripts_ref` and opt-in `check_site_assets`, `check_llms`, `check_openapi_parity` and `own-names` inputs.
+- [reusable-console-check.yml](https://github.com/we-the-rebel-alliance/.github/blob/master/.github/workflows/reusable-console-check.yml): Brick console conformance check against the `tokens@1` contract.
+- [reusable-tear.yml](https://github.com/we-the-rebel-alliance/.github/blob/master/.github/workflows/reusable-tear.yml): Pull request Tear model-based verification gate.
+- [reusable-tear-nightly.yml](https://github.com/we-the-rebel-alliance/.github/blob/master/.github/workflows/reusable-tear-nightly.yml): Non-gating nightly Tear exploration with deduplicated issue filing.
+- [reusable-plugin-ci.yml](https://github.com/we-the-rebel-alliance/.github/blob/master/.github/workflows/reusable-plugin-ci.yml): Canonical plugin CI with lint, typecheck, dist diff, plugin-kit check, tests, docs, actionlint and optional install smoke.
+- [reusable-release.yml](https://github.com/we-the-rebel-alliance/.github/blob/master/.github/workflows/reusable-release.yml): Shared release publisher and closed release protocol.
+- [reusable-plugin-release.yml](https://github.com/we-the-rebel-alliance/.github/blob/master/.github/workflows/reusable-plugin-release.yml): Pre-migration plugin release workflow.
+- [reusable-service-release.yml](https://github.com/we-the-rebel-alliance/.github/blob/master/.github/workflows/reusable-service-release.yml): Pre-migration service, platform and app release workflow.
+
+## Checkers and scripts
+
+- [scripts/check.py](https://github.com/we-the-rebel-alliance/.github/blob/master/scripts/check.py): Validates forms, templates, security policy, workflows, documentation configuration, release contract files and profile.
+- [scripts/repo-check](https://github.com/we-the-rebel-alliance/.github/blob/master/scripts/repo-check): Organisation repository standards checker with `--local`, `--self`, `--report`, `--inventory` and `--fix`.
+- [scripts/check-site-assets.py](https://github.com/we-the-rebel-alliance/.github/blob/master/scripts/check-site-assets.py): Zero-dependency scanner for external loaded site assets.
+- [scripts/check-openapi-parity.py](https://github.com/we-the-rebel-alliance/.github/blob/master/scripts/check-openapi-parity.py): OpenAPI operation parity ratchet with canonical keys and local `$ref` resolution.
+- [scripts/console-check](https://github.com/we-the-rebel-alliance/.github/blob/master/scripts/console-check): Console conformance checker.
+- [scripts/console-contract/](https://github.com/we-the-rebel-alliance/.github/blob/master/scripts/console-contract/): Console schema and `tokens@1` stylesheet contract.
+- [scripts/tear-runner](https://github.com/we-the-rebel-alliance/.github/blob/master/scripts/tear-runner): Tear verification runner.
+- [scripts/own-names](https://github.com/we-the-rebel-alliance/.github/blob/master/scripts/own-names): Names of our own deployment detector and recorded exception tool.
+- [scripts/release_protocol.py](https://github.com/we-the-rebel-alliance/.github/blob/master/scripts/release_protocol.py): Shared release protocol validator.
+- [scripts/release_seal.py](https://github.com/we-the-rebel-alliance/.github/blob/master/scripts/release_seal.py): Local beta candidate staging and sealing adapter.
+- [scripts/release-contract/](https://github.com/we-the-rebel-alliance/.github/blob/master/scripts/release-contract/): Closed release schemas and positive and negative vectors.
+- [scripts/verify-mirror](https://github.com/we-the-rebel-alliance/.github/blob/master/scripts/verify-mirror): Release mirror verifier.
+- [scripts/test_check.py](https://github.com/we-the-rebel-alliance/.github/blob/master/scripts/test_check.py): Unit tests for the repository check.
+- [scripts/test_repo_check.py](https://github.com/we-the-rebel-alliance/.github/blob/master/scripts/test_repo_check.py): Fixture tests for the repository standards checker.
+- [scripts/test_check_site_assets.py](https://github.com/we-the-rebel-alliance/.github/blob/master/scripts/test_check_site_assets.py): Fixture tests for the site asset scanner.
+- [scripts/test_check_openapi_parity.py](https://github.com/we-the-rebel-alliance/.github/blob/master/scripts/test_check_openapi_parity.py): Fixture tests for OpenAPI parity.
+- [scripts/test_console_check.py](https://github.com/we-the-rebel-alliance/.github/blob/master/scripts/test_console_check.py): Fixture and browser tests for console conformance.
+- [scripts/test_own_names.py](https://github.com/we-the-rebel-alliance/.github/blob/master/scripts/test_own_names.py): Tests for the own-names checker.
+- [scripts/test_release_protocol.py](https://github.com/we-the-rebel-alliance/.github/blob/master/scripts/test_release_protocol.py): Tests for the release protocol validator.
+- [scripts/test_release_seal.py](https://github.com/we-the-rebel-alliance/.github/blob/master/scripts/test_release_seal.py): Tests for the sealing adapter.
+- [scripts/test_tear_runner.py](https://github.com/we-the-rebel-alliance/.github/blob/master/scripts/test_tear_runner.py): Tests for the Tear runner.
+- [scripts/test_verify_mirror.py](https://github.com/we-the-rebel-alliance/.github/blob/master/scripts/test_verify_mirror.py): Tests for the mirror verifier.
+
+## Commands
+
+- `python3 -m venv .venv && .venv/bin/pip install -r requirements.txt -r docs/requirements.txt`: Install the pinned check and documentation dependencies.
+- `.venv/bin/python -m unittest discover -s scripts -p 'test_*.py'`: Run the checker unit tests.
+- `.venv/bin/python scripts/check.py`: Validate the forms, templates, policy, workflows, docs and profile.
+- `.venv/bin/mkdocs build --strict`: Build the documentation site.
+- `actionlint -config-file .github/actionlint.yaml`: Lint the workflows with actionlint 1.7.12.
+- `.venv/bin/python scripts/repo-check --local --root . --repo .github --kind docs --public true --default-branch master`: Run the repository standards check against this repository.
