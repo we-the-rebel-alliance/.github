@@ -407,6 +407,9 @@ class SiteAssetScannerTests(unittest.TestCase):
 
     def test_local_urls_preserve_origin_before_decoding(self) -> None:
         canonical = '<link rel="canonical" href="https://example.invalid/project/">'
+        for segment in ("%2e%2e", ".%2E", "%2e."):
+            markup = f'<base href="/project/{segment}/"><img src="logo.svg">'
+            self.assertTrue(self._problems({"index.html": canonical + markup, "logo.svg": ""}))
         for prefix in (r"/\other.invalid", "%2F%2Fother.invalid", "%5c%5cother.invalid"):
             for markup in (
                 f'<base href="{prefix}/project/"><img src="logo.svg">',

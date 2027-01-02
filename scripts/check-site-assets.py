@@ -268,6 +268,8 @@ def _local_url_path(value: str, parent: str | None = None) -> str:
     """Keep URL resolution separate from decoding a path for the file system."""
     if "\\" in value or re.search(r"%(?:2f|5c)", value, re.I):
         raise ValueError("ambiguous path separator")
+    if any("%" in part and urllib.parse.unquote(part) in (".", "..") for part in value.split("/")):
+        raise ValueError("encoded dot segment")
     if parent is not None:
         joined = urllib.parse.urlsplit(urllib.parse.urljoin("https://site.invalid" + parent, value))
         if joined.scheme != "https" or joined.netloc != "site.invalid":
